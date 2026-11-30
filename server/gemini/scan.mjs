@@ -12,7 +12,8 @@ import { summarize } from './transcript.mjs'
 
 const ACTIVE_MS = 90 * 1000      // a hand-run transcript written this recently counts as running
 const IDLE_MS = 6 * 3600 * 1000  // like Codex: a quiet finished session rests after 6 h
-const clean = (v) => String(v || '').replace(/\s+/g, ' ').trim()
+// agy stores each prompt wrapped in <USER_REQUEST> tags; drop them so titles read like the prompt itself.
+const clean = (v) => String(v || '').replace(/<\/?USER_REQUEST>/gi, ' ').replace(/\s+/g, ' ').trim()
 
 let config = { dataDir: null }
 export function configure(opts = {}) { config = { ...config, ...opts } }
@@ -100,7 +101,9 @@ export async function scan(now = Date.now(), opts = {}) {
         const title = clean(sum.prompt)
         if (title) titles[`gemini:${id}`] = title.slice(0, 120)
         out.push(fact({ id: `gemini:${id}`, sessionId: id, run: null, runAlive: false,
-          lifecycle: fresh ? 'running' : now - sum.mtime < IDLE_MS ? 'idle' : 'closed', cwd, title, file, lastActivityAt: sum.mtime, size: sum.size }))
+          // Not started by Agentville: almost always a one-shot `agy -p` run from another agent, and agy keeps no
+          // marker for that. Nobody can reply to it from here, so once it stops writing it is closed, not waiting.
+          lifecycle: fresh ? 'running' : 'closed', cwd, title, file, lastActivityAt: sum.mtime, size: sum.size }))
       }
     } catch { /* undocumented layout: drop quietly */ }
   }

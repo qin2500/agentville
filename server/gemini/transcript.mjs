@@ -63,7 +63,7 @@ export function brainToEvents(rows, at = 0) {
     const kind = `${str(r.type)} ${str(r.source)}`.toLowerCase()
     const when = Date.parse(r.timestamp || r.created_at || '') || at
     const text = textOf(r.content).trim()
-    if (/user/.test(kind)) { if (text) ev.push({ role: 'user', at: when, text }) }
+    if (/user/.test(kind)) { const t = text.replace(/<\/?USER_REQUEST>/gi, '').trim(); if (t) ev.push({ role: 'user', at: when, text: t }) }
     else if (/tool|command|call/.test(kind)) {
       const t = obj(r.tool_call) || obj(r.toolCall) || obj(r.tool_info) || {}
       ev.push({ role: 'tool', at: when, tool: { name: str(t.name) || str(r.tool_name) || 'tool', files: filesOf(t.parameters || t.args), done: !/active|running|pending/i.test(str(r.status)) } })

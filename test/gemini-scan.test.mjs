@@ -29,7 +29,7 @@ function setup() {
   fs.writeFileSync(path.join(agy, 'cache', 'last_conversations.json'), L({ '/w/app': 'c1', '/w/hand': 'h1', '/w/gone': 'g1', relative: 'x1' }))
   const logs = path.join(agy, 'brain', 'h1', '.system_generated', 'logs')
   fs.mkdirSync(logs, { recursive: true })
-  fs.writeFileSync(path.join(logs, 'transcript.jsonl'), [{ step_index: 0, source: 'USER', type: 'USER_INPUT', content: 'hand prompt' }, { step_index: 1, type: 'PLANNER_RESPONSE', content: 'ok' }].map(L).join('\n'))
+  fs.writeFileSync(path.join(logs, 'transcript.jsonl'), [{ step_index: 0, source: 'USER', type: 'USER_INPUT', content: '<USER_REQUEST>\nhand prompt\n</USER_REQUEST>' }, { step_index: 1, type: 'PLANNER_RESPONSE', content: 'ok' }].map(L).join('\n'))
   return { dataDir, home, runDir }
 }
 
@@ -64,4 +64,13 @@ test('scan: runs are facts with out.log; hand-run sessions from last_conversatio
 test('scan: no agy folder at all is fine', async () => {
   const facts = await scan(Date.now(), { home: '/definitely/not/here', runs: async () => [] })
   assert.deepEqual([...facts], [])
+})
+
+test('scan: a hand-run agy session that stopped is closed, not waiting for a reply', async () => {
+  const { dataDir, home } = setup()
+  const later = Date.now() + 10 * 60e3 // ten minutes after the transcript was last written
+  const facts = await scan(later, { dataDir, home, runs: async () => [] })
+  const hand = facts.find((x) => x.id === 'gemini:h1')
+  assert.equal(hand.lifecycle, 'closed')
+  assert.equal(hand.title, 'hand prompt')
 })
