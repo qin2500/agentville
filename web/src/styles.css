@@ -930,3 +930,25 @@ body:has(.app.reduce-motion) .zenpill { transition: none; }
 .row .nbody { grid-column: 2 / 4; margin: var(--space-1) 0 0; padding: var(--space-1) var(--space-2); border-left: 2px solid var(--notice); background: var(--notice-bg); color: var(--text); font-size: 12px; line-height: 1.4; white-space: pre-wrap; overflow-wrap: anywhere; text-align: left; }
 @media (prefers-reduced-motion: no-preference) { .row.has-notice .l2 svg { animation: notice-nudge 2.4s ease-in-out infinite; } }
 @keyframes notice-nudge { 0%, 80%, 100% { transform: translateY(0); } 90% { transform: translateY(-2px); } }
+
+/* artifacts (web/src/artifacts.js) */
+.pop.artpop-wrap { width: 380px; max-width: calc(100vw - 16px); }
+.artpop { display: grid; gap: var(--space-2); }
+.artpop .art-q { width: 100%; box-sizing: border-box; background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: var(--radius); padding: 4px 8px; font: inherit; }
+.artpop .helper, .artpop .err { margin: 0; }
+.pop ul.art-list { gap: 1px; list-style: none; margin: 0; padding: 0; }
+.art-row { display: flex; align-items: center; gap: var(--space-2); width: 100%; text-align: left; background: none; border: 0; border-radius: var(--radius); padding: 6px 6px; cursor: pointer; color: var(--text); font: inherit; }
+.art-row:hover { background: var(--surface-2); }
+.art-ic { flex: none; width: 20px; text-align: center; color: var(--text-muted); }
+.art-main { display: grid; gap: 1px; min-width: 0; flex: 1; }
+.art-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.art-meta { display: flex; gap: var(--space-2); color: var(--text-muted); font-size: 11px; min-width: 0; }
+.art-proj { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.art-v { color: var(--text-dim); }
+.art-tag { flex: none; font-size: 10px; color: var(--text-muted); border: 1px solid var(--line); border-radius: var(--radius-pill); padding: 1px 7px; }
+.art-viewer { position: fixed; inset: 0; z-index: 60; display: flex; flex-direction: column; background: color-mix(in srgb, var(--bg) 82%, transparent); padding: var(--space-4); gap: var(--space-2); box-sizing: border-box; }
+.art-bar { display: flex; align-items: center; gap: var(--space-2); background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 6px 10px; }
+.art-bar .spacer { flex: 1; }
+.art-bar a.ghost { text-decoration: none; }
+.art-vt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.art-frame { flex: 1; width: 100%; border: 1px solid var(--line); border-radius: var(--radius); background: #fff; }
