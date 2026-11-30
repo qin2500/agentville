@@ -55,8 +55,11 @@ export function streamToEvents(rows, at = 0) {
   return ev
 }
 
-/** agy wraps prompts in <USER_REQUEST> and appends an <ADDITIONAL_METADATA> block (local time etc.); show only the prompt. */
-export const stripAgyTags = (t) => String(t || '').replace(/<ADDITIONAL_METADATA>[\s\S]*?(<\/ADDITIONAL_METADATA>|$)/gi, ' ').replace(/<\/?USER_REQUEST>/gi, ' ')
+/** agy wraps the prompt in <USER_REQUEST> and adds blocks like <ADDITIONAL_METADATA> or <USER_SETTINGS_CHANGE>;
+ *  keep only the prompt: unwrap USER_REQUEST, drop every other ALL_CAPS block. */
+export const stripAgyTags = (t) => String(t || '')
+  .replace(/<\/?USER_REQUEST>/g, ' ')
+  .replace(/<([A-Z][A-Z0-9_]{2,})>[\s\S]*?<\/\1>/g, ' ') // closed blocks only, so a stray <TODO> in a prompt survives
 
 /** Brain transcript rows (`step_index`, `source`, `type`, `status`, `content`; schema unconfirmed) -> TxEvents. */
 export function brainToEvents(rows, at = 0) {
