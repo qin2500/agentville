@@ -259,6 +259,7 @@ export function createArtifacts({ claudeHome, dataDir, now = () => Date.now(), l
   function resolveFile(id, relPath) {
     if (typeof id !== 'string' || !ARTIFACT_ID_RE.test(id)) return null
     if (typeof relPath !== 'string' || relPath === '' || relPath.includes('\0')) return null
+    if (relPath.split(/[\/\\]/).includes('..')) return null
     const base = path.join(root, id)
     const file = path.resolve(base, relPath)
     if (!file.startsWith(base + path.sep)) return null
