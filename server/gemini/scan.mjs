@@ -8,12 +8,12 @@ import fsp from 'node:fs/promises'
 import path from 'node:path'
 import os from 'node:os'
 import { listDirs, readJson, projectOf } from '../fsutil.mjs'
-import { summarize } from './transcript.mjs'
+import { summarize, stripAgyTags } from './transcript.mjs'
 
 const ACTIVE_MS = 90 * 1000      // a hand-run transcript written this recently counts as running
 const IDLE_MS = 6 * 3600 * 1000  // like Codex: a quiet finished session rests after 6 h
 // agy stores each prompt wrapped in <USER_REQUEST> tags; drop them so titles read like the prompt itself.
-const clean = (v) => String(v || '').replace(/<\/?USER_REQUEST>/gi, ' ').replace(/\s+/g, ' ').trim()
+const clean = (v) => stripAgyTags(v).replace(/\s+/g, ' ').trim()
 
 let config = { dataDir: null }
 export function configure(opts = {}) { config = { ...config, ...opts } }

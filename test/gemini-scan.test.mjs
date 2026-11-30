@@ -29,7 +29,7 @@ function setup() {
   fs.writeFileSync(path.join(agy, 'cache', 'last_conversations.json'), L({ '/w/app': 'c1', '/w/hand': 'h1', '/w/gone': 'g1', relative: 'x1' }))
   const logs = path.join(agy, 'brain', 'h1', '.system_generated', 'logs')
   fs.mkdirSync(logs, { recursive: true })
-  fs.writeFileSync(path.join(logs, 'transcript.jsonl'), [{ step_index: 0, source: 'USER', type: 'USER_INPUT', content: '<USER_REQUEST>\nhand prompt\n</USER_REQUEST>' }, { step_index: 1, type: 'PLANNER_RESPONSE', content: 'ok' }].map(L).join('\n'))
+  fs.writeFileSync(path.join(logs, 'transcript.jsonl'), [{ step_index: 0, source: 'USER', type: 'USER_INPUT', content: '<USER_REQUEST>\nhand prompt\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: x\n</ADDITIONAL_METADATA>' }, { step_index: 1, type: 'PLANNER_RESPONSE', content: 'ok' }].map(L).join('\n'))
   return { dataDir, home, runDir }
 }
 
