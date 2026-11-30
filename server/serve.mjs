@@ -32,6 +32,7 @@ import { createPermSwitch } from './permmode.mjs'
 import { createRestore, restoreBlocked, MESSAGE as RESTORE_MESSAGE } from './restore.mjs'
 import { accountsBlocked } from './accounts.mjs'
 import { createSpend } from './spend.mjs'
+import { createArtifacts } from './artifacts.mjs'
 import { buildModels, readDefaults } from './models.mjs'
 import { geminiModelFacts } from './gemini/models.mjs'
 import { agyDir as agyDirOf, defaultHome as agyHome } from './gemini/scan.mjs'
@@ -174,6 +175,8 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
   const permSwitch = createPermSwitch({ dataDir, claudeHome: claude.home, busy: () => account.isBusy() })
   // Token spend is read when the page asks (every few seconds while it is open) and with each usage sample.
   const spend = createSpend({ dataDir, claudeHome: claude.home, codexHome: codex.home, research })
+  const artifacts = createArtifacts({ claudeHome: claude.home, dataDir, log: logSafely })
+  let artifactsScanAt = 0
   const sampler = createSampler({ dataDir, account, network,
     // The scan's agents plus, privately, when each job's scheduler record last said the harness limit (claude-code.mjs).
     agents: async () => agentsOf('claude'),
@@ -513,6 +516,7 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
     try { return JSON.parse(Buffer.concat(chunks).toString('utf8') || 'null') } catch { throw Object.assign(new Error('Invalid JSON'), { status: 400 }) }
   }
 
+  const ARTIFACT_TYPES = { '.html': 'text/html; charset=utf-8', '.htm': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.ico': 'image/x-icon', '.woff': 'font/woff', '.woff2': 'font/woff2', '.ttf': 'font/ttf', '.txt': 'text/plain; charset=utf-8', '.md': 'text/markdown; charset=utf-8', '.csv': 'text/csv; charset=utf-8', '.mp4': 'video/mp4', '.webm': 'video/webm', '.pdf': 'application/pdf', '.wasm': 'application/wasm' }
   const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png', '.webp': 'image/webp', '.ico': 'image/x-icon', '.woff2': 'font/woff2' }
   async function serveStatic(req, res, url) {
     let file = path.join(DIST, path.normalize(decodeURIComponent(url.pathname)))
@@ -523,6 +527,23 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
     res.writeHead(200, { 'content-type': TYPES[path.extname(file)] || 'application/octet-stream' })
     if (req.method === 'HEAD') return res.end()
     fs.createReadStream(file).pipe(res)
+  }
+
+  /** GET /artifact-view/<id>/<path>: a local copy of a published artifact, sandboxed to an opaque origin. */
+  async function serveArtifact(req, res, url) {
+    if (!isLocalRequest(req)) return send(res, 403, { error: 'Local requests only' })
+    const m = /^\/artifact-view\/([^/]+)\/(.+)$/.exec(url.pathname)
+    let rel = null
+    try { rel = m && decodeURIComponent(m[2]) } catch { /* bad escape */ }
+    const file = m && rel ? artifacts.resolveFile(m[1], rel) : null
+    if (!file) return send(res, 404, { error: 'Not found' })
+    res.writeHead(200, {
+      'content-type': ARTIFACT_TYPES[path.extname(file).toLowerCase()] || 'application/octet-stream',
+      'cache-control': 'no-store',
+      'content-security-policy': 'sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox allow-forms allow-modals allow-downloads',
+    })
+    if (req.method === 'HEAD') return res.end()
+    fs.createReadStream(file).on('error', () => res.destroy()).pipe(res)
   }
 
   /**
@@ -590,6 +611,7 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
       const url = new URL(req.url, 'http://local')
       if (!url.pathname.startsWith('/api/')) {
         if (!['GET', 'HEAD'].includes(req.method)) return send(res, 405, { error: 'Method not allowed' })
+        if (url.pathname.startsWith('/artifact-view/')) return await serveArtifact(req, res, url)
         return await serveStatic(req, res, url)
       }
       if (!isLocalRequest(req)) return send(res, 403, { error: 'Local requests only' })
@@ -837,6 +859,13 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
         }
         if (req.method === 'PATCH' && !what.includes('/') && what !== 'capture') return send(res, 200, await accounts.rename(what, body))
         if (req.method === 'DELETE' && !what.includes('/') && what !== 'capture') return send(res, 200, await accounts.remove(what))
+      }
+      if (url.pathname === '/api/artifacts' && req.method === 'GET') {
+        if (Date.now() - artifactsScanAt >= 15_000) {
+          artifactsScanAt = Date.now()
+          await artifacts.scan().catch(logSafely)
+        }
+        return send(res, 200, { artifacts: artifacts.list().map((a) => ({ ...a, viewUrl: a.viewable ? `/artifact-view/${a.id}/index.html` : null })) })
       }
       if (url.pathname === '/api/spend' && req.method === 'GET') {
         const minutes = [60, 300, 1440, 10080].find((m) => String(m) === url.searchParams.get('minutes')) || 60
@@ -1294,6 +1323,12 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
     const pEvery = setInterval(providerTick, sampleMs)
     pFirst.unref(); pEvery.unref()
     server.on('close', () => { clearTimeout(pFirst); clearInterval(pEvery) })
+  }
+  // Keep the local artifact copies fresh: one scan a minute, never under test unless a sampler interval is set.
+  if (sampleMs) {
+    const aEvery = setInterval(() => { artifactsScanAt = Date.now(); artifacts.scan().catch(logSafely) }, 60_000)
+    aEvery.unref()
+    server.on('close', () => clearInterval(aEvery))
   }
   // Adapters that start processes inject AGENTVILLE_PORT; the port is known once listening.
   server.on('listening', () => { for (const p of providers()) { try { if (p.id !== 'claude') p.configure({ port: server.address()?.port }) } catch (e) { logSafely(e) } } })
