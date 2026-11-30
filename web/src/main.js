@@ -5,6 +5,7 @@ import { createFleet } from './fleet.js';
 import { createAccount } from './account.js';
 import { createUsagePause } from './usage-pause.js';
 import { createSpend } from './spend.js';
+import { createArtifacts } from './artifacts.js';
 import { observe } from './order.js';
 import { createTermView } from './term.js';
 import { createPlainTerm } from './plain-term.js';
@@ -170,6 +171,7 @@ const fleet = createFleet(app);
 const account = createAccount(app, panel);
 createUsagePause();
 const spend = createSpend(app);
+const artifacts = createArtifacts(app);
 const update = createUpdate(app);
 const launch = createLaunch(app);
 const broadcast = createBroadcast(app);
@@ -618,8 +620,8 @@ function readHash() {
 addEventListener('hashchange', () => app.select(readHash(), { reveal: true }));
 
 // ---------- popovers ----------
-const pops = { filters: $('pop-filters'), settings: $('pop-settings'), warnings: $('pop-warnings'), fleet: $('pop-fleet'), hidden: $('pop-hidden'), account: $('pop-account'), spend: $('pop-spend') };
-const popBtn = { filters: $('btn-filters'), settings: $('btn-settings'), warnings: $('btn-warnings'), fleet: $('btn-fleet'), hidden: $('btn-hidden'), account: $('btn-account'), spend: $('btn-spend') };
+const pops = { filters: $('pop-filters'), settings: $('pop-settings'), warnings: $('pop-warnings'), fleet: $('pop-fleet'), hidden: $('pop-hidden'), account: $('pop-account'), spend: $('pop-spend'), artifacts: $('pop-artifacts') };
+const popBtn = { filters: $('btn-filters'), settings: $('btn-settings'), warnings: $('btn-warnings'), fleet: $('btn-fleet'), hidden: $('btn-hidden'), account: $('btn-account'), spend: $('btn-spend'), artifacts: $('btn-artifacts') };
 let openPop = null;
 function closePops({ restoreFocus = false } = {}) {
   if (!openPop) return false;
@@ -647,6 +649,7 @@ function fillPop(name) {
   if (name === 'fleet') { el.innerHTML = fleet.menuHTML() + broadcast.menuItemHTML(); return; }
   if (name === 'account') { account.fillMenu(el); return; }
   if (name === 'spend') { spend.fillMenu(el); return; }
+  if (name === 'artifacts') { artifacts.fillMenu(el); return; }
   if (name === 'hidden') { el.innerHTML = hiddenHTML(); return; }
   if (name === 'warnings') {
     el.innerHTML = `<div><h4>Server warnings</h4><ul>${(S.data?.warnings || []).map(w => `<li>${esc(w)}</li>`).join('')}</ul></div>`;
@@ -852,6 +855,7 @@ document.addEventListener('click', e => {
   if (t.closest('#btn-fleet')) return togglePop('fleet');
   if (t.closest('#btn-account')) return togglePop('account');
   if (t.closest('#btn-spend')) return togglePop('spend');
+  if (t.closest('#btn-artifacts')) return togglePop('artifacts');
   if (t.closest('#btn-hidden')) return togglePop('hidden');
   if (t.closest('#btn-new')) return launch.open();
   if (t.closest('#btn-term')) return plainTerm.open('shell');
