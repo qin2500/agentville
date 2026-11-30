@@ -64,8 +64,9 @@ test('proactive switching still needs 20% room: no hop onto a nearly-used accoun
 })
 
 test('the 5-hour wait rule still wins when the reset is within 15 min', () => {
-  const soon = { ...INCIDENT, activeUsage: { fiveHour: w(100, WAIT_RESET_MS), weekly: w(27, 5 * DAY) } }
-  assert.deepEqual(decide(soon), { action: 'none', why: 'waiting for the 5-hour reset', waitUntil: NOW + WAIT_RESET_MS })
+  const WAIT = 15 * 60e3 // a provider that tunes a wait on (Claude's WAIT_RESET_MS is 0)
+  const soon = { ...INCIDENT, activeUsage: { fiveHour: w(100, WAIT), weekly: w(27, 5 * DAY) }, tuning: { WAIT_RESET_MS: WAIT } }
+  assert.deepEqual(decide(soon), { action: 'none', why: 'waiting for the 5-hour reset', waitUntil: NOW + WAIT })
 })
 
 test('blockedUntil: the soonest time any account can run again', () => {
@@ -100,7 +101,7 @@ function rig() {
       usage: async () => ({ accounts: [...env.usage].map(([id, x]) => ({ id, ...x })) }),
     },
   }
-  const sampler = createSampler({ dataDir, account, network: null, agents: async () => env.agents, nudge: async (ids) => { nudges.push(ids); return ids }, now: () => clock, sleep: async (ms) => { clock += ms } })
+  const sampler = createSampler({ dataDir, account, tuning: { WAIT_RESET_MS: 15 * 60e3 } /* the old wait, to keep these scenarios */, network: null, agents: async () => env.agents, nudge: async (ids) => { nudges.push(ids); return ids }, now: () => clock, sleep: async (ms) => { clock += ms } })
   const logLines = () => fs.readFileSync(path.join(dataDir, 'account-log.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l))
   return { sampler, env, calls, nudges, logLines, advance: (ms) => { clock += ms }, at: (t) => { clock = t }, done: () => fs.rmSync(dataDir, { recursive: true, force: true }) }
 }

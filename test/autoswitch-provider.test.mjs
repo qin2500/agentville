@@ -36,10 +36,15 @@ const hash = (tuning) => {
   return crypto.createHash('sha256').update(JSON.stringify(out)).digest('hex')
 }
 
-test('decide: no tuning is byte-identical to the original', () => assert.equal(hash(), GOLDEN))
+// 2026-11-30: Claude's WAIT_RESET_MS went 15 min -> 0 (always switch). The original 972-case golden still holds
+// with the old wait passed as tuning; the new default has its own golden.
+const OLD_WAIT = { WAIT_RESET_MS: 15 * 60e3 }
+const GOLDEN_NO_WAIT = 'd8bd7b972317474f10f5cd5b9c7b70029b6df2dbbd4c9d946aa4d9357fe9dae1'
+test('decide: the original decisions are unchanged with the old 15-min wait tuned on', () => assert.equal(hash(OLD_WAIT), GOLDEN))
+test('decide: no tuning is the new no-wait default', () => assert.equal(hash(), GOLDEN_NO_WAIT))
 test('decide: empty tuning and explicit Claude constants are byte-identical', () => {
-  assert.equal(hash({}), GOLDEN)
-  assert.equal(hash({ SWITCH_AT, OUT_AT, SOON_WEEK_MS, WAIT_RESET_MS, TARGET_MIN_ROOM }), GOLDEN)
+  assert.equal(hash({}), GOLDEN_NO_WAIT)
+  assert.equal(hash({ SWITCH_AT, OUT_AT, SOON_WEEK_MS, WAIT_RESET_MS, TARGET_MIN_ROOM }), GOLDEN_NO_WAIT)
 })
 test('decide: tuning overrides take effect', () => {
   const w = (used, ri = 3600e3) => ({ used, resetsAt: NOW + ri })

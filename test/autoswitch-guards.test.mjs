@@ -25,7 +25,7 @@ const base = {
 const NOT_OUT = { action: 'none', why: 'not out' }
 
 test('thresholds', () => {
-  assert.deepEqual([OUT_AT, SWITCH_AT, PROJECT_WITHIN_MS, STALE_MS, WAIT_RESET_MS, TARGET_MIN_ROOM, SOON_WEEK_MS], [99, 95, 5 * MIN, 2 * MIN, 15 * MIN, 20, 36 * H])
+  assert.deepEqual([OUT_AT, SWITCH_AT, PROJECT_WITHIN_MS, STALE_MS, WAIT_RESET_MS, TARGET_MIN_ROOM, SOON_WEEK_MS], [99, 95, 5 * MIN, 2 * MIN, 0, 20, 36 * H])
   assert.deepEqual(BACKOFF_MS, [2 * MIN, 4 * MIN, 8 * MIN, 15 * MIN])
 })
 
@@ -80,11 +80,16 @@ test('target: soonest weekly reset first, but only within 36 h and with real roo
   assert.equal(decide({ ...base, activeUsage: act, usage }).to, 'B')
 })
 
-test('stays when only the 5-hour window is out and it resets within 15 min', () => {
-  const at = (resetsIn, weekly = 30, extra = {}) => decide({ ...base, activeUsage: { fiveHour: w(97, resetsIn), weekly: w(weekly) }, ...extra })
+test('Claude switches even when the 5-hour reset is minutes away (WAIT_RESET_MS 0, user 2026-11-30)', () => {
+  assert.equal(decide({ ...base, activeUsage: { fiveHour: w(97, 10 * MIN), weekly: w(30) } }).action, 'switch')
+})
+
+test('a provider that tunes a wait on stays when only the 5-hour window is out and it resets soon', () => {
+  const WAIT = 15 * MIN
+  const at = (resetsIn, weekly = 30, extra = {}) => decide({ ...base, activeUsage: { fiveHour: w(97, resetsIn), weekly: w(weekly) }, tuning: { WAIT_RESET_MS: WAIT }, ...extra })
   assert.deepEqual(at(10 * MIN), { action: 'none', why: 'waiting for the 5-hour reset', waitUntil: NOW + 10 * MIN })
-  assert.deepEqual(at(WAIT_RESET_MS), { action: 'none', why: 'waiting for the 5-hour reset', waitUntil: NOW + WAIT_RESET_MS })
-  assert.equal(at(WAIT_RESET_MS + MIN).action, 'switch')
+  assert.deepEqual(at(WAIT), { action: 'none', why: 'waiting for the 5-hour reset', waitUntil: NOW + WAIT })
+  assert.equal(at(WAIT + MIN).action, 'switch')
   assert.equal(at(10 * MIN, 96).action, 'switch', 'the week is out too: waiting would not help')
   assert.equal(at(10 * MIN, 30, { projectedMs: MIN, activeUsage: { fiveHour: w(80, 10 * MIN), weekly: w(30) } }).why, 'waiting for the 5-hour reset', 'also for a projection')
 })

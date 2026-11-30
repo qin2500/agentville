@@ -16,7 +16,7 @@
  * records say the harness limit ("You've hit your … limit") since the last change. A reading older than
  * STALE_MS is extrapolated at the local pace, not trusted as current. An account picked by hand is left
  * only when it is really out (OUT_AT % or a limit hit). If the 5-hour window alone is the problem and it
- * resets within WAIT_RESET_MS, it stays (agents can wait). The target needs TARGET_MIN_ROOM % room in both
+ * resets within WAIT_RESET_MS, it stays (agents can wait); for Claude that is 0, so it always switches. The target needs TARGET_MIN_ROOM % room in both
  * windows; among accounts whose week resets within SOON_WEEK_MS the soonest reset wins, otherwise the one
  * with the most weekly room. When the active account is really out and no account has that much room, the
  * last resort is the best account that is not out itself (FALLBACK_MIN_ROOM % of the week and
@@ -74,7 +74,7 @@ export const OUT_AT = 99 // % used: the account is really out (the only thing th
 export const SWITCH_AT = 95 // % used, either window: switch before the wall
 export const PROJECT_WITHIN_MS = 5 * 60e3 // the 5-hour window is projected to fill within this: switch
 export const STALE_MS = 2 * 60e3 // a reading older than this is extrapolated, not trusted
-export const WAIT_RESET_MS = 15 * 60e3 // only the 5-hour window is the problem and it resets this soon: stay
+export const WAIT_RESET_MS = 0 // 0 = never wait for a 5-hour reset: switch right away (user, 2026-11-30). A provider may tune it up.
 export const TARGET_MIN_ROOM = 20 // % room needed in both windows on a target
 // Last resort when the active account is really out and nothing has TARGET_MIN_ROOM: an account that isn't out.
 export const FALLBACK_MIN_ROOM = 3 // weekly % it must have left
@@ -192,7 +192,7 @@ export function decide({ enabled, active, saved, activeUsage, usage, limitHit, b
   // Only the 5-hour window is the problem and it resets very soon: agents can wait, so stay.
   if (out && !banned && !(week >= T.SWITCH_AT)) {
     const resets = activeUsage?.fiveHour?.resetsAt
-    if (resets != null && resets - now <= T.WAIT_RESET_MS) return { action: 'none', why: 'waiting for the 5-hour reset', waitUntil: resets }
+    if (T.WAIT_RESET_MS > 0 && resets != null && resets - now <= T.WAIT_RESET_MS) return { action: 'none', why: 'waiting for the 5-hour reset', waitUntil: resets }
   }
   const ok = (u) => u && !u.error && u.fiveHour && u.weekly && (u.fiveHour.none || 100 - u.fiveHour.used >= T.TARGET_MIN_ROOM) && 100 - u.weekly.used >= T.TARGET_MIN_ROOM
   // Off the work Wi-Fi quarantine accounts rank first; on it they aren't candidates at all.

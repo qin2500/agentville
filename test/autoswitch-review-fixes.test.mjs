@@ -38,7 +38,7 @@ function rig({ log = [], state = null, failWith = null, headroom = undefined, re
       ...(headroom !== undefined && { headroom: async () => env.head }),
     },
   }
-  const sampler = createSampler({ dataDir, account, agents: async () => env.agents, nudge: async (ids) => { nudges.push(ids); return ids }, now: () => clock, sleep: async (ms) => { clock += ms } })
+  const sampler = createSampler({ dataDir, account, tuning: { WAIT_RESET_MS: 15 * 60e3 } /* the old wait, to keep these scenarios */, agents: async () => env.agents, nudge: async (ids) => { nudges.push(ids); return ids }, now: () => clock, sleep: async (ms) => { clock += ms } })
   return { sampler, env, calls, nudges, stale, tick: () => sampler.tick(), advance: (ms) => { clock += ms }, now: () => clock,
     state: () => JSON.parse(fs.readFileSync(path.join(dataDir, 'autoswitch.json'), 'utf8')), done: () => fs.rmSync(dataDir, { recursive: true, force: true }) }
 }
@@ -186,8 +186,17 @@ test('model-specific limits hop at most once an hour and record the model; plain
   try { p.env.agents = [job('j1', NOW - MIN)]; assert.equal((await p.tick()).why, 'limit') } finally { p.done() }
 })
 
-test('decide reports the reset time it is waiting for', () => {
+test('decide reports the reset time it is waiting for (when a provider tunes a wait on)', () => {
+  const WAIT = 15 * 60e3
   const d = decide({ enabled: true, active: 'A', saved: ['A', 'B'], limitHit: true, busy: false, lastAutoAt: 0, poolAvailable: false, now: NOW,
-    activeUsage: { fiveHour: w(100, WAIT_RESET_MS - 1), weekly: w(30, 4 * DAY) }, usage: new Map() })
-  assert.equal(d.waitUntil, NOW + WAIT_RESET_MS - 1)
+    activeUsage: { fiveHour: w(100, WAIT - 1), weekly: w(30, 4 * DAY) }, usage: new Map(), tuning: { WAIT_RESET_MS: WAIT } })
+  assert.equal(d.waitUntil, NOW + WAIT - 1)
+})
+
+test('Claude never waits for a 5-hour reset: WAIT_RESET_MS is 0 (user, 2026-11-30)', () => {
+  assert.equal(WAIT_RESET_MS, 0)
+  const d = decide({ enabled: true, active: 'A', saved: ['A', 'B'], limitHit: true, busy: false, lastAutoAt: 0, poolAvailable: false, now: NOW,
+    activeUsage: { fiveHour: w(100, 12 * 60e3), weekly: w(30, 4 * DAY) }, usage: new Map() })
+  assert.notEqual(d.why, 'waiting for the 5-hour reset')
+  assert.equal(d.waitUntil, undefined)
 })
