@@ -27,7 +27,7 @@ import { usageWindows } from './research.mjs'
 import { renameRetry } from './fsutil.mjs'
 import { createAccountRegistry } from './account-registry.mjs'
 import { windowsActionsOff } from './actions.mjs'
-import { ACCOUNT_ID_RE, seatOf, isSeat, orgKindOf, backfillSeat } from './account-seat.mjs'
+import { ACCOUNT_ID_RE, seatOf, isSeat, orgKindOf, backfillSeat, uuidOf } from './account-seat.mjs'
 
 export const KEYCHAIN_SERVICE = 'Claude Code-credentials'
 const CLIENT_ID = '9d1c250a-e61b-44d9-88ed-5944d1962f5e'
@@ -252,20 +252,22 @@ async function profile(accessToken, fetchImpl) {
  * left alone until Retry-After (else 2 min, doubling to 15 min), and the last good reading is
  * returned instead (`stale`), so the bars don't vanish while Anthropic is limiting checks. The
  * active account (the one Claude Code is using) never waits more than 2 min, Retry-After or not:
- * its reading drives switching. Every reading carries `checkedAt`, when Anthropic actually sent it.
+ * its reading drives switching. Every reading carries `checkedAt` and `receivedAt` (the same: when
+ * Anthropic actually sent it, so a held-over reading keeps its old time) and `windows`: every usage
+ * window in the response (`[{ key, used, resetsAt }]`, model-specific ones included).
  */
 const BACKOFF_MS = [2 * 60e3, 4 * 60e3, 8 * 60e3, 15 * 60e3]
 export const ACTIVE_BACKOFF_CAP_MS = 2 * 60e3
 export function usageReader(onReading, { fetchImpl, now: clock = Date.now } = {}) {
   const backoff = new Map() // account key -> { at, until, step }
-  const lastGood = new Map() // account key -> { at, fiveHour, weekly }
+  const lastGood = new Map() // account key -> { at, fiveHour, weekly, windows, extraUsage? }
   return async function usageReading(key, token, active) {
   const now = clock()
   const b = backoff.get(key)
   const fallback = (error) => {
     const g = lastGood.get(key)
     if (!g) throw fixed(error)
-    return { fiveHour: g.fiveHour, weekly: g.weekly, ...(g.extraUsage && { extraUsage: g.extraUsage }), stale: true, asOf: g.at, checkedAt: g.at, note: error }
+    return { fiveHour: g.fiveHour, weekly: g.weekly, windows: g.windows, ...(g.extraUsage && { extraUsage: g.extraUsage }), stale: true, asOf: g.at, checkedAt: g.at, receivedAt: g.at, note: error }
   }
   // An account backed off while inactive may have just become the active one: the cap applies now.
   if (b && now < (active ? Math.min(b.until, b.at + ACTIVE_BACKOFF_CAP_MS) : b.until)) return fallback('Anthropic is rate-limiting usage checks')
@@ -275,11 +277,11 @@ export function usageReader(onReading, { fetchImpl, now: clock = Date.now } = {}
     const weekly = usageWindow(u?.seven_day)
     // Anthropic drops the 5-hour limit from some accounts: a good reading (weekly present) with no
     // 5-hour window means there is no 5-hour limit, not missing data.
-    const extraUsage = extraUsageOf(u) // display only: switching never looks at it
-    const value = { fiveHour: usageWindow(u?.five_hour) || (weekly ? NO_LIMIT : null), weekly, ...(extraUsage && { extraUsage }) }
+    const extraUsage = extraUsageOf(u) // a company seat is usable only while this says enabled: false (autoswitch.mjs)
+    const value = { fiveHour: usageWindow(u?.five_hour) || (weekly ? NO_LIMIT : null), weekly, windows: windowsOf(u), ...(extraUsage && { extraUsage }) }
     lastGood.set(key, { at: now, ...value })
     try { onReading?.({ account: key, active: Boolean(active), windows: usageWindows(u) }) } catch { /* research only */ }
-    return { ...value, checkedAt: now }
+    return { ...value, checkedAt: now, receivedAt: now }
   } catch (e) {
     if (!e.rateLimited) throw e
     const step = Math.min((b?.step ?? -1) + 1, BACKOFF_MS.length - 1)
@@ -304,6 +306,21 @@ export function extraUsageOf(u) {
   const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : undefined)
   const used = num(x.used_credits ?? x.used), limit = num(x.monthly_limit ?? x.limit)
   return { enabled, ...(used !== undefined && { used }), ...(limit !== undefined && { limit }) }
+}
+
+/**
+ * Every usage window in a usage response, in its order: `five_hour`, `seven_day`, the model-specific
+ * ones (`seven_day_opus`, `seven_day_sonnet`, …) and any other `*hour*` / `*day*` object that carries a
+ * numeric `utilization`. -> `[{ key, used, resetsAt }]` (`used` clamped to 0..100). Never throws.
+ */
+export function windowsOf(u) {
+  const out = []
+  for (const [key, w] of Object.entries(u && typeof u === 'object' ? u : {})) {
+    if (!/hour|day/.test(key)) continue
+    const v = usageWindow(w)
+    if (v) out.push({ key, used: v.used, resetsAt: v.resetsAt })
+  }
+  return out
 }
 
 /** A window the account doesn't have: never "out", always has room, no reset. */
@@ -459,11 +476,66 @@ export function createAccounts({ dataDir, claudeHome, exclusive, poolState, onRe
       if (s && ((o.refreshToken && s.refreshToken === o.refreshToken) || s.accessToken === o.accessToken)) { memo = { hash, id: a.id }; return a.id }
     }
     if (!network) return null
-    // By login and organization: one login's two seats share the account uuid.
-    const { id } = seatOf(await load(), await profile(o.accessToken, fetchImpl))
+    // By login and organization: one login's two seats share the account uuid. A seat that can't be
+    // told apart (an entry of the same login whose org isn't known yet, or a profile without an
+    // organization) is unknown, never a guess.
+    const { id } = await seatFor(await load(), await profile(o.accessToken, fetchImpl))
+    if (!id) return null
     memo = { hash, id }
     return id
   }
+
+  /** Record a profile's organization on an entry (orgId from the profile, never from oauthAccount). -> changed. */
+  function setOrg(entry, prof) {
+    if (!prof?.orgId) return false
+    const kind = orgKindOf(prof.orgType, null)
+    const next = { accountUuid: prof.uuid, orgId: prof.orgId, orgFrom: 'profile', ...(kind && { orgKind: kind }), ...(prof.orgName && { orgName: prof.orgName }) }
+    const changed = Object.entries(next).some(([k, v]) => entry[k] !== v)
+    Object.assign(entry, next)
+    return changed
+  }
+
+  /**
+   * Learn the organization of saved entries that never recorded one, each from its OWN slot's login
+   * (one profile call per entry; an expired slot token is not refreshed here). Saves what it learns.
+   * -> the entries still unknown.
+   */
+  async function resolveOrgless(list, entries) {
+    const left = []
+    let changed = false
+    for (const e of entries) {
+      const o = oauthOf(await readSlot(e.id))
+      let p = null
+      if (o?.accessToken && expiresOf(o) > Date.now() + 5_000) p = await profile(o.accessToken, fetchImpl).catch(() => null)
+      if (p && learnOrg(list, e, p)) changed = true
+      else left.push(e)
+    }
+    if (changed) await saveMeta(list)
+    return left
+  }
+
+  /**
+   * The profile `p` is of `entry`'s own login (its slot's tokens, or the live login known to be it):
+   * record its organization unless the entry's org is already from a profile, or another entry of
+   * the login holds that org (the profile then names that one). -> changed.
+   */
+  function learnOrg(list, entry, p) {
+    if (!entry || !p?.orgId || p.uuid !== uuidOf(entry) || entry.orgFrom === 'profile') return false
+    if (list.some((a) => a !== entry && uuidOf(a) === p.uuid && a.orgId === p.orgId)) return false
+    return setOrg(entry, p)
+  }
+
+  /** seatOf, after learning the org of any same-login entry that has none (see resolveOrgless). */
+  async function seatFor(list, prof) {
+    const r = seatOf(list, prof)
+    if (!r.unresolved) return r
+    await resolveOrgless(list, r.unresolved)
+    return seatOf(list, prof)
+  }
+  /** Why a login can't be saved as a seat (409): its seat can't be told apart. */
+  const seatRefusal = (r) => (r.unknown
+    ? fail(409, "Anthropic didn't say which organization this login is in, and this login already has a saved account. Nothing was saved.")
+    : fail(409, `Switch to ${r.unresolved.map((a) => a.label || a.email || a.id).join(' and ')} once first, so Agentville knows which organization it is in, then try again. Nothing was saved.`))
 
   /**
    * Keep a saved account's slot in step with Claude's copy (Claude rotates its tokens). Only a login
@@ -491,17 +563,21 @@ export function createAccounts({ dataDir, claudeHome, exclusive, poolState, onRe
     const o = oauthOf(text)
     if (!o?.accessToken) throw fail(409, 'No Claude login is stored. Run `claude auth login` first.')
     const list = await load()
+    // A saved slot with these very tokens (offline fallback only: the profile decides when it answers).
     let id = await identify(text).catch(() => null)
     const known = list.find((a) => a.id === id)
     let email = known?.email
     let prof = null
-    if (!id || !email || !known?.orgId) {
-      try { prof = await profile(o.accessToken, fetchImpl) } catch (e) { if (!id || !email) throw fail(502, e.fixed || "Couldn't reach Anthropic") }
-      if (prof) {
-        ({ id } = seatOf(list, prof))
-        email = prof.email
-        memo = { hash: sha(text), id }
-      }
+    // The organization comes from the profile whenever it can be asked, never from a stored oauthAccount.
+    try { prof = await profile(o.accessToken, fetchImpl) } catch (e) { if (!id || !email || !known?.orgId) throw fail(502, e.fixed || "Couldn't reach Anthropic") }
+    if (prof) {
+      // These are that entry's own tokens: the profile is its organization (over an oauthAccount's).
+      learnOrg(list, known, prof)
+      const r = await seatFor(list, prof)
+      if (!r.id) throw seatRefusal(r)
+      id = r.id
+      email = prof.email
+      memo = { hash: sha(text), id }
     }
     await slotLock(() => writeSlot(id, o))
     migrated.add(id)
@@ -513,10 +589,7 @@ export function createAccounts({ dataDir, claudeHome, exclusive, poolState, onRe
     entry.subscriptionType = typeof o.subscriptionType === 'string' ? o.subscriptionType : entry.subscriptionType
     if (prof) {
       entry.accountUuid = prof.uuid
-      if (prof.orgId) entry.orgId = prof.orgId
-      const kind = orgKindOf(prof.orgType, null)
-      if (kind) entry.orgKind = kind
-      if (prof.orgName) entry.orgName = prof.orgName
+      setOrg(entry, prof)
     }
     // Claude's oauthAccount describes the signed-in login: kept only when it is this seat's (same
     // login and organization), so another seat's is never written back on a switch to this one.
@@ -570,8 +643,8 @@ export function createAccounts({ dataDir, claudeHome, exclusive, poolState, onRe
     const ids = (await load()).map((a) => a.id)
     return ids.every((id) => r.accounts.some((x) => x.id === id)) ? r : fetchUsage(opts)
   }
-  async function fetchUsage({ fresh = false } = {}) {
-    const accounts = await load()
+  async function fetchUsage({ fresh = false, only = null } = {}) {
+    const accounts = (await load()).filter((a) => !only || only.includes(a.id))
     const age = (id) => Date.now() - (usageCache.get(id)?.at || 0)
     const maybe = accounts.filter((a) => fresh || age(a.id) >= USAGE_TTL_MS)
     if (maybe.length) {
@@ -630,6 +703,21 @@ export function createAccounts({ dataDir, claudeHome, exclusive, poolState, onRe
   const cachedUsage = () => new Map([...usageCache].map(([id, c]) => [id, c.value]))
 
   /**
+   * One saved account's reading, received from Anthropic within `maxAgeMs`: the cached one when it is
+   * that recent, else a fresh check of that account alone. null when there is none. Never throws.
+   * (The company guard on a manual switch, Undo and rollback, account.mjs.)
+   */
+  async function readingFor(id, { maxAgeMs = USAGE_TTL_MS } = {}) {
+    try {
+      if (accountsBlocked()) return null
+      const c = usageCache.get(id)?.value
+      if (c && !c.error && Number(c.receivedAt) > Date.now() - maxAgeMs) return c
+      await fetchUsage({ fresh: true, only: [id] })
+      return usageCache.get(id)?.value ?? null
+    } catch { return null }
+  }
+
+  /**
    * Usage of the login in Claude's store only (the sampler, once a minute): read fresh, never
    * refreshed. `{ id, saved, fiveHour, weekly, error? }`, or null when no login is stored. A saved
    * account's reading also updates the menu's cache.
@@ -644,8 +732,14 @@ export function createAccounts({ dataDir, claudeHome, exclusive, poolState, onRe
     if (!o?.accessToken) return null
     let id = null
     try { id = await identify(text, { network: true }) } catch { /* unknown: still measurable */ }
-    const saved = Boolean(id) && (await load()).some((a) => a.id === id)
+    const list = await load()
+    const entry = id ? list.find((a) => a.id === id) : null
+    const saved = Boolean(entry)
     if (saved) await syncSlot(id, text)
+    // An entry whose organization no profile has confirmed learns it from its own live login.
+    if (entry && entry.orgFrom !== 'profile' && o.expiresAt > Date.now()) {
+      try { if (learnOrg(list, entry, await profile(o.accessToken, fetchImpl))) await saveMeta(list) } catch { /* next time */ }
+    }
     let value
     try {
       if (!(o.expiresAt > Date.now())) throw fixed('Token expired — Claude Code refreshes it on its next request')
@@ -837,8 +931,18 @@ export function createAccounts({ dataDir, claudeHome, exclusive, poolState, onRe
     if (!o?.accessToken) return { ok: false, reason: 'no login stored' }
     try {
       const p = await profile(o.accessToken, fetchImpl)
+      const list = await load()
+      const exp = list.find((a) => a.id === expectedId)
+      // The login just written from the expected entry's slot tells its organization ("switch to it
+      // once first"), unless no profile confirmed it yet and another entry of the login has that org.
+      if (exp && exp.orgFrom !== 'profile' && learnOrg(list, exp, p)) {
+        await saveMeta(list)
+        return { ok: true }
+      }
       // By login and organization: the other seat of the same login is a different account.
-      if (seatOf(await load(), p).id !== expectedId) return { ok: false, reason: 'signed in to a different account' }
+      const r = seatOf(list, p)
+      if (r.unknown) return { ok: false, reason: 'organization unknown' }
+      if (r.id !== expectedId) return { ok: false, reason: 'signed in to a different account' }
       return { ok: true }
     } catch (e) {
       if (e.rejected) return { ok: false, reason: 'login rejected', expiresAt: expiresOf(o) }
@@ -866,6 +970,6 @@ export function createAccounts({ dataDir, claudeHome, exclusive, poolState, onRe
 
   return {
     headroom, load, list, usage, cachedUsage, activeUsage, capture, addStart, addFinish, addCancel, rename, remove,
-    readLive: () => live().read(), identify, syncSlot, activate, restoreLive, readOauthAccount, writeOauthAccount, checkActive,
+    readLive: () => live().read(), identify, syncSlot, activate, restoreLive, readOauthAccount, writeOauthAccount, checkActive, readingFor,
   }
 }

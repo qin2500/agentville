@@ -20,7 +20,7 @@ const WORK_ID = `${UUID.A}.99998888`
 // A (personal Max) and W: the same login (A's uuid and email) in a company Team organization.
 const PEOPLE = {
   A: { email: 'a@example.com', five: 10, week: 20, org: { uuid: ORG.P, name: 'Personal', type: 'claude_max' } },
-  W: { email: 'a@example.com', five: 5, week: 5, uuid: UUID.A, org: { uuid: ORG.W, name: 'Example Co', type: 'claude_team' } },
+  W: { email: 'a@example.com', five: 5, week: 5, uuid: UUID.A, org: { uuid: ORG.W, name: 'Example Co', type: 'claude_team' }, extra: { is_enabled: false } },
 }
 
 async function setup() {
@@ -157,7 +157,7 @@ test('live detection by profile (tokens no slot knows) tells the two seats apart
   } finally { await t.done() }
 })
 
-test('seatOf: first org keeps the uuid, another org gets a suffix, unknown org matches by uuid', () => {
+test('seatOf: first org keeps the uuid, another org gets a suffix; an unknown org or an org-less entry never claims', () => {
   const u = 'aaaaaaaa-1111-4111-8111-111111111111'
   assert.deepEqual(seatOf([], { uuid: u, orgId: ORG.P }), { id: u, entry: null })
   const p = { id: u, orgId: ORG.P }
@@ -165,9 +165,11 @@ test('seatOf: first org keeps the uuid, another org gets a suffix, unknown org m
   assert.deepEqual(seatOf([p], { uuid: u, orgId: ORG.W }), { id: `${u}.99998888`, entry: null })
   const w = { id: `${u}.99998888`, accountUuid: u, orgId: ORG.W }
   assert.equal(seatOf([p, w], { uuid: u, orgId: ORG.W }).entry, w)
-  assert.equal(seatOf([p, w], { uuid: u, orgId: null }).entry, p, 'org unknown: the first seat')
-  assert.equal(seatOf([{ id: u }], { uuid: u, orgId: ORG.W }).id, u, 'an entry with no recorded org claims it')
-  assert.ok(isSeat(p, { uuid: u, orgId: ORG.P }) && !isSeat(p, { uuid: u, orgId: ORG.W }) && isSeat(p, { uuid: u, orgId: null }))
+  assert.deepEqual(seatOf([p, w], { uuid: u, orgId: null }), { id: null, entry: null, unknown: true }, 'org unknown: unknown, never the first seat')
+  assert.deepEqual(seatOf([], { uuid: u, orgId: null }), { id: u, entry: null }, 'a login never saved: its bare id')
+  const bare = { id: u }
+  assert.deepEqual(seatOf([bare], { uuid: u, orgId: ORG.W }), { id: null, entry: null, unresolved: [bare] }, 'an entry with no recorded org never claims it')
+  assert.ok(isSeat(p, { uuid: u, orgId: ORG.P }) && !isSeat(p, { uuid: u, orgId: ORG.W }) && !isSeat(p, { uuid: u, orgId: null }) && !isSeat(bare, { uuid: u, orgId: ORG.P }))
   assert.equal(orgSuffix('org'), orgSuffix('org'), 'a non-hex org id still gives a stable suffix')
   assert.match(`${u}.${orgSuffix('org')}`, ACCOUNT_ID_RE)
 })

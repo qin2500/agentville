@@ -17,7 +17,7 @@ const reply = (status, body) => ({ status, ok: status < 300, headers: { get: () 
 const fetch = async (url, opts) => {
   const key = /at-([AB])-/.exec(opts?.headers?.authorization || '')?.[1]
   if (!key) return reply(401, {})
-  if (String(url).endsWith('/api/oauth/profile')) return reply(200, { account: { uuid: UUID[key], email: `${key.toLowerCase()}@example.com` } })
+  if (String(url).endsWith('/api/oauth/profile')) return reply(200, { account: { uuid: UUID[key], email: `${key.toLowerCase()}@example.com` }, organization: { uuid: `org-${key}`, organization_type: "claude_max" } })
   return reply(404, {})
 }
 
