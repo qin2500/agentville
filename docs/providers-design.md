@@ -362,8 +362,16 @@ list its children's new ids. At most 2 run at once, 2 s apart (like `usage-pause
   3. → `undone`. Files are never reverted.
 
   If the source is still exhausted, the confirm warns: "it will wait on the limit".
-- **No automatic hand-back** when the source recovers: each handoff costs context. The new agent's menu offers
-  "Hand back to Claude", which is a normal handoff in the other direction with a fresh note.
+- **Automatic hand-back** when the source recovers (no current episode for it), only for automatic records in
+  `done` whose new agent is no longer working: finished, idle, failed, gone, or stalled (no activity for 30 min).
+  It runs the Undo steps above (the new agent is stopped only if it still shows as live). A new agent that is still
+  working is left alone and checked again on later ticks. Never for manual handoffs, for records whose old agent was
+  never stopped (`old agent still running`, `close the old terminal`), for mode `off`, or for records made before the
+  feature first ran (`handbackSince` in `handoffs.json`). One record at a time, 2 s apart, at most 3 tries, 5 min
+  apart. `handback` and `undoResumeAt` are saved before each side effect; after a restart with a resume already out,
+  the old agent is never resumed again (it is marked `undone` if it shows up live, else the hand-back is `failed`).
+  Each outcome is one `handback` line in the account log. The new agent's menu still offers "Hand back to Claude",
+  a normal handoff in the other direction with a fresh note.
 - `account-log.jsonl` gets one `handoff` line per record transition to `done`, `failed` or `undone`. It holds ids,
   providers and states only, never prompt or note text.
 
@@ -371,6 +379,10 @@ list its children's new ids. At most 2 run at once, 2 s apart (like `usage-pause
 
 - The `usage-pause` instance per provider only pauses agents that the handoff flow left with no target (it asks
   `handoff.covers(agentId)`).
+- On resume it asks `handoff.resumeOwner(agentId, pauseSince)` so one agent is never resumed by both: `handoff`
+  (handed off and stopped, or already undone during this pause: only the hand-back / Undo resumes it), `pending`
+  (a handoff still in flight: deferred and asked again on later ticks, up to 6 h), or `pause` (no handoff took it,
+  or it was cancelled or failed, or the old agent was never stopped: usage-pause sends the resume text).
 - `sub-limit` and the stale-login nudges skip agents whose `handoff.state` is non-terminal.
 
 ---

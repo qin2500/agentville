@@ -308,9 +308,13 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
     } })
   // Every account out (auto-switch blocked): tell the top-level agents once to checkpoint and wait, hold every
   // automated nudger, and tell them once to continue when an account has room again (usage-pause.mjs).
-  // Only agents the handoff flow left with no target are paused (§3.6: handoff.covers).
+  // Only agents the handoff flow left with no target are paused (§3.6: handoff.covers). The resume side sees every
+  // agent and asks handoff.resumeOwner who resumes each one, so a handed-off agent is resumed by exactly one of the
+  // two: the hand-back (Undo) when it was handed off and stopped, usage-pause otherwise.
   const usagePause = createUsagePause({ dataDir, selfId: selfId(),
-    agents: async () => (await snapshot()).agents.filter((a) => !handoffs?.covers(a.id)),
+    agents: async () => (await snapshot()).agents,
+    covered: (id) => Boolean(handoffs?.covers(id)),
+    owner: (id, since) => (handoffs?.resumeOwner ? handoffs.resumeOwner(id, since) : 'pause'),
     blocked: async () => (await sampler.info()).blocked,
     canRequest: subLimitRoom,
     deliverTo: async (id, text) => {

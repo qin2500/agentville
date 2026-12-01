@@ -253,7 +253,7 @@ test('GET/POST /api/usage-pause', async () => {
   const base = `http://127.0.0.1:${server.address().port}`
   try {
     const get = await (await fetch(`${base}/api/usage-pause`)).json()
-    assert.deepEqual(get, { enabled: true, state: 'running', since: null, until: null, reason: null, agents: [], resumed: [] })
+    assert.deepEqual(get, { enabled: true, state: 'running', since: null, until: null, reason: null, agents: [], resumed: [], deferred: [] })
     const post = (body, type = 'application/json') => fetch(`${base}/api/usage-pause`, { method: 'POST', headers: { origin: base, 'content-type': type }, body: JSON.stringify(body) })
     const off = await post({ enabled: false })
     assert.equal(off.status, 200)

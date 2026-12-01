@@ -7,6 +7,7 @@
  *   any pre-start state -> cancelled   (source recovered, no target has room, handoff turned off, dismissed)
  *   starting|started    -> failed      (start failed / the new agent never appeared; one auto retry after 2 min)
  *   started|done        -> undone      (Undo: stop the new agent, resume the old one; files are never reverted)
+ *   done                -> undone      (automatic hand-back, below)
  *
  * Rules:
  * - `hid = sha256(agentId + episodeId).slice(0, 16)`: the same agent in the same episode is always one record,
@@ -17,6 +18,14 @@
  * - Children before parents; at most `concurrency` (2) records run at once, `staggerMs` (2 s) apart.
  * - Hops: at most `maxHops` handoffs per lineage per 6 h (automatic handoffs only; a manual one is the user's call).
  * - Logs carry ids, providers and states only, never prompt or note text.
+ *
+ * Automatic hand-back (§3.5): once the source provider has room again (no current episode for it), an automatic
+ * record in `done` whose new agent is no longer working (finished, idle, failed, gone or stalled) is undone through
+ * the same path as the Undo button: stop the new agent if it still runs, resume the old one with UNDO_PROMPT.
+ * A new agent that is still live and working is left alone (it is checked again on later ticks). Manual handoffs,
+ * records whose old agent was never stopped, and records made before this feature first ran (`handbackSince`) are
+ * never handed back. One record at a time, `staggerMs` apart, at most `HANDBACK_MAX_ATTEMPTS` tries each. Intent
+ * (`handback`, then `undoResumeAt`) is saved before every side effect, so a restart never resumes the old agent twice.
  *
  * Dependencies are injected (adapters, note builder, launch ledger, provider state) so tests use fakes.
  */
@@ -43,6 +52,11 @@ export const CONCURRENCY = 2
 export const HOP_WINDOW_MS = 6 * 3600 * 1000
 export const LIMIT_GRACE_MS = 5 * 60 * 1000
 export const KEEP_MS = 14 * 24 * 3600 * 1000
+/** A live new agent with no activity for this long counts as stalled and is handed back. */
+export const HANDBACK_STALL_MS = 30 * 60 * 1000
+export const HANDBACK_MAX_ATTEMPTS = 3
+export const HANDBACK_RETRY_MS = 5 * 60 * 1000
+const IDLE_LIFECYCLES = new Set(['idle', 'failed', 'dead', 'stopped', 'error', 'done'])
 const TRANSCRIPT_MAX_BYTES = 2 * 1024 * 1024
 const DEFAULT_PROMPT_MAX = 16000
 
@@ -116,6 +130,7 @@ export function createHandoffs({
   sleep = (ms) => new Promise((r) => setTimeout(r, ms)), selfId = null,
   pollMs = POLL_MS, idleMaxMs = IDLE_MAX_MS, appearMaxMs = APPEAR_MAX_MS, retryMs = RETRY_MS,
   staggerMs = STAGGER_MS, concurrency = CONCURRENCY, projects = async () => undefined,
+  stallMs = HANDBACK_STALL_MS, handbackRetryMs = HANDBACK_RETRY_MS, handbackMaxAttempts = HANDBACK_MAX_ATTEMPTS,
 }) {
   const file = path.join(dataDir, 'handoffs.json')
   const noteDir = path.join(dataDir, 'handoffs')
@@ -126,12 +141,20 @@ export function createHandoffs({
   let lastStartAt = 0
   let ticking = null
   let saving = Promise.resolve()
+  const undoing = new Map() // hid -> undo promise: a manual Undo and the hand-back never run on one record at once
+  let handingBack = null
+  let lastMode = 'auto'
+  // One-time cutoff: records that existed before hand-back first ran are never handed back automatically.
+  const sinceMissing = !Number.isFinite(db.handbackSince)
+  if (sinceMissing) db.handbackSince = now()
+  let sinceSaved = !sinceMissing
 
   function loadSync() {
     let s = null
     try { s = JSON.parse(fs.readFileSync(file, 'utf8')) } catch { s = null }
     const out = { version: 1, episodes: {}, records: {} }
     if (!s || typeof s !== 'object') return out
+    if (Number.isFinite(s.handbackSince)) out.handbackSince = s.handbackSince
     if (s.episodes && typeof s.episodes === 'object') for (const [p, e] of Object.entries(s.episodes)) if (e?.id) out.episodes[p] = e
     if (s.records && typeof s.records === 'object') {
       for (const [id, r] of Object.entries(s.records)) if (r && r.id === id && STATES.includes(r.state) && r.from?.agentId) out.records[id] = r
@@ -251,9 +274,10 @@ export function createHandoffs({
   }
   /** Resolves once nothing is queued or running (tests; graceful shutdown). */
   async function idle() {
-    while (pumping || active.size) {
+    while (pumping || active.size || handingBack) {
       await pumping
       await Promise.all([...active.values()])
+      await handingBack
     }
   }
 
@@ -425,7 +449,9 @@ export function createHandoffs({
   async function tickOnce() {
     const st = await stateNow()
     const c = await cfg()
+    lastMode = c.mode
     const t = now()
+    if (!sinceSaved) { sinceSaved = true; await save() }
     // Episodes that ended cancel the records that hadn't started yet (the runners also check this).
     for (const r of Object.values(db.records)) {
       if (!r.manual && PRE_START.has(r.state) && !active.has(r.id) && db.episodes[r.from.provider]?.id !== r.episode) await cancel(r, 'source recovered')
@@ -454,6 +480,7 @@ export function createHandoffs({
       }
       if (!TERMINAL.has(r.state) && !(r.state === 'planned' && r.awaiting)) enqueue(r.id)
     }
+    if (c.mode !== 'off') startHandback()
     prune()
     return info()
   }
@@ -535,21 +562,36 @@ export function createHandoffs({
 
   /** Undo (only from `started` or `done`): stop the new agent, resume the old one. Files are never reverted. */
   async function undo(id) {
-    let r = need(id)
+    need(id)
     if (active.has(id)) await active.get(id)
-    r = need(id)
+    while (undoing.has(id)) await undoing.get(id).catch(() => {})
+    const p = undoCore(need(id))
+    undoing.set(id, p)
+    try { return await p } finally { if (undoing.get(id) === p) undoing.delete(id) }
+  }
+
+  /** A later hop from the new agent (A->B, then B->C) that isn't undone/cancelled/failed, if any. */
+  function laterHop(r) {
+    const isNew = (id) => Boolean(id) && (id === r.to.agentId || (r.to.ref && (id === r.to.ref || id.endsWith(`:${r.to.ref}`))))
+    return Object.values(db.records).find((x) => x.id !== r.id && isNew(x.from.agentId) && !['undone', 'cancelled', 'failed'].includes(x.state)) || null
+  }
+
+  /**
+   * The Undo steps. `stopNew`: 'auto' (the button: stop unless the scan says it isn't live) or false (the
+   * hand-back already knows the new agent isn't running). `undoResumeAt` is saved right before the resume is sent,
+   * so a restart in between is seen by the hand-back and never resumes twice.
+   */
+  async function undoCore(r, { stopNew = 'auto', all = null } = {}) {
     if (!['started', 'done'].includes(r.state)) throw err(`handoff is ${r.state}`, 409)
     // A later hop from the new agent (A->B, then B->C): undoing A->B now would resume A while C still runs.
     // Cancelled and failed hops never got that far (and can't be undone), so they don't block.
-    const isNew = (id) => Boolean(id) && (id === r.to.agentId || (r.to.ref && (id === r.to.ref || id.endsWith(`:${r.to.ref}`))))
-    const later = Object.values(db.records)
-      .find((x) => x.id !== r.id && isNew(x.from.agentId) && !['undone', 'cancelled', 'failed'].includes(x.state))
+    const later = laterHop(r)
     if (later) throw Object.assign(err(`undo the later handoff first (${later.id}: ${later.from.provider} -> ${later.to.provider}, ${later.state})`, 409), { laterId: later.id })
     const source = adapter(r.from.provider)
     const target = adapter(r.to.provider)
     if (!source?.capabilities?.resume || typeof source.resumePlan !== 'function') throw err(`${source?.label || r.from.provider} agents can't be resumed`, 409)
-    const all = await list()
-    if (r.to.agentId || r.to.ref) {
+    all ??= await list()
+    if (stopNew && (r.to.agentId || r.to.ref)) {
       const fresh = all.find((a) => a.id === r.to.agentId) || all.find((a) => matchesNew(a, r))
       if (!fresh || fresh.live !== false) {
         const newAgent = fresh || { id: r.to.agentId || `${r.to.provider}:${r.to.ref}`, provider: r.to.provider, jobId: r.to.refs?.jobId, runId: r.to.refs?.runId, sessionId: r.to.refs?.sessionId }
@@ -560,11 +602,123 @@ export function createHandoffs({
     }
     await set(r, { undoStoppedAt: now() })
     const old = all.find((a) => a.id === r.from.agentId)
+    let plan
+    try { plan = await source.resumePlan(fromAgent(r, old), { prompt: UNDO_PROMPT(target?.label || r.to.provider, r.notePath) }) } catch { plan = null }
+    if (!plan) throw err('the new agent was stopped, but the old one could not be resumed', 502)
+    await set(r, { undoResumeAt: now() })
     let res
-    try { res = await source.run(await source.resumePlan(fromAgent(r, old), { prompt: UNDO_PROMPT(target?.label || r.to.provider, r.notePath) })) } catch { res = { ok: false } }
-    if (!res?.ok) throw err('the new agent was stopped, but the old one could not be resumed', 502)
-    await set(r, { state: 'undone' })
+    try { res = await source.run(plan) } catch { res = { ok: false } }
+    if (!res?.ok) {
+      await set(r, { undoResumeAt: undefined }) // it definitely did not go out: a retry may send it
+      throw err('the new agent was stopped, but the old one could not be resumed', 502)
+    }
+    await set(r, { state: 'undone', undoResumeAt: undefined })
     return view(r)
+  }
+
+  // ---- automatic hand-back (see the header) ----
+  /** The old agent was never stopped (stop failed, or an interactive session): usage-pause owns it, not the hand-back. */
+  const oldStillRunning = (r) => r.warning === 'old agent still running' || r.note === 'close the old terminal'
+  const handbackOpen = (r) => !r.handback || ['waiting', 'retry', 'running'].includes(r.handback.state)
+  /** Records the hand-back may act on now. Sync, over the db only. */
+  function handbackCandidates(t) {
+    return Object.values(db.records).filter((r) => !r.manual && ['started', 'done'].includes(r.state)
+      && Number(r.createdAt) >= db.handbackSince && !db.episodes[r.from.provider]
+      && !active.has(r.id) && !queue.includes(r.id) && !undoing.has(r.id) && !oldStillRunning(r) && handbackOpen(r)
+      && !(r.handback?.state === 'retry' && t - (r.handback.at || 0) < handbackRetryMs))
+  }
+  /** 'working' | 'idle' | 'stalled' for an agent from the scan. */
+  function workState(a, t) {
+    if (a.neverStarted || !a.live) return 'idle'
+    if (a.bucket === 'resting' || a.bucket === 'done' || a.done || IDLE_LIFECYCLES.has(a.lifecycle)) return 'idle'
+    const last = Number(a.lastActivityAt) || 0
+    if (last && t - last >= stallMs) return 'stalled'
+    return 'working'
+  }
+  const handbackLog = (r, result, why) => safeLog({ at: now(), action: 'handback', id: r.id, episode: r.episode,
+    fromProvider: r.from.provider, fromAgentId: r.from.agentId, toProvider: r.to.provider, toAgentId: r.to.agentId || null,
+    result, ...(why ? { why } : {}) })
+
+  function startHandback() {
+    if (handingBack || !handbackCandidates(now()).length) return handingBack
+    handingBack = (async () => {
+      let first = true
+      for (const r of handbackCandidates(now())) {
+        if ((await cfg()).mode === 'off') return
+        if (!first && staggerMs > 0) await sleep(staggerMs)
+        first = false
+        // Re-check: a manual Undo, a new episode or a runner may have taken it in the meantime.
+        if (!handbackCandidates(now()).includes(r)) continue
+        const p = handBackOne(r).catch(() => {})
+        undoing.set(r.id, p)
+        try { await p } finally { if (undoing.get(r.id) === p) undoing.delete(r.id) }
+      }
+    })().finally(() => { handingBack = null })
+    return handingBack
+  }
+
+  async function handBackOne(r) {
+    const t = now()
+    const all = await list()
+    if (!all.length) return // a scan hiccup: try again next tick
+    const old = all.find((a) => a.id === r.from.agentId)
+    // A restart after the resume went out: never send it blindly again.
+    if (r.undoResumeAt) {
+      if (old?.live) { await set(r, { state: 'undone', undoResumeAt: undefined, handback: { ...r.handback, state: 'done', at: t } }); return handbackLog(r, 'undone') }
+      if (t - r.undoResumeAt < appearMaxMs) return
+      await set(r, { handback: { ...r.handback, state: 'failed', at: t, error: 'resume unconfirmed after a restart' } })
+      return handbackLog(r, 'failed', 'resume unconfirmed after a restart')
+    }
+    if (laterHop(r)) return // the later hop is handed back first; this one waits
+    if (old?.live) {
+      await set(r, { handback: { state: 'skipped', at: t, error: 'old agent already running' } })
+      return handbackLog(r, 'skipped', 'old agent already running')
+    }
+    const fresh = all.find((a) => a.id === r.to.agentId) || all.find((a) => matchesNew(a, r))
+    let verdict
+    if (fresh) verdict = workState(fresh, t)
+    else {
+      // Not in the scan: ask the target adapter. Only a clear "not running" answer counts.
+      let act = 'unknown'
+      try { act = await adapter(r.to.provider)?.activity?.({ id: r.to.agentId || `${r.to.provider}:${r.to.ref}`, provider: r.to.provider, jobId: r.to.refs?.jobId, runId: r.to.refs?.runId, sessionId: r.to.refs?.sessionId, cwd: r.from.cwd }) } catch { act = 'unknown' }
+      verdict = ['gone', 'idle', 'limit'].includes(act) ? 'gone' : 'working'
+    }
+    if (verdict === 'working') {
+      if (r.handback?.state !== 'waiting') await set(r, { handback: { state: 'waiting', at: t, attempts: r.handback?.attempts || 0 } })
+      return
+    }
+    const attempts = (r.handback?.attempts || 0) + 1
+    await set(r, { handback: { state: 'running', at: t, attempts, verdict } })
+    try {
+      // Stop the new agent only when the scan shows it live (idle-but-live or stalled); a gone one has nothing to stop.
+      await undoCore(r, { stopNew: verdict === 'gone' ? false : 'auto', all })
+      await set(r, { handback: { ...r.handback, state: 'done', at: now() } })
+      handbackLog(r, 'undone', verdict)
+    } catch (e) {
+      const why = String(e?.message || 'failed').slice(0, 200)
+      const final = attempts >= handbackMaxAttempts || e?.status === 409
+      await set(r, { handback: { ...r.handback, state: final ? 'failed' : 'retry', at: now(), error: why } })
+      handbackLog(r, final ? 'failed' : 'retry', why)
+    }
+  }
+
+  /**
+   * usage-pause asks this when it resumes a paused agent (one owner per agent, never both):
+   * - 'handoff': the handoff flow owns it. Its old agent was stopped and handed off (`done`), so only the
+   *   hand-back may resume it (via Undo), or it was already resumed by an Undo during this pause. usage-pause sends nothing.
+   * - 'pending': a handoff for it is still in flight (or will retry). usage-pause waits and asks again later.
+   * - 'pause': no handoff took it (none, cancelled, failed, or the old agent was never stopped): usage-pause resumes it.
+   * `since`: the pause's start; terminal records older than it belong to an earlier pause and are ignored.
+   */
+  function resumeOwner(agentId, since = 0) {
+    const rs = Object.values(db.records).filter((r) => r.from.agentId === agentId
+      && !(['failed', 'cancelled', 'undone'].includes(r.state) && Number(r.updatedAt) < Number(since || 0)))
+    if (rs.some((r) => r.state === 'done' && !oldStillRunning(r))) return 'handoff'
+    const willRetry = (r) => r.state === 'failed' && !r.dismissed && (r.attempts || 0) < 2 && lastMode !== 'off'
+      && (r.manual || db.episodes[r.from.provider]?.id === r.episode)
+    if (rs.some((r) => !TERMINAL.has(r.state) || willRetry(r))) return 'pending'
+    if (rs.some((r) => r.state === 'undone')) return 'handoff'
+    return 'pause'
   }
 
   // ---- reads ----
@@ -594,5 +748,5 @@ export function createHandoffs({
   }
   const info = () => ({ episodes: { ...db.episodes }, records: listRecords() })
 
-  return { tick, idle, start, approve, retry, dismiss, undo, list: listRecords, get, covers, inFlight, annotate, info }
+  return { tick, idle, start, approve, retry, dismiss, undo, list: listRecords, get, covers, inFlight, resumeOwner, annotate, info }
 }
