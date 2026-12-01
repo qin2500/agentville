@@ -155,7 +155,7 @@ const lowOf = (list) => new Set(list.filter((a) => a.lowPriority === true).map((
  * Company (Team/Enterprise) seats: the last resort (see the top of this file). An unknown orgKind counts as company:
  * only `orgKind === 'personal'` is personal. Claude accounts only: another provider's rows are never company.
  */
-export const companyOf = (list, provider = 'claude') => new Set(provider !== 'claude' ? [] : list.filter((a) => a.orgKind !== 'personal').map((a) => a.id))
+export const companyOf = (list, provider = 'claude') => new Set(provider !== 'claude' ? [] : list.filter((a) => (a.provider || 'claude') === 'claude' && a.orgKind !== 'personal').map((a) => a.id))
 export const LAST_RESORT_NOTE = 'company account: last resort, no personal account has room'
 export const OFF_COMPANY_NOTE = 'off the company account: a personal account has room'
 export const PARK_NOTE = 'off the company account: parked on the personal account that frees up soonest'
