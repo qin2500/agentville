@@ -74,6 +74,18 @@ test('handoffId: 16 hex chars from sha256(agentId + episodeId)', () => {
   assert.notEqual(handoffId('claude:a', 'claude-1'), handoffId('claude:a', 'claude-2'))
 })
 
+test('a target that cannot read outside its workspace gets no note path in the prompt', async () => {
+  const w = world()
+  w.agents.push(job('claude:j1'))
+  const h = w.make()
+  w.adapters.gemini.capabilities.readsOutsideWorkspace = false
+  await run(h)
+  const [r] = h.list()
+  const [s] = w.starts()
+  assert.match(s.prompt, /fix the bug/)
+  assert.ok(!s.prompt.includes(r.notePath))
+})
+
 test('happy path: wait, note, start, confirm, then stop the old agent', async () => {
   const w = world()
   w.agents.push(job('claude:j1'))

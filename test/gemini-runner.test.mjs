@@ -20,6 +20,7 @@ const mode = process.env.AGENTVILLE_FAKE_MODE || 'ok'
 const out = (o) => console.log(JSON.stringify(o))
 if (mode === 'auth') { console.log(${JSON.stringify(AUTH_FAIL_LINE)}); console.error('Authentication required. Please visit the URL to log in:'); process.exit(1) }
 out({ event: 'init', conversation_id: conv, init: { cwd: process.cwd(), tools: ['run_command'], permission_mode: 'request-review', model: 'gemini-x' } })
+if (mode === 'denied') { out({ event: 'result', result: { conversation_id: conv, status: 'SUCCESS', response: '', num_turns: 1, denied_actions: [{ action: 'read_file', display_name: 'ReadFile' }] } }); console.error('jetski: no output produced - a tool required the "read_file" permission that headless mode cannot prompt for'); process.exit(0) }
 if (mode === 'hang') setInterval(() => {}, 1000)
 else if (mode === 'quota') { out({ event: 'result', result: { conversation_id: conv, status: 'ERROR', response: '', error: 'RESOURCE_EXHAUSTED: Model quota reached' } }); process.exit(1) }
 else {
@@ -215,4 +216,30 @@ test('launchTarget: POSIX/agy.exe spawn the bin directly; a Windows .cmd shim ru
   assert.equal(inner.file, 'C:\\cmd.exe'); assert.deepEqual(inner.args.slice(0, 3), ['/d', '/s', '/c']); assert.equal(inner.opts.windowsVerbatimArguments, true)
   const exe = launchTarget('C:\\Users\\u\\AppData\\Local\\agy\\bin\\agy.exe', ['-p', 'x'], { platform: 'win32', electron: true })
   assert.equal(exe.file, 'C:\\Users\\u\\AppData\\Local\\agy\\bin\\agy.exe'); assert.deepEqual(exe.env, {})
+})
+
+// Real shape from the 2026-12-01 incident: SUCCESS, empty response, read_file auto-denied.
+const DENIED_OUT = '{"event":"init","conversation_id":"c1","init":{"model":"m"}}\n'
+  + '{"event":"result","result":{"conversation_id":"c1","status":"SUCCESS","response":"","num_turns":1,"denied_actions":[{"action":"read_file","display_name":"ReadFile"}]}}\n'
+const NO_OUTPUT_ERR = 'jetski: no output produced — a tool required the "read_file" permission that headless mode cannot prompt for, so it was auto-denied.'
+
+test('parseEvents keeps denied_actions', () => {
+  assert.deepEqual(parseEvents(DENIED_OUT).denied, ['read_file'])
+})
+
+test('classifyTurn: empty SUCCESS with denied actions or "no output produced" is an error naming the tool', () => {
+  const c = classifyTurn(parseEvents(DENIED_OUT), { exitCode: 0 })
+  assert.equal(c.state, 'error'); assert.match(c.error, /read_file/)
+  const d = classifyTurn({ status: 'SUCCESS', response: '', denied: [] }, { stderr: NO_OUTPUT_ERR, exitCode: 0 })
+  assert.equal(d.state, 'error'); assert.match(d.error, /read_file/)
+  assert.equal(classifyTurn({ status: 'SUCCESS', response: 'done', denied: ['read_file'] }, { exitCode: 0 }).state, 'idle')
+  assert.equal(classifyTurn({ status: 'SUCCESS', response: '', denied: [] }, { exitCode: 0 }).state, 'idle')
+})
+
+test('a finished run with denied actions ends as error in the runner state', async () => {
+  const { dir, runner, env } = setup()
+  env.AGENTVILLE_FAKE_MODE = 'denied'
+  const st = runner.start({ cwd: dir, prompt: 'x' })
+  const done = await waitFor(() => { const s = runner.refresh(st.runId); return s.state !== 'running' && s })
+  assert.equal(done.state, 'error'); assert.match(done.error, /read_file/)
 })

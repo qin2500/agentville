@@ -10,6 +10,8 @@ test('gemini adapter drives agy: conforms, label, no switcher, no yolo', async (
   assert.equal(gemini.label, 'Gemini (Antigravity)')
   assert.equal(gemini.switcher, null)
   assert.equal(gemini.capabilities.accounts, true)
+  assert.equal(gemini.capabilities.readsOutsideWorkspace, false)
+  assert.ok(gemini.options().promptMax >= 32000)
   assert.deepEqual(gemini.sessionEnv, ['AGENTVILLE_AGENT_ID'])
   assert.deepEqual(MODES, ['', 'auto', 'plan'])
   const a = await gemini.available()

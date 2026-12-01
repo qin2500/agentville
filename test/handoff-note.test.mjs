@@ -41,3 +41,10 @@ test('notePrompt respects max', () => {
   assert.ok(p.includes('handoffs/x.md'))
   assert.equal(notePrompt('short', 5000).endsWith('short'), true)
 })
+
+test('notePrompt without a notePath inlines the whole note and never points at a file', () => {
+  const p = notePrompt('# Handoff\nTask: fix it\n', 4000)
+  assert.match(p, /Task: fix it/); assert.ok(!/full note is at/.test(p))
+  const cut = notePrompt('x'.repeat(5000), 1000)
+  assert.ok(cut.length <= 1000); assert.ok(!/read the full note file/.test(cut))
+})

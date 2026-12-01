@@ -98,7 +98,7 @@ export function joinDelta(have, d) {
  *      lastAssistant, events, sessionId (= conversationId) }
  */
 export function parseEvents(text) {
-  const out = { conversationId: null, model: null, status: null, response: '', error: null, toolErrors: [], usage: null, lastAssistant: '', events: 0 }
+  const out = { conversationId: null, model: null, status: null, response: '', error: null, toolErrors: [], denied: [], usage: null, lastAssistant: '', events: 0 }
   const steps = new Map() // step key -> { index, text }
   let turn = 0
   for (const line of String(text).split(/\r?\n/)) {
@@ -133,6 +133,7 @@ export function parseEvents(text) {
       out.response = str(r.response)
       out.error = errText(r.error) || null
       out.usage = obj(r.usage) || out.usage
+      if (Array.isArray(r.denied_actions)) out.denied = r.denied_actions.map((d) => str(obj(d)?.action) || str(obj(d)?.display_name)).filter(Boolean)
       out.conversationId = str(r.conversation_id) || str(e.conversation_id) || out.conversationId
     }
   }
@@ -193,6 +194,13 @@ export function classifyTurn(ev, { stderr = '', exitCode = null } = {}) {
   if (quotaHit) return { state: 'limit', limitText: quotaHit }
   const authHit = [ev?.error, stderr, failed ? ev?.response : ''].find((t) => isAuthText(t))
   if (failed && authHit) return { state: 'error', auth: true, error: 'Antigravity sign-in needed: run agy once in a terminal and sign in' }
+  // A run that did nothing because headless mode auto-denied a tool is a failure, not a success.
+  const denied = ev?.denied || []
+  const noOutput = /no output produced/i.test(stderr)
+  if (!failed && !(ev?.response || '').trim() && (denied.length || noOutput)) {
+    const what = denied.length ? [...new Set(denied)].join(', ') : (stderr.match(/"([\w.-]+)" permission/)?.[1] || 'a tool')
+    return { state: 'error', error: `Produced no output: the tool permission ${what} was denied (headless mode cannot prompt)` }
+  }
   if (failed) return { state: 'error', error: ev?.error || stderr.trim().slice(-2000) || `exit ${exitCode}` }
   if (status || exitCode === 0) return { state: 'idle' }
   return { state: 'exited' } // process vanished with no result
@@ -298,7 +306,7 @@ export function createRunner({
     if (ev.usage && JSON.stringify(ev.usage) !== JSON.stringify(st.stats)) patch.stats = ev.usage
     const running = st.pid && st.state === 'running' && isAlive(st.pid) && ev.status == null
     if (!running && st.state === 'running') {
-      const stderr = ev.status === 'SUCCESS' ? '' : readFrom(path.join(dirOf(runId), 'err.log'), st.errOffset).slice(-4000)
+      const stderr = ev.status === 'SUCCESS' && !(ev.denied.length && !ev.response.trim()) ? '' : readFrom(path.join(dirOf(runId), 'err.log'), st.errOffset).slice(-4000)
       const c = classifyTurn(ev, { stderr, exitCode: st.exitCode })
       patch.state = c.state
       if (c.state === 'limit') { const at = now(); patch.limitStop = { at, resetsAt: at + QUOTA_RETRY_MS, kind: 'limit', text: scrub(c.limitText) } }

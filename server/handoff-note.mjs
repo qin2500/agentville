@@ -127,6 +127,6 @@ export function notePrompt(note, max, { notePath } = {}) {
   const head = `${PREAMBLE}${pointer}\n\n`
   const body = String(note ?? '')
   const room = Math.max(0, budget - head.length)
-  const cutBody = body.length > room ? `${body.slice(0, Math.max(0, room - 40)).trimEnd()}\n\n[note cut; read the full note file]` : body
+  const cutBody = body.length > room ? `${body.slice(0, Math.max(0, room - 40)).trimEnd()}\n\n${notePath ? '[note cut; read the full note file]' : '[note cut]'}` : body
   return head + cutBody
 }

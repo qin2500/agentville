@@ -51,7 +51,7 @@ export const MODELS = ['', 'gemini-4-neon-high', 'gemini-4-neon-xhigh', 'gemini-
 export const MODES = ['', 'auto', 'plan']
 /** Older Gemini CLI / agent-start names that mean the default. */
 const MODE_ALIAS = { default: '', auto_edit: '', 'accept-edits': '' }
-export const PROMPT_MAX = 8000
+export const PROMPT_MAX = 32000 // agy takes long prompts; the handoff note goes in whole because a run can't read outside its workspace
 export const NAME_MAX = 80
 
 let dataDir = null
@@ -156,7 +156,7 @@ export default {
   label: 'Gemini (Antigravity)',
   harness: 'gemini-cli',
   // accounts: display only (one "Antigravity sign-in" entry); switcher is null.
-  capabilities: { start: true, stop: true, resume: true, fork: false, message: false, accounts: HAS_ACCOUNTS, usage: 'estimate', handoffTarget: true },
+  capabilities: { start: true, stop: true, resume: true, fork: false, message: false, accounts: HAS_ACCOUNTS, usage: 'estimate', handoffTarget: true, readsOutsideWorkspace: false },
 
   // environment
   home: () => (scanMod?.home ? scanMod.home() : process.env.AGENTVILLE_AGY_HOME || os.homedir()),

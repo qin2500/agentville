@@ -371,7 +371,7 @@ export function createHandoffs({
     try { max = Number(target.options?.()?.promptMax) || DEFAULT_PROMPT_MAX } catch { /* default */ }
     let notes = ''
     try { notes = await fsp.readFile(rec.notePath, 'utf8') } catch { notes = '' }
-    const prompt = notePrompt(notes, max, { notePath: rec.notePath })
+    const prompt = notePrompt(notes, max, { notePath: target.capabilities?.readsOutsideWorkspace === false ? null : rec.notePath })
     const from = fromAgent(rec, null)
     const pick = (fn) => { try { return typeof fn === 'function' ? fn.call(target, from) || '' : '' } catch { return '' } }
     let plan
