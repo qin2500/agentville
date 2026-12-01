@@ -74,3 +74,49 @@ test('scan: a hand-run agy session that stopped is closed, not waiting for a rep
   assert.equal(hand.lifecycle, 'closed')
   assert.equal(hand.title, 'hand prompt')
 })
+
+function addMeta(home, convs) {
+  const agy = path.join(home, '.gemini', 'antigravity-cli')
+  fs.writeFileSync(path.join(agy, 'cache', 'conversation_metadata.json'), L({ conversations: Object.fromEntries(convs.map((c) => [c.id, {
+    summary: { ID: c.id, Title: c.title || '', Preview: c.preview || '', UpdatedAt: new Date(c.at).toISOString(), WorkspaceURIs: ['file://' + c.cwd.replace(/ /g, '%20')], Internal: !!c.internal },
+    is_internal: !!c.internal, last_modified_time: new Date(c.at).toISOString() }])) }))
+}
+function addBrain(home, id, text) {
+  const logs = path.join(home, '.gemini', 'antigravity-cli', 'brain', id, '.system_generated', 'logs')
+  fs.mkdirSync(logs, { recursive: true })
+  fs.writeFileSync(path.join(logs, 'transcript.jsonl'), L({ step_index: 0, source: 'USER', type: 'USER_INPUT', content: `<USER_REQUEST>\n${text}\n</USER_REQUEST>` }))
+}
+
+test('scan: several conversations in one folder all appear; internal and old ones are skipped', async () => {
+  const { home } = setup()
+  const now = Date.now(), D = 86400e3
+  addMeta(home, [
+    { id: 'a1', at: now - 1000, cwd: '/w/my folder' }, { id: 'a2', at: now - 2000, cwd: '/w/my folder' }, { id: 'a3', at: now - 3000, cwd: '/w/my folder' },
+    { id: 'int', at: now - 1000, cwd: '/w/my folder', internal: true }, { id: 'old', at: now - 30 * D, cwd: '/w/my folder' },
+  ])
+  for (const id of ['a1', 'a2', 'a3', 'int', 'old']) addBrain(home, id, 'prompt ' + id)
+  const facts = await scan(now, { home, runs: async () => [] })
+  assert.deepEqual(facts.map((x) => x.id).sort(), ['gemini:a1', 'gemini:a2', 'gemini:a3'])
+  assert.equal(facts.find((x) => x.id === 'gemini:a2').cwd, '/w/my folder')
+  assert.equal(facts.find((x) => x.id === 'gemini:a3').title, 'prompt a3')
+})
+
+test('scan: without conversation_metadata.json it falls back to last_conversations + brain', async () => {
+  const { home } = setup()
+  const facts = await scan(Date.now(), { home, runs: async () => [] })
+  assert.ok(facts.some((x) => x.id === 'gemini:h1' && x.cwd === '/w/hand'))
+  fs.writeFileSync(path.join(home, '.gemini', 'antigravity-cli', 'cache', 'conversation_metadata.json'), '{not json')
+  const again = await scan(Date.now(), { home, runs: async () => [] })
+  assert.ok(again.some((x) => x.id === 'gemini:h1'))
+})
+
+test('scan: a run name beats the handoff preamble as title', async () => {
+  const now = Date.now()
+  const mk = (runId, name, title) => ({ runId, pid: 1, state: 'stopped', cwd: '/w/a', startedAt: now, name, title })
+  const facts = await scan(now, { hand: false, runs: async () => [
+    mk('p', 'fix login', 'You are continuing work another agent started. Context: ...'),
+    mk('q', 'fix login', 'a real prompt'), mk('r', '', 'You are continuing work another agent started.')] })
+  assert.equal(facts.find((x) => x.id === 'gemini:p').title, 'fix login')
+  assert.equal(facts.find((x) => x.id === 'gemini:q').title, 'a real prompt')
+  assert.match(facts.find((x) => x.id === 'gemini:r').title, /^You are continuing/)
+})
