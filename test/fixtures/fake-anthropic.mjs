@@ -8,6 +8,9 @@
  *   api.env       // AGENTVILLE_ANTHROPIC_API + AGENTVILLE_OAUTH_TOKEN_URL for the server
  *   api.cred('A') // a credential JSON text for A, as Claude Code stores it (fresh tokens)
  *   api.requests  // [{ path, account, refreshToken? }]
+ *
+ * A key may carry `uuid` (its profile account uuid, default UUID[key]) and `org` ({ uuid, name, type }):
+ * two keys with the same `uuid` and different `org` are one login's two organization seats.
  */
 import http from 'node:http'
 
@@ -48,7 +51,10 @@ export async function fakeAnthropic(accounts) {
     if (req.url === '/api/oauth/profile') {
       if (a.profileDelayMs) await new Promise((r) => setTimeout(r, a.profileDelayMs)) // a test holds a login check (and so a switch) open
     }
-    if (req.url === '/api/oauth/profile') return json(200, { account: { uuid: UUID[key], email: a.email, full_name: 'Test' }, organization: { uuid: 'org', name: 'Org' } })
+    if (req.url === '/api/oauth/profile') {
+      const org = a.org ? { uuid: a.org.uuid, name: a.org.name, ...(a.org.type && { organization_type: a.org.type }) } : { uuid: 'org', name: 'Org' }
+      return json(200, { account: { uuid: a.uuid || UUID[key], email: a.email, full_name: 'Test' }, organization: org })
+    }
     if (req.url === '/api/oauth/usage') {
       if (a.status) return json(a.status, { error: 'nope' })
       return json(200, {
@@ -71,7 +77,10 @@ export async function fakeAnthropic(accounts) {
       const t = mint(key)
       return JSON.stringify({ claudeAiOauth: { accessToken: t.at, refreshToken: t.rt, expiresAt, scopes: ['user:inference', 'user:profile'], subscriptionType, rateLimitTier: 'default' } })
     },
-    oauthAccount: (key) => ({ accountUuid: UUID[key], emailAddress: accounts[key].email, organizationUuid: 'org' }),
+    oauthAccount: (key) => {
+      const a = accounts[key]
+      return { accountUuid: a.uuid || UUID[key], emailAddress: a.email, organizationUuid: a.org?.uuid || 'org', ...(a.org?.type && { organizationType: a.org.type, organizationName: a.org.name }) }
+    },
     close: () => new Promise((r) => server.close(r)),
   }
 }

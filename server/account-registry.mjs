@@ -9,8 +9,7 @@
 import fsp from 'node:fs/promises'
 import path from 'node:path'
 import { renameRetry } from './fsutil.mjs'
-
-const ID_RE = /^[A-Za-z0-9-]{8,64}$/
+import { ACCOUNT_ID_RE as ID_RE } from './account-seat.mjs'
 const rowProvider = (a) => (typeof a?.provider === 'string' && a.provider ? a.provider : 'claude')
 const chains = new Map() // metaFile -> promise chain: serializes writers inside this process
 

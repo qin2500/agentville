@@ -57,6 +57,10 @@ import { parseAgentStart, checkAndRecord, rollback } from './agent-start.mjs'
 import { buildNote, notePrompt } from './handoff-note.mjs'
 import { readChanges } from './changes.mjs'
 import { createHandoffRefs } from './handoff-refs.mjs'
+import { ACCOUNT_ID_PATTERN } from './account-seat.mjs'
+
+/** /api/accounts/<action or saved account id> (ids may carry an organization suffix, account-seat.mjs). */
+const ACCOUNT_ROUTE_RE = new RegExp(`^/api/accounts/(capture|add/start|add/finish|add/cancel|${ACCOUNT_ID_PATTERN})$`)
 
 // The handoff engine (P12) is optional: a build without server/handoff.mjs runs with handoffs off.
 const handoffMod = await import('./handoff.mjs').catch((e) => {
@@ -822,7 +826,7 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
         }
         return send(res, 200, out)
       }
-      const ac = /^\/api\/accounts\/(capture|add\/start|add\/finish|add\/cancel|[A-Za-z0-9-]{8,64})$/.exec(url.pathname)
+      const ac = ACCOUNT_ROUTE_RE.exec(url.pathname)
       if (ac && ['POST', 'PATCH', 'DELETE'].includes(req.method)) {
         if (req.method !== 'DELETE' && !/^application\/json\b/.test(req.headers['content-type'] || '')) return send(res, 415, { error: 'Expected application/json' })
         const body = req.method === 'DELETE' ? null : await readBody(req)

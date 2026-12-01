@@ -2,8 +2,9 @@
  * Saved Claude accounts: the logins the user can switch Claude Code between, and their usage.
  *
  * `<data>/accounts.json` (0600) holds metadata only; `<data>/accounts/<id>.json` (0600, folder 0700)
- * holds each account's `claudeAiOauth` login only (`{"claudeAiOauth":{…}}`). id = the account's
- * profile uuid. Claude's live credential is read and written through a small adapter: the macOS
+ * holds each account's `claudeAiOauth` login only (`{"claudeAiOauth":{…}}`). One entry per login and
+ * organization (account-seat.mjs): id = the profile account uuid for its first organization, and
+ * `<uuid>.<8 hex of the org>` for another one. Claude's live credential is read and written through a small adapter: the macOS
  * Keychain item "Claude Code-credentials", or `<claude home>/.credentials.json` on Linux and in tests.
  *
  * The live item holds more than the Claude login (e.g. `mcpOAuth`: MCP servers' OAuth tokens). A
@@ -26,13 +27,16 @@ import { usageWindows } from './research.mjs'
 import { renameRetry } from './fsutil.mjs'
 import { createAccountRegistry } from './account-registry.mjs'
 import { windowsActionsOff } from './actions.mjs'
+import { ACCOUNT_ID_RE, seatOf, isSeat, orgKindOf, backfillSeat } from './account-seat.mjs'
 
 export const KEYCHAIN_SERVICE = 'Claude Code-credentials'
 const CLIENT_ID = '9d1c250a-e61b-44d9-88ed-5944d1962f5e'
 const USAGE_TTL_MS = 60_000
 /** Inactive saved accounts' usage is polled less often than the active one's. */
 const INACTIVE_USAGE_TTL_MS = 5 * 60_000
-const ID_RE = /^[A-Za-z0-9-]{8,64}$/
+const ID_RE = ACCOUNT_ID_RE
+/** A profile account uuid (never carries an organization suffix). */
+const UUID_RE = /^[A-Za-z0-9-]{8,64}$/
 /** proper-lockfile's default `stale` (ms), which Claude Code uses for its `~/.claude.json.lock`. */
 const CONFIG_LOCK_STALE_MS = 10_000
 /** A saved login whose access token expires within this is refreshed before it is switched to. */
@@ -228,13 +232,19 @@ async function call(url, { token, body, tokenCall = false, fetchImpl } = {}) {
   try { return await res.json() } catch { throw fixed('Unexpected response from Anthropic') }
 }
 
-/** `{ id, email }` of the account a token belongs to. */
+/**
+ * `{ uuid, email, orgId, orgType, orgName }` of the login a token belongs to: `account.uuid`,
+ * `account.email`, and its organization's `uuid`, `organization_type` and `name` (the fields Claude
+ * Code itself reads from this response). The org fields are null when absent.
+ */
 async function profile(accessToken, fetchImpl) {
   const p = await call(`${apiBase()}/api/oauth/profile`, { token: accessToken, fetchImpl })
-  const id = p?.account?.uuid
-  if (typeof id !== 'string' || !ID_RE.test(id)) throw fixed('Unexpected response from Anthropic')
+  const uuid = p?.account?.uuid
+  if (typeof uuid !== 'string' || !UUID_RE.test(uuid)) throw fixed('Unexpected response from Anthropic')
   const email = p.account.email ?? p.account.email_address
-  return { id, email: typeof email === 'string' ? email : '' }
+  const org = p.organization && typeof p.organization === 'object' ? p.organization : {}
+  const str = (v) => (typeof v === 'string' && v ? v : null)
+  return { uuid, email: typeof email === 'string' ? email : '', orgId: str(org.uuid), orgType: str(org.organization_type), orgName: str(org.name) }
 }
 
 /**
@@ -322,6 +332,9 @@ export function createAccounts({ dataDir, claudeHome, exclusive, poolState, onRe
    */
   async function load() {
     const list = await loadMeta()
+    // Older entries learn their organization from their stored oauthAccount (in memory; saved with
+    // the next write). Ids never change.
+    for (const a of list) backfillSeat(a)
     const todo = list.filter((a) => !migrated.has(a.id))
     if (todo.length) {
       await slotLock(async () => {
@@ -343,7 +356,7 @@ export function createAccounts({ dataDir, claudeHome, exclusive, poolState, onRe
     await ensureDir()
     await writeAtomic(slotFile(id), slotText(oauth), 0o600)
   }
-  const publicOf = (a, liveId, pool) => ({ id: a.id, label: a.label, email: a.email, subscriptionType: a.subscriptionType || null, quarantine: a.quarantine === true, lowPriority: a.lowPriority === true, active: !pool && a.id === liveId, signedIn: a.id === liveId })
+  const publicOf = (a, liveId, pool) => ({ id: a.id, label: a.label, email: a.email, subscriptionType: a.subscriptionType || null, orgKind: a.orgKind || null, orgName: a.orgName || null, quarantine: a.quarantine === true, lowPriority: a.lowPriority === true, active: !pool && a.id === liveId, signedIn: a.id === liveId })
   const cleanLabel = (label) => {
     if (label == null || label === '') return ''
     if (typeof label !== 'string' || label.trim().length > 60 || /[\u0000-\u001f\u007f]/.test(label)) throw fail(400, 'label must be text of at most 60 characters')
@@ -430,7 +443,8 @@ export function createAccounts({ dataDir, claudeHome, exclusive, poolState, onRe
       if (s && ((o.refreshToken && s.refreshToken === o.refreshToken) || s.accessToken === o.accessToken)) { memo = { hash, id: a.id }; return a.id }
     }
     if (!network) return null
-    const { id } = await profile(o.accessToken, fetchImpl)
+    // By login and organization: one login's two seats share the account uuid.
+    const { id } = seatOf(await load(), await profile(o.accessToken, fetchImpl))
     memo = { hash, id }
     return id
   }
@@ -453,16 +467,25 @@ export function createAccounts({ dataDir, claudeHome, exclusive, poolState, onRe
     })
   }
 
-  /** Save a credential text as an account (dedupe by uuid). Needs the network for a new account. */
+  /**
+   * Save a credential text as an account (dedupe by login and organization). Needs the network for a
+   * new account; a known one whose organization was never recorded asks too (best effort).
+   */
   async function saveLogin(text, label) {
     const o = oauthOf(text)
     if (!o?.accessToken) throw fail(409, 'No Claude login is stored. Run `claude auth login` first.')
     const list = await load()
     let id = await identify(text).catch(() => null)
-    let email = list.find((a) => a.id === id)?.email
-    if (!id || !email) {
-      try { ({ id, email } = await profile(o.accessToken, fetchImpl)) } catch (e) { throw fail(502, e.fixed || "Couldn't reach Anthropic") }
-      memo = { hash: sha(text), id }
+    const known = list.find((a) => a.id === id)
+    let email = known?.email
+    let prof = null
+    if (!id || !email || !known?.orgId) {
+      try { prof = await profile(o.accessToken, fetchImpl) } catch (e) { if (!id || !email) throw fail(502, e.fixed || "Couldn't reach Anthropic") }
+      if (prof) {
+        ({ id } = seatOf(list, prof))
+        email = prof.email
+        memo = { hash: sha(text), id }
+      }
     }
     await slotLock(() => writeSlot(id, o))
     migrated.add(id)
@@ -472,7 +495,17 @@ export function createAccounts({ dataDir, claudeHome, exclusive, poolState, onRe
     if (label) entry.label = label
     if (email) entry.email = email
     entry.subscriptionType = typeof o.subscriptionType === 'string' ? o.subscriptionType : entry.subscriptionType
-    if (oauthAccount?.accountUuid === id) entry.oauthAccount = oauthAccount
+    if (prof) {
+      entry.accountUuid = prof.uuid
+      if (prof.orgId) entry.orgId = prof.orgId
+      const kind = orgKindOf(prof.orgType, null)
+      if (kind) entry.orgKind = kind
+      if (prof.orgName) entry.orgName = prof.orgName
+    }
+    // Claude's oauthAccount describes the signed-in login: kept only when it is this seat's (same
+    // login and organization), so another seat's is never written back on a switch to this one.
+    if (oauthAccount && isSeat(entry, { uuid: oauthAccount.accountUuid, orgId: oauthAccount.organizationUuid })) entry.oauthAccount = oauthAccount
+    backfillSeat(entry)
     await saveMeta(list)
     usageCache.delete(id)
     return entry
@@ -787,8 +820,9 @@ export function createAccounts({ dataDir, claudeHome, exclusive, poolState, onRe
     try { o = oauthOf(await live().read()) } catch { return { ok: false, reason: 'could not read the login' } }
     if (!o?.accessToken) return { ok: false, reason: 'no login stored' }
     try {
-      const { id } = await profile(o.accessToken, fetchImpl)
-      if (id !== expectedId) return { ok: false, reason: 'signed in to a different account' }
+      const p = await profile(o.accessToken, fetchImpl)
+      // By login and organization: the other seat of the same login is a different account.
+      if (seatOf(await load(), p).id !== expectedId) return { ok: false, reason: 'signed in to a different account' }
       return { ok: true }
     } catch (e) {
       if (e.rejected) return { ok: false, reason: 'login rejected', expiresAt: expiresOf(o) }
