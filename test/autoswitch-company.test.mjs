@@ -250,3 +250,45 @@ test('usageReader: the reading carries extraUsage when the response has it, and 
     assert.deepEqual([x.fiveHour.used, x.weekly.used], [5, 6])
   }
 })
+
+// ---- fail-safe: an unreadable company account is out, never room ----
+const ERR = { fiveHour: null, weekly: null, error: "Couldn't check usage" }
+test('fail-safe: an unknown or error reading on the active company account counts as out', () => {
+  for (const r of [ERR, null, undefined, { fiveHour: w(10), weekly: null }]) {
+    // A personal account with room: leave at once (cooldown and a manual pick notwithstanding).
+    let d = decide(withUsage([['A', OUT], ['B', u(w(85, 4 * H), w(95, 5 * DAY))], ['L', OUT]], { active: 'C', activeUsage: r, manual: true, lastAutoAt: NOW - MIN }))
+    assert.deepEqual([d.action, d.to], ['switch', 'B'], JSON.stringify(r))
+    // None: nowhere to go (the sampler reports blocked), never "not out".
+    d = decide(withUsage([['A', OUT], ['B', OUT], ['L', OUT]], { active: 'C', activeUsage: r, manual: true }))
+    assert.deepEqual([d.action, d.why], ['none', NO_TARGET_WHY], JSON.stringify(r))
+  }
+  // A personal account with an error reading is unchanged: not out on that alone.
+  const d = decide(withUsage([['B', ROOMY], ['C', ROOMY]], { activeUsage: ERR }))
+  assert.deepEqual([d.action, d.why], ['none', 'not out'])
+})
+
+test('fail-safe: a company candidate with an unknown or error reading is never picked', () => {
+  for (const r of [ERR, undefined, { fiveHour: w(0), weekly: null }, { error: 'Login expired' }]) {
+    const entries = [['B', OUT], ['L', OUT], ...(r === undefined ? [] : [['C', r]])]
+    const d = decide(withUsage(entries))
+    assert.deepEqual([d.action, d.why], ['none', NO_TARGET_WHY], JSON.stringify(r))
+    const q = decide(withUsage(entries.filter(([id]) => id === 'C'), { active: 'Q', saved: ['Q', 'C'], activeUsage: null, onWork: true, quarantine: new Set(['Q']) }))
+    assert.equal(q.action, 'none', `work Wi-Fi ban: ${JSON.stringify(r)}`)
+  }
+})
+
+test('sampler: an error reading on the active company account with no personal room reports the fleet blocked', async () => {
+  const r = rig({ active: 'C', reading: ERR, list: LIST, usage: new Map([['A', OUT], ['B', OUT]]) })
+  try {
+    const d = await r.sampler.tick()
+    assert.equal(d.blocked?.why, 'all accounts low')
+    assert.equal(shouldPause({ blocked: (await r.sampler.info()).blocked, now: NOW }), true)
+    assert.equal(r.calls.length, 0)
+  } finally { r.done() }
+  const s = rig({ active: 'C', reading: ERR, list: LIST, usage: new Map([['A', OUT], ['B', ROOMY]]) })
+  try {
+    const d = await s.sampler.tick()
+    assert.deepEqual([d.action, d.to], ['switch', 'B'])
+    assert.equal(s.calls[0].body.to, 'B')
+  } finally { s.done() }
+})

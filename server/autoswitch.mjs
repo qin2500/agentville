@@ -78,6 +78,9 @@
  *     (the reading's `extraUsage` is display only). With nowhere personal to go it doesn't stay: the decision is
  *     NO_TARGET_WHY and the sampler reports `blocked` ('all accounts low'), so usage-pause and the Gemini handoff
  *     take over exactly as when every account is out.
+ *   - Fail-safe: a company account with no usable reading (an error with no earlier good reading to hold over,
+ *     or none at all) is out, never room: as the active account it is hard out (why 'unknown': leave it for any
+ *     personal account with room, else blocked); as a candidate it never passes canRun.
  */
 import fsp from 'node:fs/promises'
 import path from 'node:path'
@@ -199,9 +202,10 @@ export function decide({ enabled, active, saved, activeUsage, usage, limitHit, b
   if (busy) return { action: 'none', why: 'a switch is running' }
   if (retryAt && now < retryAt) return { action: 'none', why: 'backoff' } // after a failed attempt, on every path
   // Really out: the only thing that moves us off an account picked by hand.
-  const hard = hardOut(activeUsage, limitHit, T)
   // On a company account (the last resort): leave it as soon as a personal account has room.
   const onCompany = company.has(active)
+  // Fail-safe: an unreadable company account counts as out (it could be running on extra usage), never as room.
+  const hard = hardOut(activeUsage, limitHit, T) || (onCompany && unread(activeUsage) ? 'unknown' : '')
   const personalRoom = (id) => id !== active && !company.has(id) && !(onWork && quarantine.has(id)) && canRun(usage.get(id))
   const leaveCompany = onCompany && !banned && saved.some(personalRoom)
   // The cooldown stops back-and-forth on soft reasons. Really out, staying only stalls the fleet: it
@@ -297,6 +301,9 @@ export function hardOut(activeUsage, limitHit, tuning = {}) {
   const five = activeUsage?.fiveHour?.used, week = activeUsage?.weekly?.used
   return five >= OUT ? 'five_hour' : week >= OUT ? 'weekly' : limitHit ? 'limit' : ''
 }
+
+/** No usable reading: none, an error, or a window missing. */
+export const unread = (u) => !u || Boolean(u.error) || !u.fiveHour || !u.weekly
 
 /** Not out itself: a known reading with FALLBACK_MIN_ROOM % of the week and FALLBACK_MIN_FIVE_ROOM % of the 5-hour window (or no 5-hour limit). */
 export function canRun(u) {
@@ -532,7 +539,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     const usage = new Map(all.accounts.map((x) => [x.id, fresh(x, at)]))
     const d = decideT({ ...base, usage, busy: account.isBusy() })
     if (d.waitUntil && state.waitUntil !== d.waitUntil) { state.waitUntil = d.waitUntil; state.waitSetAt = at; await save() }
-    if (d.why === NO_TARGET_WHY && hardOut(eff, base.limitHit, tuning)) { // really out, and every other account is too: say so
+    if (d.why === NO_TARGET_WHY && (hardOut(eff, base.limitHit, tuning) || (base.company.has(u.id) && unread(eff)))) { // really out, and every other account is too: say so
       return { ...d, blocked: { why: 'all accounts low', until: blockedUntil({ ...base, activeUsage: eff, usage }), account: u.id, accounts: saved.length } }
     }
     return d.action === 'switch' ? autoSwitch(d, u.id, at, info, all) : d
