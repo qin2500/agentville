@@ -64,6 +64,23 @@
  * resets within SOON_WEEK_MS, so it ranks first, and a rebalance off R takes it (it resets 4 days sooner and
  * 0.25 x 3.3 = 0.83 beats 1.25 x 0.42 = 0.52). The decision carries `note` (also in `info().last.note` and
  * `projection().next.note`): "low priority, but its week resets in 24 h with 80% left".
+ *
+ * Company accounts (`orgKind === 'company'` on the saved entry: a Team/Enterprise seat): the LAST RESORT, below
+ * low-priority accounts, and never into extra usage (pay-as-you-go billed to the company).
+ *   - "A personal account has room" means a non-company account other than the active one that canRun (and isn't
+ *     banned by the work Wi-Fi). Regular and low-priority accounts both count.
+ *   - Taken only when the active account is really out (hardOut) and no personal account has room, by the
+ *     fallback path (`lastResort: true` on the decision). Never a target for a soft reason (SWITCH_AT, projected),
+ *     a rebalance, or `prefer`; the normal ranking never sees it.
+ *   - Left as soon as a personal account has room (why 'rebalance', the cooldown and a manual pick
+ *     notwithstanding: billing beats both). The sampler checks the cached readings every tick while on one.
+ *   - Its plan limit is out: either window at OUT_AT is hardOut, whatever the org's extra-usage setting says
+ *     (the reading's `extraUsage` is display only). With nowhere personal to go it doesn't stay: the decision is
+ *     NO_TARGET_WHY and the sampler reports `blocked` ('all accounts low'), so usage-pause and the Gemini handoff
+ *     take over exactly as when every account is out.
+ *   - Fail-safe: a company account with no usable reading (an error with no earlier good reading to hold over,
+ *     or none at all) is out, never room: as the active account it is hard out (why 'unknown': leave it for any
+ *     personal account with room, else blocked); as a candidate it never passes canRun.
  */
 import fsp from 'node:fs/promises'
 import path from 'node:path'
@@ -126,6 +143,10 @@ export function mustDrain(u, now, active = false) {
 const fmtHours = (u, now) => { const h = (u.weekly.resetsAt - now) / H; return h < 48 ? `${Math.max(1, Math.round(h))} h` : `${Math.round(h / 24)} days` }
 const fmtRoom = (u) => `${Math.round(100 - u.weekly.used)}%`
 const lowOf = (list) => new Set(list.filter((a) => a.lowPriority === true).map((a) => a.id))
+/** Company (Team/Enterprise) seats: the last resort (see the top of this file). */
+export const companyOf = (list) => new Set(list.filter((a) => a.orgKind === 'company').map((a) => a.id))
+export const LAST_RESORT_NOTE = 'company account: last resort, no personal account has room'
+export const OFF_COMPANY_NOTE = 'off the company account: a personal account has room'
 
 /**
  * Hard rule, no setting: automatic switching (sampler, limit hits, rebalance, network
@@ -169,9 +190,10 @@ export function extrapolate(u, { ageMs = 0, perHour = 0, ratio = 0 } = {}) {
  * 'limit' | 'quarantine' | 'prefer' | 'rebalance' for a switch. `projectedMs`: time until the active 5-hour window is
  * projected to fill (null/absent: not projected); `manual`: the last change was a manual pick; `retryAt`: no
  * attempt before this time (backoff after a failed switch). `lowPriority`: Set of low-priority account ids; a
- * switch to one (or a rebalance off one) also carries `note`, a short plain-words reason.
+ * switch to one (or a rebalance off one) also carries `note`, a short plain-words reason. `company`: Set of
+ * company account ids, the last resort (see the top of this file).
  */
-export function decide({ enabled, active, saved, activeUsage, usage, limitHit, busy, lastAutoAt, poolAvailable, now, onWork = false, quarantine = new Set(), prefer = false, rebalance = false, projectedMs = null, manual = false, retryAt = 0, lowPriority = new Set(), tuning = {} }) {
+export function decide({ enabled, active, saved, activeUsage, usage, limitHit, busy, lastAutoAt, poolAvailable, now, onWork = false, quarantine = new Set(), prefer = false, rebalance = false, projectedMs = null, manual = false, retryAt = 0, lowPriority = new Set(), company = new Set(), tuning = {} }) {
   const T = { SWITCH_AT, OUT_AT, SOON_WEEK_MS, WAIT_RESET_MS, TARGET_MIN_ROOM, ...tuning } // a provider's overrides; Claude passes none
   if (active === 'pool') return { action: 'none', why: 'on the pool' }
   if (!saved.includes(active)) return { action: 'none', why: 'not a saved account' }
@@ -180,14 +202,19 @@ export function decide({ enabled, active, saved, activeUsage, usage, limitHit, b
   if (busy) return { action: 'none', why: 'a switch is running' }
   if (retryAt && now < retryAt) return { action: 'none', why: 'backoff' } // after a failed attempt, on every path
   // Really out: the only thing that moves us off an account picked by hand.
-  const hard = hardOut(activeUsage, limitHit, T)
+  // On a company account (the last resort): leave it as soon as a personal account has room.
+  const onCompany = company.has(active)
+  // Fail-safe: an unreadable company account counts as out (it could be running on extra usage), never as room.
+  const hard = hardOut(activeUsage, limitHit, T) || (onCompany && unread(activeUsage) ? 'unknown' : '')
+  const personalRoom = (id) => id !== active && !company.has(id) && !(onWork && quarantine.has(id)) && canRun(usage.get(id))
+  const leaveCompany = onCompany && !banned && saved.some(personalRoom)
   // The cooldown stops back-and-forth on soft reasons. Really out, staying only stalls the fleet: it
   // doesn't hold (2026-11-15 00:26: every lead sat on the weekly limit 2 min until the cooldown ended).
-  if (!banned && !hard && lastAutoAt && now - lastAutoAt < COOLDOWN_MS) return { action: 'none', why: 'cooldown' }
+  if (!banned && !hard && !leaveCompany && lastAutoAt && now - lastAutoAt < COOLDOWN_MS) return { action: 'none', why: 'cooldown' }
   const five = activeUsage?.fiveHour?.used, week = activeUsage?.weekly?.used
   const soft = manual ? '' : five >= T.SWITCH_AT ? 'five_hour' : week >= T.SWITCH_AT ? 'weekly' : projectedMs != null && projectedMs <= PROJECT_WITHIN_MS ? 'projected' : ''
   const out = hard || soft
-  const why = banned ? 'quarantine' : out || (prefer && !onWork && !quarantine.has(active) ? 'prefer' : '') || (rebalance && !manual ? 'rebalance' : '')
+  const why = banned ? 'quarantine' : out || (leaveCompany ? 'rebalance' : '') || (prefer && !onWork && !quarantine.has(active) ? 'prefer' : '') || (rebalance && !manual ? 'rebalance' : '')
   if (!why) return { action: 'none', why: 'not out' }
   // Only the 5-hour window is the problem and it resets very soon: agents can wait, so stay.
   if (out && !banned && !(week >= T.SWITCH_AT)) {
@@ -209,7 +236,7 @@ export function decide({ enabled, active, saved, activeUsage, usage, limitHit, b
   const worth_ = (id, u) => (weak(id, u) ? LOW_PRIORITY_WEIGHT : 1) * urgency(u, now)
   // The active account competes with a low-priority target only while it isn't out (a rebalance or `prefer`).
   const mineU = activeUsage || usage.get(active) // the network rule passes no activeUsage: the cached reading
-  const rivalActive = !out && !banned && !weak(active, mineU, true) ? LOW_PRIORITY_MARGIN * urgency(mineU, now) : -1
+  const rivalActive = !out && !banned && !onCompany && !weak(active, mineU, true) ? LOW_PRIORITY_MARGIN * urgency(mineU, now) : -1
   /** Skip the low-priority ones a regular account beats on urgency (none when there's no regular one): note why the rest won. */
   const hold = (ids, u_) => {
     const rivals = Math.max(rivalActive, ...ids.filter((id) => !weak(id, u_(id))).map((id) => urgency(u_(id), now)))
@@ -219,9 +246,18 @@ export function decide({ enabled, active, saved, activeUsage, usage, limitHit, b
   const lowNote = (id, u, alone) => (!lowPriority.has(id) ? null : alone ? 'low priority, but no regular account has room'
     : `low priority, but its week resets in ${fmtHours(u, now)} with ${fmtRoom(u)} left`)
   const go = (to, extra = {}, alone = false) => { const note = lowNote(to, usage.get(to), alone); return { action: 'switch', to, why, ...extra, ...(note && { note }) } }
-  const pool_ = saved.filter((id) => id !== active && ok(usage.get(id)) && !(onWork && quarantine.has(id)) && (why !== 'prefer' || quarantine.has(id)))
+  // A company account is never a normal target: only the last resort below (when really out).
+  const pool_ = saved.filter((id) => id !== active && !company.has(id) && ok(usage.get(id)) && !(onWork && quarantine.has(id)) && (why !== 'prefer' || quarantine.has(id)))
   const cand = hold(pool_, (id) => usage.get(id))
   const best = cand.kept.sort(order)[0]
+  const room = (id) => 100 - usage.get(id).weekly.used
+  const fbOrder = (a, b) => rank(a) - rank(b) || room(b) - room(a) || at(a, 'weekly') - at(b, 'weekly')
+  if (leaveCompany && why !== 'quarantine') { // the best personal target, else any personal account that can run
+    const fb = best ? null : hold(saved.filter(personalRoom), (id) => usage.get(id))
+    const to = best || fb.kept.sort(fbOrder)[0]
+    const note = lowNote(to, usage.get(to), best ? cand.alone : fb.alone) || OFF_COMPANY_NOTE
+    return { action: 'switch', to, why, ...(!best && { fallback: true }), note }
+  }
   if (why === 'rebalance') { // only for an account whose allowance expires well before the active one's, with real room
     // The active account's week must be known: an unreadable one (rate-limited, expired) is not "never expires".
     const w = !activeUsage?.error && activeUsage?.weekly
@@ -240,15 +276,20 @@ export function decide({ enabled, active, saved, activeUsage, usage, limitHit, b
   if (why === 'prefer') return { action: 'none', why: cand.held ? 'the quarantine account is low priority' : 'no quarantine account available' }
   if (why === 'quarantine') { // off a quarantine account no matter what: the regular one that frees up soonest, used up or not
     const frees = (id) => usage.get(id)?.fiveHour?.resetsAt ?? Infinity
-    const any = saved.filter((id) => id !== active && !quarantine.has(id)).sort((a, b) => frees(a) - frees(b))[0]
+    const any = saved.filter((id) => id !== active && !quarantine.has(id) && !company.has(id)).sort((a, b) => frees(a) - frees(b))[0]
     if (any) return { action: 'switch', to: any, why }
+    // Only then a company account, and only one that isn't out (never into extra usage).
+    const co = saved.filter((id) => id !== active && !quarantine.has(id) && company.has(id) && canRun(usage.get(id))).sort(fbOrder)[0]
+    if (co) return { action: 'switch', to: co, why, lastResort: true, note: LAST_RESORT_NOTE }
   }
   // Really out and nothing with TARGET_MIN_ROOM: the best account that can still run, not a stalled fleet.
   if (hard && !banned) {
-    const room = (id) => 100 - usage.get(id).weekly.used
-    const fb = hold(saved.filter((id) => id !== active && canRun(usage.get(id)) && !(onWork && quarantine.has(id))), (id) => usage.get(id))
-    const last = fb.kept.sort((a, b) => rank(a) - rank(b) || room(b) - room(a) || at(a, 'weekly') - at(b, 'weekly'))[0]
+    const fb = hold(saved.filter(personalRoom), (id) => usage.get(id))
+    const last = fb.kept.sort(fbOrder)[0]
     if (last) return go(last, { fallback: true }, fb.alone)
+    // Last resort: a company account that isn't out itself, only when no personal account (regular or low priority) has room.
+    const co = saved.filter((id) => id !== active && company.has(id) && !(onWork && quarantine.has(id)) && canRun(usage.get(id))).sort(fbOrder)[0]
+    if (co) return { action: 'switch', to: co, why, fallback: true, lastResort: true, note: LAST_RESORT_NOTE }
   }
   if (AUTO_POOL && poolAvailable) return { action: 'switch', to: 'pool', why } // never: AUTO_POOL is false
   return { action: 'none', why: NO_TARGET_WHY }
@@ -260,6 +301,9 @@ export function hardOut(activeUsage, limitHit, tuning = {}) {
   const five = activeUsage?.fiveHour?.used, week = activeUsage?.weekly?.used
   return five >= OUT ? 'five_hour' : week >= OUT ? 'weekly' : limitHit ? 'limit' : ''
 }
+
+/** No usable reading: none, an error, or a window missing. */
+export const unread = (u) => !u || Boolean(u.error) || !u.fiveHour || !u.weekly
 
 /** Not out itself: a known reading with FALLBACK_MIN_ROOM % of the week and FALLBACK_MIN_FIVE_ROOM % of the 5-hour window (or no 5-hour limit). */
 export function canRun(u) {
@@ -465,13 +509,23 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     if (model && state.lastModelHopAt && at - state.lastModelHopAt < MODEL_HOP_MS) limitAgents = []
     const limitIds = limitAgents.map((a) => a.id)
     const base = { enabled: state.enabled, active: u.id, saved, activeUsage: eff, limitHit: limitIds.length > 0, busy: account.isBusy(), lastAutoAt: state.lastAutoAt, poolAvailable: false, now: at,
-      onWork: net.work, quarantine: new Set(list.filter((a) => a.quarantine).map((a) => a.id)), lowPriority: lowOf(list), projectedMs, manual, retryAt: state.retryAt || 0 }
+      onWork: net.work, quarantine: new Set(list.filter((a) => a.quarantine).map((a) => a.id)), lowPriority: lowOf(list), company: companyOf(list), projectedMs, manual, retryAt: state.retryAt || 0 }
     const info = { active: { id: u.id, fiveHour: eff.fiveHour?.used ?? null, weekly: eff.weekly?.used ?? null, ageMs }, limitHit: limitIds, model }
     // Not out, or a guard says no: nothing else to check.
     const pre = decideT({ ...base, usage: new Map() })
     if (pre.waitUntil && state.waitUntil !== pre.waitUntil) { state.waitUntil = pre.waitUntil; state.waitSetAt = at; await save() }
     // With no usage known, an out account lands on NO_TARGET_WHY ("out, check the others"); any other "none" is a guard.
     if (pre.action === 'none' && pre.why !== NO_TARGET_WHY) {
+      // On a company account (the last resort): every tick, leave as soon as a personal account has room. The cached
+      // readings (inactive ones re-read every 5 min; a passed reset counts as unused) spot it; a fresh read confirms it.
+      if ((pre.why === 'not out' || pre.why === 'cooldown') && base.company.has(u.id) && list.length > 1) {
+        const cached = await account.accounts.usage()
+        const look = decideT({ ...base, usage: new Map(cached.accounts.map((x) => [x.id, fresh(x, at)])) })
+        if (look.action !== 'switch') return pre
+        const all = await account.accounts.usage({ fresh: true })
+        const d = decideT({ ...base, usage: new Map(all.accounts.map((x) => [x.id, fresh(x, at)])), busy: account.isBusy() })
+        return d.action === 'switch' ? autoSwitch(d, u.id, at, info, all) : pre
+      }
       if (pre.why !== 'not out' || list.length < 2 || at - (state.lastRebalanceCheck || 0) < REBALANCE_CHECK_MS) return pre
       // An account picked by hand stays until it runs out: only rebalance away from one auto-switch chose.
       if (manual) return pre
@@ -485,7 +539,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     const usage = new Map(all.accounts.map((x) => [x.id, fresh(x, at)]))
     const d = decideT({ ...base, usage, busy: account.isBusy() })
     if (d.waitUntil && state.waitUntil !== d.waitUntil) { state.waitUntil = d.waitUntil; state.waitSetAt = at; await save() }
-    if (d.why === NO_TARGET_WHY && hardOut(eff, base.limitHit, tuning)) { // really out, and every other account is too: say so
+    if (d.why === NO_TARGET_WHY && (hardOut(eff, base.limitHit, tuning) || (base.company.has(u.id) && unread(eff)))) { // really out, and every other account is too: say so
       return { ...d, blocked: { why: 'all accounts low', until: blockedUntil({ ...base, activeUsage: eff, usage }), account: u.id, accounts: saved.length } }
     }
     return d.action === 'switch' ? autoSwitch(d, u.id, at, info, all) : d
@@ -551,7 +605,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     const all = await account.accounts.usage()
     const at = now()
     const d = decideT({ enabled: state.enabled, active, saved: list.map((a) => a.id), activeUsage: null, usage: new Map(all.accounts.map((x) => [x.id, x])), limitHit: false,
-      busy: account.isBusy(), lastAutoAt: state.lastAutoAt, retryAt: state.retryAt || 0, poolAvailable: false, now: at, onWork: st.current.work, quarantine, lowPriority: lowOf(list), prefer: true })
+      busy: account.isBusy(), lastAutoAt: state.lastAutoAt, retryAt: state.retryAt || 0, poolAvailable: false, now: at, onWork: st.current.work, quarantine, lowPriority: lowOf(list), company: companyOf(list), prefer: true })
     const mine = all.accounts.find((x) => x.id === active)
     return d.action === 'switch' ? autoSwitch(d, active, at, { active: { id: active, fiveHour: mine?.fiveHour?.used ?? null, weekly: mine?.weekly?.used ?? null, ageMs: null }, limitHit: [] }, all) : d
   }
@@ -585,7 +639,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     const list = await account.accounts.load()
     const net = network ? (await network.status()).current : { work: false }
     const d = decideT({ enabled: true, active: latest.id, saved: list.map((a) => a.id), activeUsage: { fiveHour: { used: 100 } }, manual: false, usage: new Map([...account.accounts.cachedUsage()].map(([id, x]) => [id, fresh(x, now())])),
-      limitHit: false, busy: false, lastAutoAt: null, poolAvailable: false, now: now(), onWork: net.work, quarantine: new Set(list.filter((a) => a.quarantine).map((a) => a.id)), lowPriority: lowOf(list) })
+      limitHit: false, busy: false, lastAutoAt: null, poolAvailable: false, now: now(), onWork: net.work, quarantine: new Set(list.filter((a) => a.quarantine).map((a) => a.id)), lowPriority: lowOf(list), company: companyOf(list) })
     if (d.action !== 'switch') return null
     return { to: d.to, label: list.find((a) => a.id === d.to)?.label || 'another saved account', ...(d.note && { note: d.note }) }
   }

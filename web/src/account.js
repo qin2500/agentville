@@ -138,10 +138,17 @@ export function createAccount(app, { open: openAgent, termName }) {
   }
   const k = (act, id = '') => `data-am="${act}" data-id="${esc(id)}" data-key="${act}:${esc(id)}"`;
   const PILL_Q = 'Never used on the work Wi-Fi; preferred everywhere else';
-  function rowHTML({ id, name, tip, plan, active, switchBtn, actions, usage, edit, quarantine, lowPriority, menu, sub }) {
-    const pills = `${plan ? `<span class="acct-pill">${esc(plan)}</span>` : ''}${lowPriority ? `<span class="acct-pill lp" title="${esc(LOW_PRIORITY_TIP)}">Low priority</span>` : ''}${quarantine ? `<span class="acct-pill q" title="${PILL_Q}">Quarantine</span>` : ''}`;
+  const PILL_WORK = 'Company seat: used only as a last resort, when no personal account has room. Its plan limit counts as out, so it never runs into extra usage.';
+  /** A company row's "last resort" note (after its meters); says so when the org has extra usage turned on. */
+  function lastResortHTML(id) {
+    const x = A.usage.get(id)?.extraUsage;
+    const tip = x?.enabled ? `${PILL_WORK} Extra usage is on for this organization; Agentville stops at the plan limit anyway.` : PILL_WORK;
+    return `<span class="acct-note acct-lr" title="${esc(tip)}">last resort</span>`;
+  }
+  function rowHTML({ id, name, tip, plan, active, switchBtn, actions, usage, edit, quarantine, lowPriority, company, menu, sub }) {
+    const pills = `${plan ? `<span class="acct-pill">${esc(plan)}</span>` : ''}${company ? `<span class="acct-pill work" title="${esc(PILL_WORK)}">work</span>` : ''}${lowPriority ? `<span class="acct-pill lp" title="${esc(LOW_PRIORITY_TIP)}">Low priority</span>` : ''}${quarantine ? `<span class="acct-pill q" title="${PILL_Q}">Quarantine</span>` : ''}`;
     const more = menu ? `<button class="acct-more" type="button" data-more="${esc(id)}" data-key="more:${esc(id)}" aria-haspopup="menu" aria-label="Actions for ${esc(name)}" title="Rename, quarantine, low priority, remove (or right-click)">⋯</button>` : '';
-    const l2 = usage ? `<div class="acct-l2" data-usage="${esc(id)}">${usageHTML(id)}</div>` : sub || actions ? `<div class="acct-l2">${sub ? `<span class="acct-note">${esc(sub)}</span>` : ''}${actions || ''}</div>` : '';
+    const l2 = usage ? `<div class="acct-l2" data-usage="${esc(id)}">${usageHTML(id)}${company ? lastResortHTML(id) : ''}</div>` : sub || actions ? `<div class="acct-l2">${sub ? `<span class="acct-note">${esc(sub)}</span>` : ''}${actions || ''}</div>` : '';
     const label = menu ? ` data-acct-menu tabindex="0" data-key="row:${esc(id)}" aria-label="${esc(name)}${active ? ' (active)' : ''}: press the context menu key or Shift+F10 for actions"` : '';
     return `<li class="acct-row${active ? ' on' : ''}${switchBtn ? ' sw' : ''}" data-row="${esc(id)}"${label}>
       <div class="acct-l1"><span class="acct-dot${active ? ' on' : ''}" role="img" aria-label="${active ? 'Active' : 'Not active'}" title="${active ? 'Active' : 'Not active'}"></span><b class="acct-nm" title="${esc(tip || name)}">${esc(name)}</b>${pills}<span class="acct-ctl">${switchBtn || ''}${more}</span></div>
@@ -189,7 +196,7 @@ export function createAccount(app, { open: openAgent, termName }) {
         const banned = onWork && a.quarantine;
         const name = a.email || a.label;
         rows += rowHTML({
-          id: a.id, name: a.label, tip: a.email && a.email !== a.label ? `${a.label} (${a.email})` : name, plan, active: cur === a.id, usage: true, edit: editHTML(a), quarantine: a.quarantine, lowPriority: a.lowPriority, menu: true,
+          id: a.id, name: a.label, tip: a.email && a.email !== a.label ? `${a.label} (${a.email})` : name, plan, active: cur === a.id, usage: true, edit: editHTML(a), quarantine: a.quarantine, lowPriority: a.lowPriority, company: a.orgKind === 'company', menu: true,
           switchBtn: cur === a.id || banned ? '' : sw(a.id, a.label),
           sub: banned ? 'Not on the work Wi-Fi' : '',
         });
