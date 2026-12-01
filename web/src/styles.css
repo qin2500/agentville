@@ -527,6 +527,8 @@ li:hover > .openbtn, li:focus-within > .openbtn, .tw:hover > .openbtn, .tw:focus
 .acct-nm { min-width: 0; flex: 0 1 auto; font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .acct-pill { flex: none; font-size: 10px; font-weight: 600; line-height: 1; padding: 2px 5px; border-radius: var(--radius-pill); background: var(--surface-3); color: var(--text-muted); white-space: nowrap; }
 .acct-pill.q { color: var(--waiting); }
+.acct-pill.work { color: var(--text); }
+.acct-lr { white-space: nowrap; }
 .acct-ctl { margin-left: auto; flex: none; display: flex; align-items: center; gap: 2px; opacity: 0; transition: opacity .12s ease-out; }
 .acct-row:hover .acct-ctl, .acct-row:focus-within .acct-ctl, .acct-ctl:has([aria-expanded="true"]) { opacity: 1; }
 @media (hover: none) { .acct-ctl { opacity: 1; } }

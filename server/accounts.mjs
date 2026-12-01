@@ -255,7 +255,7 @@ export function usageReader(onReading, { fetchImpl, now: clock = Date.now } = {}
   const fallback = (error) => {
     const g = lastGood.get(key)
     if (!g) throw fixed(error)
-    return { fiveHour: g.fiveHour, weekly: g.weekly, stale: true, asOf: g.at, checkedAt: g.at, note: error }
+    return { fiveHour: g.fiveHour, weekly: g.weekly, ...(g.extraUsage && { extraUsage: g.extraUsage }), stale: true, asOf: g.at, checkedAt: g.at, note: error }
   }
   // An account backed off while inactive may have just become the active one: the cap applies now.
   if (b && now < (active ? Math.min(b.until, b.at + ACTIVE_BACKOFF_CAP_MS) : b.until)) return fallback('Anthropic is rate-limiting usage checks')
@@ -265,7 +265,8 @@ export function usageReader(onReading, { fetchImpl, now: clock = Date.now } = {}
     const weekly = usageWindow(u?.seven_day)
     // Anthropic drops the 5-hour limit from some accounts: a good reading (weekly present) with no
     // 5-hour window means there is no 5-hour limit, not missing data.
-    const value = { fiveHour: usageWindow(u?.five_hour) || (weekly ? NO_LIMIT : null), weekly }
+    const extraUsage = extraUsageOf(u) // display only: switching never looks at it
+    const value = { fiveHour: usageWindow(u?.five_hour) || (weekly ? NO_LIMIT : null), weekly, ...(extraUsage && { extraUsage }) }
     lastGood.set(key, { at: now, ...value })
     try { onReading?.({ account: key, active: Boolean(active), windows: usageWindows(u) }) } catch { /* research only */ }
     return { ...value, checkedAt: now }
@@ -278,6 +279,21 @@ export function usageReader(onReading, { fetchImpl, now: clock = Date.now } = {}
     return fallback(e.fixed)
   }
   }
+}
+
+/**
+ * What a usage response says about extra (pay-as-you-go) usage: `{ enabled, used?, limit? }`, or null when it
+ * says nothing readable. Display only. Tolerates any shape (`extra_usage: { is_enabled, used_credits, monthly_limit }`
+ * or the plain names); never throws.
+ */
+export function extraUsageOf(u) {
+  const x = u && typeof u === 'object' ? (u.extra_usage ?? u.extraUsage) : null
+  if (!x || typeof x !== 'object') return null
+  const enabled = x.is_enabled ?? x.enabled
+  if (typeof enabled !== 'boolean') return null
+  const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : undefined)
+  const used = num(x.used_credits ?? x.used), limit = num(x.monthly_limit ?? x.limit)
+  return { enabled, ...(used !== undefined && { used }), ...(limit !== undefined && { limit }) }
 }
 
 /** A window the account doesn't have: never "out", always has room, no reset. */
