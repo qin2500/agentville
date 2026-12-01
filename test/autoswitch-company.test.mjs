@@ -1,8 +1,9 @@
 /**
  * Company (Team/Enterprise) seats: the last resort. decide() takes one only when no personal account (regular or
- * low priority) has room, never for a soft reason, a rebalance or `prefer`, and leaves it as soon as a personal
- * account has room. Its plan limit (OUT_AT on either window) is out whatever extra usage says, so with nowhere
- * personal to go the sampler reports the fleet blocked (usage-pause and the Gemini handoff take over).
+ * low priority) has room, never for a soft reason, a rebalance or `prefer`, and only while companyBlock says it is
+ * usable (fresh, extra usage off, under 90 % on every window). It leaves one as soon as a personal account has room;
+ * an unusable one is left for a personal account, else parked on the one that frees up soonest, and the sampler
+ * reports the fleet blocked (usage-pause and the Gemini handoff take over).
  * Also the display-only `extraUsage` on a usage reading. Pure decide(), a fake account and clock, and a fake fetch:
  * no real ~/.claude, ~/.config, Keychain or network.
  */
@@ -11,7 +12,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { decide, hardOut, createSampler, companyOf, COOLDOWN_MS, OUT_AT, SWITCH_AT, NO_TARGET_WHY, LAST_RESORT_NOTE, OFF_COMPANY_NOTE } from '../server/autoswitch.mjs'
+import { decide, hardOut, createSampler, companyOf, OUT_AT, SWITCH_AT, NO_TARGET_WHY, LAST_RESORT_NOTE, OFF_COMPANY_NOTE, PARK_NOTE, COMPANY_OUT_AT } from '../server/autoswitch.mjs'
 import { extraUsageOf, usageReader } from '../server/accounts.mjs'
 import { shouldPause } from '../server/usage-pause.mjs'
 
@@ -21,7 +22,11 @@ const H = 3600e3
 const DAY = 24 * H
 const w = (used, resetsIn = H) => ({ used, resetsAt: NOW + resetsIn })
 const u = (five, week, extra) => ({ fiveHour: five, weekly: week, ...(extra && { extraUsage: extra }) })
+/** A company seat's reading as accounts.mjs gives it: windows, receivedAt (fresh by default) and extra usage OFF. */
+const cu = (five, week, extra = { enabled: false }, receivedAt = NOW) => ({ ...u(five, week, extra), receivedAt,
+  windows: [{ key: 'five_hour', used: five.used, resetsAt: five.resetsAt }, { key: 'seven_day', used: week.used, resetsAt: week.resetsAt }] })
 const ROOMY = u(w(0, 4 * H), w(10, 6 * DAY))
+const CO_ROOMY = cu(w(0, 4 * H), w(10, 6 * DAY))
 const OUT = u(w(100, 2 * H), w(OUT_AT, 3 * DAY))
 const EXTRA_ON = { enabled: true, used: 12, limit: 500 }
 const COMPANY = new Set(['C'])
@@ -32,65 +37,74 @@ const base = {
 }
 const withUsage = (entries, extra = {}) => ({ ...base, usage: new Map(entries), ...extra })
 
-test('companyOf: only entries marked orgKind company', () => {
-  assert.deepEqual([...companyOf([{ id: 'a', orgKind: 'personal' }, { id: 'b', orgKind: 'company' }, { id: 'c' }, { id: 'd', orgKind: 'Company' }])], ['b'])
+test('companyOf: every Claude entry that is not orgKind personal (unknown counts as company); never another provider', () => {
+  const list = [{ id: 'a', orgKind: 'personal' }, { id: 'b', orgKind: 'company' }, { id: 'c' }, { id: 'd', orgKind: 'Company' }, { id: 'e', orgKind: null }]
+  assert.deepEqual([...companyOf(list)], ['b', 'c', 'd', 'e'])
+  assert.deepEqual([...companyOf(list, 'gemini')], [])
 })
 
 test('never picked while any personal account has room', () => {
   // A regular account with target room.
-  let d = decide(withUsage([['B', u(w(10, 3 * H), w(50, 5 * DAY))], ['L', OUT], ['C', ROOMY]]))
+  let d = decide(withUsage([['B', u(w(10, 3 * H), w(50, 5 * DAY))], ['L', OUT], ['C', CO_ROOMY]]))
   assert.deepEqual([d.action, d.to], ['switch', 'B'])
   // A regular account with only fallback room (5 % of the week) beats a roomy company account.
-  d = decide(withUsage([['B', u(w(50, 3 * H), w(95, 5 * DAY))], ['L', OUT], ['C', ROOMY]]))
+  d = decide(withUsage([['B', u(w(50, 3 * H), w(95, 5 * DAY))], ['L', OUT], ['C', CO_ROOMY]]))
   assert.deepEqual([d.action, d.to, d.fallback], ['switch', 'B', true])
   // A low-priority account (far from its reset, so held back against regular ones) still beats it.
-  d = decide(withUsage([['B', OUT], ['L', u(w(0, 4 * H), w(20, 6.5 * DAY))], ['C', ROOMY]]))
+  d = decide(withUsage([['B', OUT], ['L', u(w(0, 4 * H), w(20, 6.5 * DAY))], ['C', CO_ROOMY]]))
   assert.deepEqual([d.action, d.to], ['switch', 'L'])
-  d = decide(withUsage([['B', OUT], ['L', u(w(80, 4 * H), w(96, 6.5 * DAY))], ['C', ROOMY]]))
+  d = decide(withUsage([['B', OUT], ['L', u(w(80, 4 * H), w(96, 6.5 * DAY))], ['C', CO_ROOMY]]))
   assert.deepEqual([d.action, d.to, d.fallback], ['switch', 'L', true], 'a low-priority account with fallback room too')
   // The active personal account isn't really out yet (SWITCH_AT, projected): it still has room, so stay.
   for (const extra of [{ activeUsage: u(w(SWITCH_AT, 2 * H), w(40, 4 * DAY)) }, { activeUsage: u(w(50, 2 * H), w(SWITCH_AT, 4 * DAY)) },
     { activeUsage: u(w(50, 2 * H), w(40, 4 * DAY)), projectedMs: MIN }]) {
-    d = decide(withUsage([['B', OUT], ['L', OUT], ['C', ROOMY]], extra))
+    d = decide(withUsage([['B', OUT], ['L', OUT], ['C', CO_ROOMY]], extra))
     assert.deepEqual([d.action, d.why], ['none', NO_TARGET_WHY], JSON.stringify(extra))
   }
   // An unreadable personal account isn't "room", but a readable one with room still wins.
-  d = decide(withUsage([['B', { error: 'x', fiveHour: null, weekly: null }], ['L', u(w(0, 4 * H), w(20, 6.5 * DAY))], ['C', ROOMY]]))
+  d = decide(withUsage([['B', { error: 'x', fiveHour: null, weekly: null }], ['L', u(w(0, 4 * H), w(20, 6.5 * DAY))], ['C', CO_ROOMY]]))
   assert.equal(d.to, 'L')
 })
 
 test('picked when every personal account is out (really out only), with lastResort and a note', () => {
-  const all = [['B', OUT], ['L', u(w(OUT_AT, 2 * H), w(30, 2 * DAY))], ['C', ROOMY]]
+  const all = [['B', OUT], ['L', u(w(OUT_AT, 2 * H), w(30, 2 * DAY))], ['C', CO_ROOMY]]
   for (const extra of [{}, { activeUsage: u(w(10, 2 * H), w(OUT_AT, 4 * DAY)) }, { activeUsage: u(w(10, 2 * H), w(10, 4 * DAY)), limitHit: true }, { manual: true }]) {
     const d = decide(withUsage(all, extra))
     assert.deepEqual([d.action, d.to, d.lastResort, d.note], ['switch', 'C', true, LAST_RESORT_NOTE], JSON.stringify(extra))
   }
   // A personal account with less than fallback room counts as out (2 % weekly, 5 % of the 5-hour window).
-  const d = decide(withUsage([['B', u(w(10, H), w(98, DAY))], ['L', u(w(95, H), w(10, DAY))], ['C', ROOMY]]))
+  const d = decide(withUsage([['B', u(w(10, H), w(98, DAY))], ['L', u(w(95, H), w(10, DAY))], ['C', CO_ROOMY]]))
   assert.deepEqual([d.to, d.lastResort], ['C', true])
   // Two company accounts: the one with the most weekly room, never one that is out itself.
   const two = { saved: ['A', 'B', 'C', 'D'], company: new Set(['C', 'D']) }
-  assert.equal(decide(withUsage([['B', OUT], ['C', u(w(0), w(60, DAY))], ['D', u(w(0), w(20, DAY))]], two)).to, 'D')
-  assert.equal(decide(withUsage([['B', OUT], ['C', u(w(0), w(60, DAY))], ['D', u(w(OUT_AT), w(20, DAY))]], two)).to, 'C')
+  assert.equal(decide(withUsage([['B', OUT], ['C', cu(w(0), w(60, DAY))], ['D', cu(w(0), w(20, DAY))]], two)).to, 'D')
+  assert.equal(decide(withUsage([['B', OUT], ['C', cu(w(0), w(60, DAY))], ['D', cu(w(COMPANY_OUT_AT), w(20, DAY))]], two)).to, 'C')
+  // The same seat with extra usage on, unknown, no windows, or a stale reading: never a target.
+  for (const bad of [cu(w(0), w(10, DAY), { enabled: true }), cu(w(0), w(10, DAY), null), u(w(0), w(10, DAY), { enabled: false }), cu(w(0), w(10, DAY), undefined, NOW - 6 * MIN)]) {
+    assert.deepEqual(decide(withUsage([['B', OUT], ['L', OUT], ['C', bad]])).why, NO_TARGET_WHY, JSON.stringify(bad))
+  }
 })
 
-test('a company account at or above OUT_AT on either window is out, even with extra usage enabled', () => {
-  for (const r of [u(w(OUT_AT), w(10, DAY), EXTRA_ON), u(w(100), w(10, DAY), EXTRA_ON), u(w(10), w(OUT_AT, DAY), EXTRA_ON), u(w(10), w(100, DAY), EXTRA_ON)]) {
-    assert.ok(hardOut(r, false), JSON.stringify(r))
-    // Active on it with no personal room: nowhere to go (the sampler then reports the fleet blocked), never "stay".
-    const d = decide(withUsage([['A', OUT], ['B', OUT], ['L', OUT]], { active: 'C', activeUsage: r, manual: true }))
-    assert.deepEqual([d.action, d.why], ['none', NO_TARGET_WHY])
-    // Never a target at its plan limit either.
+test('a company account at COMPANY_OUT_AT on either window is out: with no personal room the login is parked, never held', () => {
+  const frees = [['A', u(w(100, 30 * MIN), w(50, DAY))], ['B', u(w(100, 3 * H), w(50, DAY))], ['L', OUT]]
+  for (const r of [cu(w(COMPANY_OUT_AT), w(10, DAY)), cu(w(100), w(10, DAY)), cu(w(10), w(COMPANY_OUT_AT, DAY)), cu(w(10), w(100, DAY)), cu(w(100), w(10, DAY), EXTRA_ON)]) {
+    // Active on it with no personal room: parked on the personal account that frees up soonest (A), out or not.
+    const d = decide(withUsage(frees, { active: 'C', activeUsage: r, manual: true }))
+    assert.deepEqual([d.action, d.to, d.why, d.park, d.note], ['switch', 'A', 'company', true, PARK_NOTE], JSON.stringify(r))
+    // Never a target at its limit either.
     const t = decide(withUsage([['B', OUT], ['L', OUT], ['C', r]]))
     assert.deepEqual([t.action, t.why], ['none', NO_TARGET_WHY])
   }
   // Within the cooldown too: a really-out company account is never held on.
-  const d = decide(withUsage([['A', OUT], ['B', OUT], ['L', OUT]], { active: 'C', activeUsage: u(w(OUT_AT), w(10, DAY), EXTRA_ON), lastAutoAt: NOW - MIN }))
-  assert.equal(d.why, NO_TARGET_WHY)
+  const d = decide(withUsage(frees, { active: 'C', activeUsage: cu(w(COMPANY_OUT_AT), w(10, DAY)), lastAutoAt: NOW - MIN }))
+  assert.deepEqual([d.action, d.park], ['switch', true])
+  // No personal account at all: nowhere to go (the sampler reports blocked).
+  const none = decide({ ...base, active: 'C', saved: ['C'], activeUsage: cu(w(COMPANY_OUT_AT), w(10, DAY)), usage: new Map() })
+  assert.deepEqual([none.action, none.why], ['none', NO_TARGET_WHY])
 })
 
 test('switched away from as soon as a personal account has room (cooldown and a manual pick notwithstanding)', () => {
-  const onC = { active: 'C', activeUsage: u(w(30, 2 * H), w(20, 4 * DAY)) }
+  const onC = { active: 'C', activeUsage: cu(w(30, 2 * H), w(20, 4 * DAY)) }
   let d = decide(withUsage([['A', OUT], ['B', u(w(0, 4 * H), w(30, 5 * DAY))], ['L', OUT]], onC))
   assert.deepEqual([d.action, d.to, d.why, d.note], ['switch', 'B', 'rebalance', OFF_COMPANY_NOTE])
   d = decide(withUsage([['A', OUT], ['B', u(w(0, 4 * H), w(30, 5 * DAY))], ['L', OUT]], { ...onC, manual: true, lastAutoAt: NOW - MIN }))
@@ -102,8 +116,8 @@ test('switched away from as soon as a personal account has room (cooldown and a 
   d = decide(withUsage([['A', OUT], ['B', OUT], ['L', u(w(0, 4 * H), w(20, 6.5 * DAY))]], onC))
   assert.deepEqual([d.action, d.to, d.note], ['switch', 'L', 'low priority, but no regular account has room'])
   // Soft-out on the company account with a personal one to go to: the same.
-  d = decide(withUsage([['A', OUT], ['B', u(w(0, 4 * H), w(30, 5 * DAY))], ['L', OUT]], { ...onC, activeUsage: u(w(SWITCH_AT), w(20, DAY)) }))
-  assert.deepEqual([d.action, d.to], ['switch', 'B'])
+  d = decide(withUsage([['A', OUT], ['B', u(w(0, 4 * H), w(30, 5 * DAY))], ['L', OUT]], { ...onC, activeUsage: cu(w(SWITCH_AT), w(20, DAY)) }))
+  assert.deepEqual([d.action, d.to, d.why], ['switch', 'B', 'company'])
   // No personal room: stay while it isn't out.
   d = decide(withUsage([['A', OUT], ['B', OUT], ['L', OUT]], onC))
   assert.deepEqual([d.action, d.why], ['none', 'not out'])
@@ -126,20 +140,22 @@ test('never picked for rebalance, projected or prefer', () => {
   d = decide(withUsage([['B', OUT], ['L', OUT], ['C', soon]], { activeUsage: u(w(10, 2 * H), w(40, 5 * DAY)), rebalance: true, company: new Set() }))
   assert.deepEqual([d.action, d.to, d.why], ['switch', 'C', 'rebalance'])
   // Projected to fill within 5 min: not really out, so no company account.
-  d = decide(withUsage([['B', OUT], ['L', OUT], ['C', ROOMY]], { activeUsage: u(w(60, 2 * H), w(40, 5 * DAY)), projectedMs: MIN }))
+  d = decide(withUsage([['B', OUT], ['L', OUT], ['C', CO_ROOMY]], { activeUsage: u(w(60, 2 * H), w(40, 5 * DAY)), projectedMs: MIN }))
   assert.deepEqual([d.action, d.why], ['none', NO_TARGET_WHY])
   // prefer (off the work Wi-Fi, to a quarantine account): a quarantine company account is never preferred.
-  d = decide(withUsage([['B', OUT], ['L', OUT], ['C', ROOMY]], { activeUsage: null, prefer: true, quarantine: new Set(['C']) }))
+  d = decide(withUsage([['B', OUT], ['L', OUT], ['C', CO_ROOMY]], { activeUsage: null, prefer: true, quarantine: new Set(['C']) }))
   assert.equal(d.action, 'none')
   // The work Wi-Fi ban: off a quarantine account to any regular personal one first, used up or not ...
   const q = { active: 'Q', saved: ['Q', 'B', 'C'], activeUsage: null, onWork: true, quarantine: new Set(['Q']) }
-  d = decide(withUsage([['B', OUT], ['C', ROOMY]], q))
+  d = decide(withUsage([['B', OUT], ['C', CO_ROOMY]], q))
   assert.deepEqual([d.action, d.to], ['switch', 'B'])
   // ... a company account only when no personal one exists, and only one that isn't out.
-  d = decide(withUsage([['C', ROOMY]], { ...q, saved: ['Q', 'C'] }))
+  d = decide(withUsage([['C', CO_ROOMY]], { ...q, saved: ['Q', 'C'] }))
   assert.deepEqual([d.action, d.to, d.lastResort], ['switch', 'C', true])
-  d = decide(withUsage([['C', u(w(OUT_AT), w(10, DAY), EXTRA_ON)]], { ...q, saved: ['Q', 'C'] }))
-  assert.equal(d.action, 'none')
+  for (const bad of [cu(w(COMPANY_OUT_AT), w(10, DAY)), cu(w(10), w(10, DAY), EXTRA_ON), cu(w(10), w(10, DAY), undefined, NOW - 6 * MIN)]) {
+    d = decide(withUsage([['C', bad]], { ...q, saved: ['Q', 'C'] }))
+    assert.equal(d.action, 'none', JSON.stringify(bad))
+  }
 })
 
 // ---- the sampler, with a fake account and clock ----
@@ -169,7 +185,7 @@ function rig({ active, reading, usage, fresh: freshUsage = usage, list, manual =
 const LIST = [{ id: 'A', label: 'a', orgKind: 'personal' }, { id: 'B', label: 'b', orgKind: 'personal' }, { id: 'C', label: 'work', orgKind: 'company' }]
 
 test('sampler: on the company account, leaves as soon as a personal account has room (confirmed by a fresh read)', async () => {
-  const r = rig({ active: 'C', reading: u(w(30, 2 * H), w(20, 4 * DAY)), list: LIST, manual: true, lastAutoAt: NOW - MIN,
+  const r = rig({ active: 'C', reading: cu(w(30, 2 * H), w(20, 4 * DAY)), list: LIST, manual: true, lastAutoAt: NOW - MIN,
     usage: new Map([['A', OUT], ['B', u(w(0, 4 * H), w(40, 5 * DAY))]]) })
   try {
     const d = await r.sampler.tick()
@@ -178,7 +194,7 @@ test('sampler: on the company account, leaves as soon as a personal account has 
     assert.equal(r.calls[0].body.to, 'B')
   } finally { r.done() }
   // The cache says room but the fresh read says no: stay.
-  const s = rig({ active: 'C', reading: u(w(30, 2 * H), w(20, 4 * DAY)), list: LIST,
+  const s = rig({ active: 'C', reading: cu(w(30, 2 * H), w(20, 4 * DAY)), list: LIST,
     usage: new Map([['A', OUT], ['B', ROOMY]]), fresh: new Map([['A', OUT], ['B', OUT]]) })
   try {
     const d = await s.sampler.tick()
@@ -186,7 +202,7 @@ test('sampler: on the company account, leaves as soon as a personal account has 
     assert.equal(s.calls.length, 0)
   } finally { s.done() }
   // No personal room: one cached look, no fresh read, no switch.
-  const t = rig({ active: 'C', reading: u(w(30, 2 * H), w(20, 4 * DAY)), list: LIST, usage: new Map([['A', OUT], ['B', OUT]]) })
+  const t = rig({ active: 'C', reading: cu(w(30, 2 * H), w(20, 4 * DAY)), list: LIST, usage: new Map([['A', OUT], ['B', OUT]]) })
   try {
     const d = await t.sampler.tick()
     assert.deepEqual([d.action, d.why], ['none', 'not out'])
@@ -194,19 +210,20 @@ test('sampler: on the company account, leaves as soon as a personal account has 
   } finally { t.done() }
 })
 
-test('sampler: a company account at its plan limit with extra usage on and no personal room: the fleet is blocked', async () => {
-  const r = rig({ active: 'C', reading: u(w(100, 2 * H), w(50, 4 * DAY), EXTRA_ON), list: LIST, usage: new Map([['A', OUT], ['B', OUT]]) })
+test('sampler: a company account at its plan limit with extra usage on and no personal room: parked, then the fleet is blocked', async () => {
+  const r = rig({ active: 'C', reading: cu(w(100, 2 * H), w(50, 4 * DAY), EXTRA_ON), list: LIST, usage: new Map([['A', OUT], ['B', OUT]]) })
   try {
     const d = await r.sampler.tick()
-    assert.equal(d.action, 'none')
+    assert.deepEqual([d.action, d.why, d.park], ['switch', 'company', true])
     assert.equal(d.blocked?.why, 'all accounts low', 'the signal usage-pause and the handoff (provider-switch) act on')
     const info = await r.sampler.info()
     assert.equal(info.blocked.why, 'all accounts low')
     assert.equal(shouldPause({ blocked: info.blocked, now: NOW }), true)
-    assert.equal(r.calls.length, 0)
+    assert.equal(r.calls.length, 1)
+    assert.ok(['A', 'B'].includes(r.calls[0].body.to), 'off the company login, onto a personal one')
   } finally { r.done() }
   // Personal account out, company account roomy: the switch goes there, not a block.
-  const s = rig({ active: 'A', reading: OUT, list: LIST, usage: new Map([['B', OUT], ['C', ROOMY]]) })
+  const s = rig({ active: 'A', reading: OUT, list: LIST, usage: new Map([['B', OUT], ['C', CO_ROOMY]]) })
   try {
     const d = await s.sampler.tick()
     assert.deepEqual([d.action, d.to, d.lastResort, d.note], ['switch', 'C', true, LAST_RESORT_NOTE])
@@ -254,16 +271,16 @@ test('usageReader: the reading carries extraUsage when the response has it, and 
 // ---- fail-safe: an unreadable company account is out, never room ----
 const ERR = { fiveHour: null, weekly: null, error: "Couldn't check usage" }
 test('fail-safe: an unknown or error reading on the active company account counts as out', () => {
-  for (const r of [ERR, null, undefined, { fiveHour: w(10), weekly: null }]) {
+  for (const r of [ERR, null, undefined, { fiveHour: w(10), weekly: null }, u(w(10), w(10), { enabled: false })]) {
     // A personal account with room: leave at once (cooldown and a manual pick notwithstanding).
     let d = decide(withUsage([['A', OUT], ['B', u(w(85, 4 * H), w(95, 5 * DAY))], ['L', OUT]], { active: 'C', activeUsage: r, manual: true, lastAutoAt: NOW - MIN }))
     assert.deepEqual([d.action, d.to], ['switch', 'B'], JSON.stringify(r))
-    // None: nowhere to go (the sampler reports blocked), never "not out".
+    // None: parked on a personal account (the sampler reports blocked), never "not out".
     d = decide(withUsage([['A', OUT], ['B', OUT], ['L', OUT]], { active: 'C', activeUsage: r, manual: true }))
-    assert.deepEqual([d.action, d.why], ['none', NO_TARGET_WHY], JSON.stringify(r))
+    assert.deepEqual([d.action, d.park], ['switch', true], JSON.stringify(r))
   }
   // A personal account with an error reading is unchanged: not out on that alone.
-  const d = decide(withUsage([['B', ROOMY], ['C', ROOMY]], { activeUsage: ERR }))
+  const d = decide(withUsage([['B', ROOMY], ['C', CO_ROOMY]], { activeUsage: ERR }))
   assert.deepEqual([d.action, d.why], ['none', 'not out'])
 })
 
@@ -277,13 +294,13 @@ test('fail-safe: a company candidate with an unknown or error reading is never p
   }
 })
 
-test('sampler: an error reading on the active company account with no personal room reports the fleet blocked', async () => {
+test('sampler: an error reading on the active company account with no personal room parks and reports the fleet blocked', async () => {
   const r = rig({ active: 'C', reading: ERR, list: LIST, usage: new Map([['A', OUT], ['B', OUT]]) })
   try {
     const d = await r.sampler.tick()
     assert.equal(d.blocked?.why, 'all accounts low')
     assert.equal(shouldPause({ blocked: (await r.sampler.info()).blocked, now: NOW }), true)
-    assert.equal(r.calls.length, 0)
+    assert.equal(r.calls.length, 1, 'parked')
   } finally { r.done() }
   const s = rig({ active: 'C', reading: ERR, list: LIST, usage: new Map([['A', OUT], ['B', ROOMY]]) })
   try {

@@ -234,7 +234,7 @@ function rig({ active = 'A', reading, usage, list }) {
   const sampler = createSampler({ dataDir, account, network: null, agents: async () => [], now: () => clock })
   return { sampler, env, calls, done: () => fs.rmSync(dataDir, { recursive: true, force: true }) }
 }
-const LIST = [{ id: 'A', label: 'a' }, { id: 'B', label: 'b' }, { id: 'L', label: 'l', lowPriority: true }]
+const LIST = [{ id: 'A', label: 'a', orgKind: 'personal' }, { id: 'B', label: 'b', orgKind: 'personal' }, { id: 'L', label: 'l', lowPriority: true, orgKind: 'personal' }]
 
 test('sampler: reads lowPriority off the saved list; the switch, info().last and the audit why carry the note', async () => {
   const r = rig({ reading: u(w(OUT_AT, 2 * H), w(40, 4 * DAY)), list: LIST,

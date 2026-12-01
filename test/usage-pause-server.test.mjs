@@ -217,7 +217,7 @@ function sampler({ holding }) {
   let clock = NOW
   const env = { reading: { fiveHour: w(100, 10 * MIN), weekly: w(30, 4 * DAY) }, agents: [{ id: 'j1', live: true, bucket: 'stalled', limitStopAt: NOW - 5 * MIN, limitText: "You've hit your session limit" }] }
   const nudges = []
-  const list = ['A', 'B'].map((id) => ({ id, label: id, quarantine: false }))
+  const list = ['A', 'B'].map((id) => ({ id, label: id, quarantine: false, orgKind: 'personal' }))
   const account = {
     profile: async () => 'acct', lastChangeAt: async () => 0, isBusy: () => false, poolAvailable: () => false,
     switchTo: async () => ({ restored: false, results: [] }),

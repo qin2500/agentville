@@ -139,7 +139,7 @@ function rig({ log = [], state = null, accounts = ['A', 'B'], failSwitch = false
   if (log.length) writeLog(log)
   if (state) fs.writeFileSync(path.join(dataDir, 'autoswitch.json'), JSON.stringify(state))
   const calls = [], nudges = []
-  const list = accounts.map((id) => ({ id, label: id.toLowerCase(), quarantine: false }))
+  const list = accounts.map((id) => ({ id, label: id.toLowerCase(), quarantine: false, orgKind: 'personal' }))
   const account = {
     profile: async () => 'acct',
     lastChangeAt: async () => env.changeAt,

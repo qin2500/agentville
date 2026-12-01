@@ -21,7 +21,7 @@ function rig({ log = [], state = null, failWith = null, headroom = undefined, re
   if (log.length) fs.writeFileSync(path.join(dataDir, 'account-log.jsonl'), log.map((e) => JSON.stringify(e)).join('\n') + '\n')
   if (state) fs.writeFileSync(path.join(dataDir, 'autoswitch.json'), JSON.stringify(state))
   const calls = [], nudges = [], stale = []
-  const list = ['A', 'B'].map((id) => ({ id, label: id.toLowerCase(), quarantine: false }))
+  const list = ['A', 'B'].map((id) => ({ id, label: id.toLowerCase(), quarantine: false, orgKind: 'personal' }))
   const account = {
     profile: async () => 'acct', lastChangeAt: async () => env.changeAt, isBusy: () => false, poolAvailable: () => false,
     async switchTo(body, ags, opts) {

@@ -34,7 +34,7 @@ function rig({ log = [], queued = (ids) => ids } = {}) {
   if (log.length) fs.writeFileSync(path.join(dataDir, 'account-log.jsonl'), log.map((e) => JSON.stringify(e)).join('\n') + '\n')
   const calls = [], nudges = [], stale = [], sleeps = []
   let settle = []
-  const list = ['A', 'B'].map((id) => ({ id, label: id.toLowerCase(), quarantine: false }))
+  const list = ['A', 'B'].map((id) => ({ id, label: id.toLowerCase(), quarantine: false, orgKind: 'personal' }))
   const account = {
     profile: async () => 'acct', lastChangeAt: async () => env.changeAt, isBusy: () => false, poolAvailable: () => false,
     async switchTo(body) {
@@ -146,7 +146,7 @@ test('respawnStale with the current agents queues a job that stopped on the limi
       dataDir: path.join(root, 'data'), claudeHome: () => claude, bin: async () => '/fake/claude', blocked: () => '',
       run: async (bin, args) => { if (args[0] === 'respawn') respawns.push(args[1]); return { timedOut: false, code: 0, stdout: '', stderr: '' } },
       accounts: {
-        load: async () => [{ id: 'A', label: 'A' }, { id: 'B', label: 'B' }], readLive: async () => st.live, identify: async (t) => idOf(t),
+        load: async () => [{ id: 'A', label: 'A', orgKind: 'personal' }, { id: 'B', label: 'B', orgKind: 'personal' }], readLive: async () => st.live, identify: async (t) => idOf(t),
         syncSlot: async () => {}, activate: async (id) => { st.live = slots[id] }, checkActive: async (id) => ({ ok: idOf(st.live) === id }),
         restoreLive: async (t) => { st.live = t }, readOauthAccount: async () => ({}), writeOauthAccount: async () => {},
       },

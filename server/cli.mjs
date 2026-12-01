@@ -55,8 +55,9 @@ const report = (what) => (e) => { try { console.error(`Agentville kept running a
 process.on('uncaughtException', report('an uncaught error'))
 process.on('unhandledRejection', report('an unhandled rejection'))
 const server = createServer({ dataDir: resolveDataDir(), staleOk: true })
-// Hang up the built-in terminals on the way out (for `claude attach`, that only detaches).
-for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.once(sig, async () => { await server.terms.closeAll(); process.exit(0) })
+// On the way out: get off a company seat (nothing watches it while the server is down), then hang up the built-in
+// terminals (for `claude attach`, that only detaches).
+for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.once(sig, async () => { await server.beforeExit?.().catch(() => {}); await server.terms.closeAll(); process.exit(0) })
 server
   .on('error', (e) => { console.error(e.code === 'EADDRINUSE' ? `Port ${port} is in use. Set AGENTVILLE_PORT to use another.` : e.message); process.exit(1) })
   .listen(port, '127.0.0.1', () => { console.log(`Agentville running at http://127.0.0.1:${port}/  (Ctrl-C to stop)`); server.prewarm() })

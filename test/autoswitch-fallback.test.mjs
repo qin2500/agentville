@@ -87,7 +87,7 @@ function rig() {
   const env = { active: 'D', reading: INCIDENT.activeUsage, usage: new Map(INCIDENT.usage), agents: [], changeAt: NOW - 3 * H, pool: false }
   fs.writeFileSync(path.join(dataDir, 'account-log.jsonl'), JSON.stringify({ at: NOW - 3 * H, action: 'switch', account: 'D', restored: false }) + '\n')
   const calls = [], nudges = []
-  const list = ['A', 'B', 'C', 'D'].map((id) => ({ id, label: id.toLowerCase(), quarantine: false }))
+  const list = ['A', 'B', 'C', 'D'].map((id) => ({ id, label: id.toLowerCase(), quarantine: false, orgKind: 'personal' }))
   const account = {
     profile: async () => 'acct',
     lastChangeAt: async () => env.changeAt,

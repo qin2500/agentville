@@ -333,6 +333,7 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
     if ((await account.profile()) === 'pool') return true
     const r = sampler.reading()
     if (!r || r.error || r.stale || !r.at || r.at < (await account.lastChangeAt())) return false
+    if (r.companyBlock) return false // a company seat that may not be used (autoswitch.mjs companyBlock) is never room
     return !(r.fiveHour?.used >= OUT_AT) && !(r.weekly?.used >= OUT_AT)
   }
   const startedAt = Date.now()
@@ -1348,7 +1349,15 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
   // Before close, not on 'close': open WebSockets would otherwise keep the server from closing.
   const close = server.close.bind(server)
   server.close = (cb) => { terms.closeAll(); return close(cb) }
-  Object.assign(server, { sampler, samplers, providerSwitch, handoffs, providerSettings, launches, spend, terms, updater, subLimit, usagePause, prewarm: () => snapshot().catch(() => {}) })
+  /**
+   * Before the process exits (cli.mjs, on SIGINT/SIGTERM/SIGHUP): get Claude's login off a company seat, since nothing
+   * watches it while the server is down. Bounded by `ms` so a slow network never holds the exit; never throws.
+   */
+  const beforeExit = (ms = 5000) => (accountsBlocked() ? Promise.resolve() : Promise.race([
+    Promise.resolve().then(() => sampler.park('shutdown')).catch(() => {}),
+    new Promise((r) => setTimeout(r, ms).unref?.()),
+  ]))
+  Object.assign(server, { beforeExit, sampler, samplers, providerSwitch, handoffs, providerSettings, launches, spend, terms, updater, subLimit, usagePause, prewarm: () => snapshot().catch(() => {}) })
   return server
 }
 

@@ -138,12 +138,18 @@ export function createAccount(app, { open: openAgent, termName }) {
   }
   const k = (act, id = '') => `data-am="${act}" data-id="${esc(id)}" data-key="${act}:${esc(id)}"`;
   const PILL_Q = 'Never used on the work Wi-Fi; preferred everywhere else';
-  const PILL_WORK = 'Company seat: used only as a last resort, when no personal account has room. Its plan limit counts as out, so it never runs into extra usage.';
-  /** A company row's "last resort" note (after its meters); says so when the org has extra usage turned on. */
+  const PILL_WORK = 'Company seat: used only as a last resort, when no personal account has room, and only while its organization has pay-as-you-go (extra usage) turned off. Agentville leaves it at 90% of any limit, or when its usage can\'t be read.';
+  /**
+   * A company row's note (after its meters): "last resort" while the seat may be used; otherwise why it never is.
+   * Usable only when the organization says pay-as-you-go is off (autoswitch.mjs companyBlock).
+   */
   function lastResortHTML(id) {
-    const x = A.usage.get(id)?.extraUsage;
-    const tip = x?.enabled ? `${PILL_WORK} Extra usage is on for this organization; Agentville stops at the plan limit anyway.` : PILL_WORK;
-    return `<span class="acct-note acct-lr" title="${esc(tip)}">last resort</span>`;
+    const x = A.usage.get(id)?.extraUsage, org = accountOf(id)?.orgName || 'This organization';
+    const off = x && x.enabled === false;
+    const never = off ? '' : x && x.enabled === true ? `${org} has pay-as-you-go on, so this seat is never used`
+      : `${org}'s pay-as-you-go setting is unknown, so this seat is never used`;
+    return never ? `<span class="acct-note acct-lr" data-never title="${esc(PILL_WORK)}">${esc(never)}</span>`
+      : `<span class="acct-note acct-lr" title="${esc(PILL_WORK)}">last resort</span>`;
   }
   function rowHTML({ id, name, tip, plan, active, switchBtn, actions, usage, edit, quarantine, lowPriority, company, menu, sub }) {
     const pills = `${plan ? `<span class="acct-pill">${esc(plan)}</span>` : ''}${company ? `<span class="acct-pill work" title="${esc(PILL_WORK)}">work</span>` : ''}${lowPriority ? `<span class="acct-pill lp" title="${esc(LOW_PRIORITY_TIP)}">Low priority</span>` : ''}${quarantine ? `<span class="acct-pill q" title="${PILL_Q}">Quarantine</span>` : ''}`;
@@ -196,7 +202,7 @@ export function createAccount(app, { open: openAgent, termName }) {
         const banned = onWork && a.quarantine;
         const name = a.email || a.label;
         rows += rowHTML({
-          id: a.id, name: a.label, tip: a.email && a.email !== a.label ? `${a.label} (${a.email})` : name, plan, active: cur === a.id, usage: true, edit: editHTML(a), quarantine: a.quarantine, lowPriority: a.lowPriority, company: a.orgKind === 'company', menu: true,
+          id: a.id, name: a.label, tip: a.email && a.email !== a.label ? `${a.label} (${a.email})` : name, plan, active: cur === a.id, usage: true, edit: editHTML(a), quarantine: a.quarantine, lowPriority: a.lowPriority, company: a.orgKind !== 'personal', menu: true,
           switchBtn: cur === a.id || banned ? '' : sw(a.id, a.label),
           sub: banned ? 'Not on the work Wi-Fi' : '',
         });
