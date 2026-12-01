@@ -224,7 +224,8 @@ function sampler({ holding }) {
     accounts: { activeUsage: async () => ({ id: 'A', saved: true, ...env.reading }), load: async () => list, list: async () => ({ active: 'A' }),
       usage: async () => ({ accounts: [{ id: 'B', fiveHour: w(10), weekly: w(10, 4 * DAY) }] }) },
   }
-  const s = createSampler({ dataDir, account, agents: async () => env.agents, nudge: async (ids) => { nudges.push(ids); return ids }, holding, now: () => clock })
+  // Claude never waits for a reset (WAIT_RESET_MS 0); this rig opts into the wait, as a provider can, to test the held nudge.
+  const s = createSampler({ dataDir, tuning: { WAIT_RESET_MS: 15 * MIN }, account, agents: async () => env.agents, nudge: async (ids) => { nudges.push(ids); return ids }, holding, now: () => clock })
   return { s, env, nudges, advance: (ms) => { clock += ms }, done: () => fs.rmSync(dataDir, { recursive: true, force: true }) }
 }
 
