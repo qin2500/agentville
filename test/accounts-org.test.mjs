@@ -160,10 +160,14 @@ test('live detection by profile (tokens no slot knows) tells the two seats apart
 test('seatOf: first org keeps the uuid, another org gets a suffix; an unknown org or an org-less entry never claims', () => {
   const u = 'aaaaaaaa-1111-4111-8111-111111111111'
   assert.deepEqual(seatOf([], { uuid: u, orgId: ORG.P }), { id: u, entry: null })
-  const p = { id: u, orgId: ORG.P }
+  const p = { id: u, orgId: ORG.P, orgFrom: 'profile' }
   assert.equal(seatOf([p], { uuid: u, orgId: ORG.P }).entry, p)
+  // S-new-3: an org only backfilled from a stored oauthAccount (maybe another seat's) never claims a login.
+  const backfilled = { id: u, orgId: ORG.P, orgFrom: 'oauthAccount' }
+  assert.deepEqual(seatOf([backfilled], { uuid: u, orgId: ORG.P }), { id: null, entry: null, unresolved: [backfilled] })
+  assert.deepEqual(seatOf([backfilled], { uuid: u, orgId: ORG.W }), { id: null, entry: null, unresolved: [backfilled] })
   assert.deepEqual(seatOf([p], { uuid: u, orgId: ORG.W }), { id: `${u}.99998888`, entry: null })
-  const w = { id: `${u}.99998888`, accountUuid: u, orgId: ORG.W }
+  const w = { id: `${u}.99998888`, accountUuid: u, orgId: ORG.W, orgFrom: 'profile' }
   assert.equal(seatOf([p, w], { uuid: u, orgId: ORG.W }).entry, w)
   assert.deepEqual(seatOf([p, w], { uuid: u, orgId: null }), { id: null, entry: null, unknown: true }, 'org unknown: unknown, never the first seat')
   assert.deepEqual(seatOf([], { uuid: u, orgId: null }), { id: u, entry: null }, 'a login never saved: its bare id')

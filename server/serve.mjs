@@ -296,7 +296,8 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
   }
   let limitStops = new Map() // agent id -> { at: limitStopAt, text: the harness limit string }
   // Update check against GitHub's main (update.mjs); restarting needs `server`, so it's looked up late.
-  const updater = createUpdater({ restart: canRestartSelf() ? () => restartSelf(server) : null, ...update })
+  // A restart parks Claude's login off a company seat first (beforeExit, bounded), as a shutdown does: nothing watches it meanwhile.
+  const updater = createUpdater({ restart: canRestartSelf() ? () => { Promise.resolve(server.beforeExit?.()).catch(() => {}).finally(() => restartSelf(server)); return true } : null, ...update })
   // Sub-agents the API terminated: once requests work again, tell each parent (once) to resume them (sub-limit.mjs).
   const subLimit = createSubLimitNudger({ dataDir, selfId: selfId(),
     agents: async ({ fresh } = {}) => { if (fresh) cached = null; return (await snapshot()).agents.filter((a) => !handoffs?.inFlight(a.id)) },

@@ -213,29 +213,8 @@ export function stderrLine(text) {
  */
 export const isCompanySeat = (a) => Boolean(a) && a.orgKind !== 'personal'
 
-/**
- * Stand-in for autoswitch.mjs's `companyBlock(reading, now, { active })` while that export is missing
- * (it lands from a parallel branch). Same contract: null when the company seat is usable, else a
- * short reason. Deliberately strict: usable only on a reading received within 3 min (active) / 5 min,
- * extra usage known to be off, every window under 90 %, and as a candidate at least 25 % of the
- * 5-hour and 10 % of the weekly window left. Delete once autoswitch.mjs exports companyBlock.
- */
-export function interimCompanyBlock(reading, now, { active = false } = {}) {
-  if (!reading || reading.error || !Number(reading.receivedAt)) return 'no usage reading'
-  if (now - Number(reading.receivedAt) > (active ? 3 : 5) * 60e3) return 'usage reading is too old'
-  if (reading.extraUsage?.enabled !== false) return reading.extraUsage?.enabled === true ? 'SideShift has pay-as-you-go on, so this seat is never used' : 'SideShift pay-as-you-go is unknown, so this seat is never used'
-  const wins = Array.isArray(reading.windows) && reading.windows.length ? reading.windows : [reading.fiveHour, reading.weekly].filter(Boolean)
-  if (!wins.length) return 'no usage reading'
-  if (wins.some((w) => !(Number(w.used) < 90))) return 'out'
-  if (!active) {
-    if (!reading.fiveHour?.none && !(100 - Number(reading.fiveHour?.used) >= 25)) return 'less than 25% of the 5-hour window left'
-    if (!(100 - Number(reading.weekly?.used) >= 10)) return 'less than 10% of the weekly window left'
-  }
-  return null
-}
-
-/** autoswitch.mjs's companyBlock when it exists, else the interim rule above. */
-const defaultCompanyBlock = (...args) => (typeof autoswitchRules.companyBlock === 'function' ? autoswitchRules.companyBlock : interimCompanyBlock)(...args)
+/** autoswitch.mjs's companyBlock, looked up at call time (the two modules import each other). */
+const defaultCompanyBlock = (...args) => autoswitchRules.companyBlock(...args)
 
 /** Keep `why` (from autoswitch) to plain JSON, bounded, for the audit log. */
 function plainWhy(why) {

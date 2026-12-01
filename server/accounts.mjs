@@ -343,6 +343,8 @@ export function createAccounts({ dataDir, claudeHome, exclusive, poolState, onRe
   const usageCache = new Map() // id -> { at, value }: `at` = when last attempted (for the TTL)
   const usageReading = usageReader(onReading, { fetchImpl })
   let memo = null // { hash, id }: which account the live credential text belongs to
+  let liveKind = null // { hash, kind }: the organization kind of a live login, from its profile (memoised per login)
+  const orgTried = new Set() // entries of unknown kind whose own token was already asked for its profile (S-new-1)
   const live = () => store || credentialStore(claudeHome)
   /** Serializes every slot read-compare-write, so two writers can't interleave. Not re-entrant. */
   let slotChain = Promise.resolve()
@@ -479,7 +481,9 @@ export function createAccounts({ dataDir, claudeHome, exclusive, poolState, onRe
     // By login and organization: one login's two seats share the account uuid. A seat that can't be
     // told apart (an entry of the same login whose org isn't known yet, or a profile without an
     // organization) is unknown, never a guess.
-    const { id } = await seatFor(await load(), await profile(o.accessToken, fetchImpl))
+    const p = await profile(o.accessToken, fetchImpl)
+    liveKind = { hash, kind: orgKindOf(p.orgType, o.subscriptionType) } // activeUsage's orgKind for a login no entry claims
+    const { id } = await seatFor(await load(), p)
     if (!id) return null
     memo = { hash, id }
     return id
@@ -521,16 +525,26 @@ export function createAccounts({ dataDir, claudeHome, exclusive, poolState, onRe
    */
   function learnOrg(list, entry, p) {
     if (!entry || !p?.orgId || p.uuid !== uuidOf(entry) || entry.orgFrom === 'profile') return false
-    if (list.some((a) => a !== entry && uuidOf(a) === p.uuid && a.orgId === p.orgId)) return false
+    if (list.some((a) => a !== entry && uuidOf(a) === p.uuid && a.orgId === p.orgId && a.orgFrom === 'profile')) return false
     return setOrg(entry, p)
   }
 
-  /** seatOf, after learning the org of any same-login entry that has none (see resolveOrgless). */
+  /**
+   * seatOf, after learning the org of any same-login entry no profile has confirmed (see resolveOrgless). When their
+   * own tokens can't tell (expired, unreachable), a PERSONAL-plan profile may still claim the one such entry of the
+   * login that isn't known to be company and whose org is unknown or the same (a login has one personal plan): the
+   * behaviour before seats. A company profile never claims an unconfirmed entry.
+   */
   async function seatFor(list, prof) {
     const r = seatOf(list, prof)
     if (!r.unresolved) return r
     await resolveOrgless(list, r.unresolved)
-    return seatOf(list, prof)
+    return claimPersonal(list, prof, seatOf(list, prof))
+  }
+  function claimPersonal(list, prof, r) {
+    if (!r.unresolved || orgKindOf(prof?.orgType, null) !== 'personal') return r
+    const c = r.unresolved.filter((a) => a.orgKind !== 'company' && (!a.orgId || a.orgId === prof.orgId))
+    return c.length === 1 ? { id: c[0].id, entry: c[0] } : r
   }
   /** Why a login can't be saved as a seat (409): its seat can't be told apart. */
   const seatRefusal = (r) => (r.unknown
@@ -644,7 +658,8 @@ export function createAccounts({ dataDir, claudeHome, exclusive, poolState, onRe
     return ids.every((id) => r.accounts.some((x) => x.id === id)) ? r : fetchUsage(opts)
   }
   async function fetchUsage({ fresh = false, only = null } = {}) {
-    const accounts = (await load()).filter((a) => !only || only.includes(a.id))
+    const everyone = await load()
+    const accounts = everyone.filter((a) => !only || only.includes(a.id))
     const age = (id) => Date.now() - (usageCache.get(id)?.at || 0)
     const maybe = accounts.filter((a) => fresh || age(a.id) >= USAGE_TTL_MS)
     if (maybe.length) {
@@ -654,7 +669,9 @@ export function createAccounts({ dataDir, claudeHome, exclusive, poolState, onRe
       let liveKnown = false
       try { liveText = await live().read(); liveKnown = !liveText } catch { /* unknown */ }
       let liveId = null
-      if (liveText) { try { liveId = await identify(liveText, { network: true }); liveKnown = true } catch { /* unknown */ } }
+      // A login no entry can be matched to (identify -> null) is unknown too: it may be a saved account's rotated
+      // login whose seat can't be told yet, and refreshing that slot would spend Claude's own refresh token (S-new-2).
+      if (liveText) { try { liveId = await identify(liveText, { network: true }); liveKnown = liveId !== null } catch { /* unknown */ } }
       const due = maybe.filter((a) => fresh || a.id === liveId || age(a.id) >= INACTIVE_USAGE_TTL_MS)
       await syncSlot(liveId, liveText)
       // Saved, inactive accounts whose access token has expired (or is about to) need a refresh.
@@ -675,6 +692,8 @@ export function createAccounts({ dataDir, claudeHome, exclusive, poolState, onRe
             await exclusive(async () => {
               liveText = await live().read()
               liveId = liveText ? await identify(liveText, { network: true }) : null
+              // A login present but not matched to an entry now: no refresh at all in this round (S-new-2).
+              if (liveText && liveId === null) { for (const id of stale) refreshErr.set(id, "Can't refresh until the current login is recognised — try again shortly"); return }
               for (const id of stale) {
                 if (id === liveId) continue
                 if (!refreshing.has(id)) refreshing.set(id, refreshSlot(id).finally(() => refreshing.delete(id)))
@@ -684,6 +703,7 @@ export function createAccounts({ dataDir, claudeHome, exclusive, poolState, onRe
           } catch (e) { for (const id of stale) refreshErr.set(id, e.status === 409 ? 'Busy switching — try again in a moment' : e.fixed || "Can't refresh right now — try again shortly") }
         }
       }
+      let learned = false
       await Promise.all(due.map(async (a) => {
         let value
         try {
@@ -691,10 +711,17 @@ export function createAccounts({ dataDir, claudeHome, exclusive, poolState, onRe
           const o = oauthOf(a.id === liveId ? liveText : await readSlot(a.id))
           if (!o?.accessToken) throw fixed('Saved login is missing — add the account again')
           if (a.id === liveId && !(o.expiresAt > Date.now())) throw fixed('Token expired — Claude Code refreshes it on its next request')
+          // An entry of unknown kind (counted as company, so never used) learns its organization from its OWN token:
+          // one profile call per entry per process (S-new-1).
+          if (a.orgKind == null && !orgTried.has(a.id) && o.expiresAt > Date.now()) {
+            orgTried.add(a.id)
+            try { if (learnOrg(everyone, a, await profile(o.accessToken, fetchImpl))) learned = true } catch { orgTried.delete(a.id) }
+          }
           value = { id: a.id, ...(await usageReading(a.id, o.accessToken, a.id === liveId)) }
         } catch (e) { value = { id: a.id, fiveHour: null, weekly: null, error: e.fixed || "Couldn't check usage" } }
         usageCache.set(a.id, { at: Date.now(), value })
       }))
+      if (learned) await saveMeta(everyone)
     }
     return { accounts: accounts.map((a) => { const c = usageCache.get(a.id); return { ...c.value, checkedAt: c.value.checkedAt ?? c.at } }) }
   }
@@ -727,19 +754,28 @@ export function createAccounts({ dataDir, claudeHome, exclusive, poolState, onRe
     let text
     // Unreadable is not "no login" (null would read as signed out): an error reading, not saved, so
     // nothing acts on it.
-    try { text = await live().read() } catch (e) { return { id: null, saved: false, fiveHour: null, weekly: null, error: e.fixed || "Couldn't read Claude's stored login", unreadable: true } }
+    try { text = await live().read() } catch (e) { return { id: null, saved: false, orgKind: null, fiveHour: null, weekly: null, error: e.fixed || "Couldn't read Claude's stored login", unreadable: true } }
     const o = oauthOf(text)
     if (!o?.accessToken) return null
     let id = null
     try { id = await identify(text, { network: true }) } catch { /* unknown: still measurable */ }
     const list = await load()
-    const entry = id ? list.find((a) => a.id === id) : null
+    let entry = id ? list.find((a) => a.id === id) : null
+    // An entry whose organization no profile has confirmed learns it from its own live login, BEFORE its slot is
+    // synced: a live login of another organization is not this seat, and its tokens never go into this slot (S-new-3).
+    if (entry && entry.orgFrom !== 'profile' && o.expiresAt > Date.now()) {
+      try {
+        const p = await profile(o.accessToken, fetchImpl)
+        liveKind = { hash: sha(text), kind: orgKindOf(p.orgType, o.subscriptionType) }
+        if (learnOrg(list, entry, p)) await saveMeta(list)
+        if (p.orgId && entry.orgId !== p.orgId) { entry = null; id = null; memo = null }
+      } catch { /* next time */ }
+    }
     const saved = Boolean(entry)
     if (saved) await syncSlot(id, text)
-    // An entry whose organization no profile has confirmed learns it from its own live login.
-    if (entry && entry.orgFrom !== 'profile' && o.expiresAt > Date.now()) {
-      try { if (learnOrg(list, entry, await profile(o.accessToken, fetchImpl))) await saveMeta(list) } catch { /* next time */ }
-    }
+    // The live login's kind: its entry's, else its own (the profile's organization type, else the credential's
+    // subscriptionType), memoised per login. The sampler (autoswitch.mjs liveSeat) reads it for a login no entry claims.
+    const orgKind = entry ? entry.orgKind ?? null : await liveKindOf(text, o)
     let value
     try {
       if (!(o.expiresAt > Date.now())) throw fixed('Token expired — Claude Code refreshes it on its next request')
@@ -747,7 +783,18 @@ export function createAccounts({ dataDir, claudeHome, exclusive, poolState, onRe
       value = { id, ...(await usageReading(id || 'live', o.accessToken, true)) }
     } catch (e) { value = { id, fiveHour: null, weekly: null, error: e.fixed || "Couldn't check usage" } }
     if (saved) usageCache.set(id, { at: Date.now(), value })
-    return { ...value, saved }
+    return { ...value, saved, orgKind }
+  }
+
+  /** 'personal' | 'company' | null for a live login (see activeUsage); a profile answer is memoised per login text. */
+  async function liveKindOf(text, o) {
+    const hash = sha(text)
+    if (liveKind?.hash === hash) return liveKind.kind
+    try {
+      const p = await profile(o.accessToken, fetchImpl)
+      liveKind = { hash, kind: orgKindOf(p.orgType, o.subscriptionType) }
+      return liveKind.kind
+    } catch { return orgKindOf(null, o.subscriptionType) }
   }
 
   /** POST /api/accounts/capture: save the login currently in Claude's store. */
@@ -940,7 +987,7 @@ export function createAccounts({ dataDir, claudeHome, exclusive, poolState, onRe
         return { ok: true }
       }
       // By login and organization: the other seat of the same login is a different account.
-      const r = seatOf(list, p)
+      const r = claimPersonal(list, p, seatOf(list, p))
       if (r.unknown) return { ok: false, reason: 'organization unknown' }
       if (r.id !== expectedId) return { ok: false, reason: 'signed in to a different account' }
       return { ok: true }

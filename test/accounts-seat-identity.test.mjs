@@ -16,7 +16,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { createAccounts, usageReader, windowsOf } from '../server/accounts.mjs'
-import { createAccount, interimCompanyBlock, isCompanySeat } from '../server/account.mjs'
+import { createAccount, isCompanySeat } from '../server/account.mjs'
 import { makeAccountHome } from './fixtures/account-home.mjs'
 import { fakeAnthropic, UUID } from './fixtures/fake-anthropic.mjs'
 
@@ -296,7 +296,7 @@ function switchRig({ live = P, check = (id, cur) => ({ ok: cur === id }), entrie
 test('S3: a manual switch to a company seat goes through companyBlock and is refused with its reason', async () => {
   const t = switchRig()
   try {
-    t.readings.set(W, { id: W, block: 'SideShift has pay-as-you-go on, so this seat is never used' })
+    t.readings.set(W, { id: W, block: 'the organization has pay-as-you-go on, so this seat is never used' })
     await assert.rejects(t.manual(W), (e) => e.status === 409 && e.code === 'company_blocked' && /Work is a company seat.*pay-as-you-go on/.test(e.message))
     assert.equal(t.live(), P, 'nothing changed')
     assert.deepEqual(t.blockCalls, [{ id: W, opts: { active: false } }])
@@ -400,17 +400,3 @@ test('S4: an unverified switch involving one login\'s two seats is rolled back; 
   } finally { t.done() }
 })
 
-test('interim companyBlock (until autoswitch.mjs exports one): usable only on a fresh reading with extra usage off and room', () => {
-  const now = 10_000_000
-  const ok = { receivedAt: now - 60e3, extraUsage: { enabled: false }, fiveHour: { used: 50 }, weekly: { used: 50 }, windows: [{ key: 'five_hour', used: 50 }, { key: 'seven_day', used: 50 }] }
-  assert.equal(interimCompanyBlock(ok, now), null)
-  assert.match(interimCompanyBlock(null, now), /no usage reading/)
-  assert.match(interimCompanyBlock({ ...ok, receivedAt: now - 6 * 60e3 }, now), /too old/)
-  assert.match(interimCompanyBlock({ ...ok, receivedAt: now - 4 * 60e3 }, now, { active: true }), /too old/)
-  assert.match(interimCompanyBlock({ ...ok, extraUsage: { enabled: true } }, now), /pay-as-you-go on/)
-  assert.match(interimCompanyBlock({ ...ok, extraUsage: undefined }, now), /unknown/)
-  assert.equal(interimCompanyBlock({ ...ok, windows: [...ok.windows, { key: 'seven_day_opus', used: 90 }] }, now), 'out')
-  assert.match(interimCompanyBlock({ ...ok, fiveHour: { used: 80 } }, now), /5-hour/)
-  assert.equal(interimCompanyBlock({ ...ok, fiveHour: { used: 80 } }, now, { active: true }), null)
-  assert.match(interimCompanyBlock({ ...ok, weekly: { used: 91 }, windows: [{ key: 'seven_day', used: 85 }] }, now), /weekly/)
-})

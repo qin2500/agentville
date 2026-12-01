@@ -330,11 +330,18 @@ test('sampler S6: an unidentified live login right after a company seat is compa
     assert.equal(d.companyBlock, 'no usage reading')
     assert.ok(d.blocked)
   } finally { r.done() }
-  // After a personal seat, an unidentified login is left alone, as before.
+  // After a personal seat, an unidentified login of personal kind (its credential says Max) is left alone, as before.
   const s = rig({ active: 'A', reading: ROOMY, usage: new Map([['B', OUT], ['C', cu(10, 10)]]), state: { enabled: true, lastSeat: { id: 'A', company: false } },
-    live: (env) => ({ id: null, saved: false, ...env.reading }) })
+    live: (env) => ({ id: null, saved: false, orgKind: 'personal', ...env.reading }) })
   try {
     assert.deepEqual([(await s.sampler.tick()).why], ['not a saved account'])
     assert.equal(s.calls.length, 0)
   } finally { s.done() }
+  // Of unknown kind while a company seat is saved: it could be that seat, so it is company with no reading (N1).
+  const t = rig({ active: 'A', reading: ROOMY, usage: new Map([['B', ROOMY], ['C', cu(10, 10)]]), state: { enabled: true, lastSeat: { id: 'A', company: false } },
+    live: (env) => ({ id: null, saved: false, ...env.reading }) })
+  try {
+    const d = await t.sampler.tick()
+    assert.deepEqual([d.action, d.why, d.companyBlock], ['switch', 'company', 'no usage reading'])
+  } finally { t.done() }
 })

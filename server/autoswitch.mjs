@@ -84,10 +84,18 @@
  *     sampler reports `blocked`, so usage-pause pauses the fleet. A failed leave parks; a failed park still blocks.
  *     After leaving, the live jobs are queued for an idle-gated restart (account.respawnStale).
  *   - A usable seat is still left as soon as a personal account has room (why 'rebalance').
- *   - The live login counts as company when its saved entry does, when it isn't saved at all (a login made outside
- *     Add; not while an add is under way), and when it can't be identified right after a company seat (then with no
- *     usable reading, so it is left).
- *   - Turning auto-switch off, or a graceful shutdown (`park()`), gets off a company seat at once.
+ *   - The live login counts as company when its saved entry does. A login no saved entry claims (made outside Add,
+ *     or not identified) counts by its own kind (`activeUsage().orgKind`: the profile's organization type, else the
+ *     credential's subscriptionType): 'company' is company, 'personal' never is; an unknown kind is company only when
+ *     a company seat is saved or the last identified seat was company (and no add started under ADD_PENDING_MS ago).
+ *     An unidentified one is company with no usable reading (so it is left). A store that can't be read counts as
+ *     the last identified seat. Such an unsaved login never reports blocked while no company seat is saved.
+ *   - A company-kind login live while an add is pending gets the full rule; when it must be left, the add is finished
+ *     for the user (the new login saved, the previous one put back) instead of overwriting it.
+ *   - After a leave for a limit hit or a rise in extra usage, the seat is kept out until its next reset (the reset of
+ *     its fullest window), so it isn't taken straight back on a reading that lags.
+ *   - Turning auto-switch off, or a graceful shutdown or restart (`park()`), gets off a company seat at once; with no
+ *     company seat saved and the last seat personal, it doesn't even read the live login.
  */
 import fsp from 'node:fs/promises'
 import path from 'node:path'
@@ -124,7 +132,8 @@ export const CRED_CACHE_MS = 30e3
 export const NUDGE_AFTER_SWITCH_MS = CRED_CACHE_MS + 5e3
 export const MODEL_HOP_MS = 3600e3 // a model-specific limit ("hit your Opus limit") moves accounts at most once per hour
 export const HEADROOM_WARN = 300 // chars of Keychain room left below which the account menu shows it
-export const ADD_PENDING_MS = 30 * 60e3 // an unsaved live login while an add is this fresh is the add's, not a company seat
+export const ADD_PENDING_MS = 30 * 60e3 // an unsaved live login of unknown kind while an add is this fresh is the add's, not a company seat
+export const HOLD_FALLBACK_MS = 5 * 3600e3 // a seat left for a limit hit / extra usage, with no reset known: kept out this long
 // Low-priority accounts (see the top of this file).
 export const LOW_PRIORITY_WEIGHT = 0.25 // a low-priority account's urgency counts this much
 export const LOW_PRIORITY_MARGIN = 1.25 // leaving or taking one over the active account needs this much more urgency
@@ -167,6 +176,18 @@ export const COMPANY_MIN_WEEK_ROOM = 10 // % of every weekly window a candidate 
 export const COMPANY_ACTIVE_MAX_AGE_MS = 3 * 60e3 // the active seat's reading counts only while younger than this
 export const COMPANY_CANDIDATE_MAX_AGE_MS = 5 * 60e3 // a candidate seat's reading, likewise
 export const EXTRA_ROSE = 'extra usage rose while it was live'
+export const HELD_OUT = 'kept out until its next reset after a limit hit or extra usage'
+
+/**
+ * Until when a company seat left for a limit hit or a rise in extra usage stays out: the reset of its fullest window
+ * (the one that most likely hit; ties: the later reset), else `now` + HOLD_FALLBACK_MS when no reset is known.
+ */
+export function holdUntil(reading, now) {
+  const list = (Array.isArray(reading?.windows) ? reading.windows : [reading?.fiveHour, reading?.weekly])
+    .filter((x) => x && typeof x === 'object' && Number(x.resetsAt) > now)
+  const top = list.sort((a, b) => (Number(b.used) || 0) - (Number(a.used) || 0) || b.resetsAt - a.resetsAt)[0]
+  return top ? Number(top.resetsAt) : now + HOLD_FALLBACK_MS
+}
 
 /** The highest `used` over a reading's windows: `{ all, hour, week }`, or null when it has none. A window with no number counts as full. */
 export function companyUsed(reading) {
@@ -193,6 +214,7 @@ export function companyUsed(reading) {
 export function companyBlock(reading, now, { active = false } = {}) {
   if (!reading) return 'no usage reading'
   if (reading.error) return 'usage could not be read'
+  if (Number(reading.companyHold) > now) return HELD_OUT // the sampler's hold after a limit hit or extra usage (S-new-4)
   const at = Number(reading.receivedAt)
   if (!(at > 0)) return 'no fresh usage reading'
   if (now - at > (active ? COMPANY_ACTIVE_MAX_AGE_MS : COMPANY_CANDIDATE_MAX_AGE_MS)) return 'usage reading is out of date'
@@ -470,27 +492,60 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     return { enabled }
   }
 
-  /** Read every saved account's usage into a Map; fresh()'s reset-to-zero is never applied to a company seat (B2). */
-  const usageMap = (rows, company, at) => new Map((rows || []).map((x) => [x.id, company.has(x.id) ? x : fresh(x, at)]))
-
-  /** An add (accounts.mjs, `claude auth login`) under way: the new login is live but unsaved until it finishes. */
-  async function addPending(at) {
-    try { const s = await fsp.stat(path.join(dataDir, 'accounts', 'pending-add.json')); return at - s.mtimeMs < ADD_PENDING_MS } catch { return false }
+  /**
+   * Read every saved account's usage into a Map; fresh()'s reset-to-zero is never applied to a company seat (B2).
+   * A company seat held out after a limit hit or extra usage carries `companyHold` (companyBlock refuses it).
+   */
+  const usageMap = (rows, company, at) => {
+    const hold = state?.companyHold || {}
+    return new Map((rows || []).map((x) => [x.id, !company.has(x.id) ? fresh(x, at) : hold[x.id] > at ? { ...x, companyHold: hold[x.id] } : x]))
   }
 
   /**
-   * What the live login counts as. Claude only. A saved entry: its orgKind (unknown = company). A login that is not
-   * saved (made outside Add): company, unless an add is under way. An unidentified login (a profile failure, the store
-   * unreadable) right after a company seat: company with no usable reading. -> `{ company, unread }`.
+   * An add (accounts.mjs, `claude auth login`) under way: the new login is live but unsaved until it finishes.
+   * -> `{ exists, fresh }` (`fresh`: started under ADD_PENDING_MS ago).
+   */
+  async function addPending(at) {
+    try { const s = await fsp.stat(path.join(dataDir, 'accounts', 'pending-add.json')); return { exists: true, fresh: at - s.mtimeMs < ADD_PENDING_MS } } catch { return { exists: false, fresh: false } }
+  }
+
+  /**
+   * What the live login counts as. Claude only. A saved entry: its orgKind (unknown = company). A login no saved
+   * entry claims (made outside Add, or not identified): its own kind (`u.orgKind`, from activeUsage): 'company' is
+   * company, 'personal' is not; unknown is company only while a company seat is saved or the last identified seat was
+   * company, and not while an add started under ADD_PENDING_MS ago. An unidentified login is read as having no usable
+   * reading; a store that can't be read counts as the last identified seat. -> `{ company, unread, unsaved, pending }`.
    */
   async function liveSeat(u, list, company, at) {
     if (provider !== 'claude') return { company: false, unread: false }
     let seat
     if (u.id && list.some((a) => a.id === u.id)) seat = { company: company.has(u.id), unread: false }
-    else if (u.id) seat = { company: u.orgKind !== 'personal' && !(await addPending(at)), unread: false }
-    else seat = { company: Boolean(state.lastSeat?.company), unread: true }
+    else if (u.unreadable) seat = { company: Boolean(state.lastSeat?.company), unread: true, unsaved: true }
+    else {
+      const kind = u.orgKind === 'company' || u.orgKind === 'personal' ? u.orgKind : null
+      const pending = await addPending(at)
+      const co = kind === 'company' || (kind === null && !pending.fresh && (company.size > 0 || Boolean(state.lastSeat?.company)))
+      seat = { company: co, unread: !u.id, unsaved: true, pending: pending.exists }
+    }
     if (u.id && (state.lastSeat?.id !== u.id || state.lastSeat?.company !== seat.company)) { state.lastSeat = { id: u.id, company: seat.company }; await save() }
     return seat
+  }
+
+  /**
+   * A company-kind login live during an add, that must be left: finish the add for the user (save the new login, put
+   * the previous one back; accounts.addFinish) instead of overwriting it. Logged. -> the decision when the previous
+   * login is back, else null (the add couldn't finish, or there was nothing to put back: the caller leaves or parks).
+   */
+  async function finishAdd(at, block) {
+    if (typeof account.accounts.addFinish !== 'function') return null
+    let r
+    try { r = await account.accounts.addFinish({}) } catch { return null }
+    const line = { at, action: 'company_add_finished', account: r?.account?.id ?? null, restored: Boolean(r?.restored) }
+    await fsp.mkdir(dataDir, { recursive: true })
+    await fsp.appendFile(path.join(dataDir, 'account-log.jsonl'), JSON.stringify(line) + '\n', { mode: 0o600 }).catch(() => {})
+    if (!r?.restored) return null
+    const respawnQueued = await respawnAfterLeave() // jobs started during the add hold the company login
+    return { action: 'none', why: 'company', companyBlock: block, addFinished: true, saved: r.account?.id ?? null, respawnQueued }
   }
 
   /** Track extraUsage.used on the live company seat: a rise while it is live counts as out (sticky until it is left), logged once. */
@@ -510,6 +565,9 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     return rose
   }
 
+  /** The company holds still running at `at` (expired ones dropped). */
+  const pruneHold = (at) => Object.fromEntries(Object.entries(state.companyHold || {}).filter(([, until]) => until > at))
+
   /** Off a company seat: the live jobs may hold its login in memory, so queue an idle-gated restart of each (Should-fix 1). */
   async function respawnAfterLeave() {
     if (typeof account.respawnStale !== 'function') return 0
@@ -525,13 +583,15 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
 
   /**
    * Leave a company seat (`d` from decide's company rule): to a personal account with room, else park. A failed leave
-   * goes to park; a park (or a failed one) reports blocked, so usage-pause pauses the fleet. `ctx`: { u, at, info,
-   * all, base, usage, eff }. -> the decision, with `result` and `blocked` as they apply.
+   * goes to park; a park (or a failed one) reports blocked, so usage-pause pauses the fleet, except for an unsaved
+   * login while no company seat is saved (`ctx.noBlock`). `ctx`: { at, info, all, base, usage, noBlock }. -> the
+   * decision, with `result` and `blocked` as they apply.
    */
   async function companyLeave(d, ctx) {
-    const { at, info, all, base, usage } = ctx
+    const { at, info, all, base, usage, noBlock = false } = ctx
     const blockedOf = () => ({ why: 'all accounts low', until: blockedUntil({ ...base, activeUsage: null, usage }), account: base.active ?? null, accounts: base.saved.length, company: d.companyBlock })
-    if (d.action !== 'switch') return d.why === NO_TARGET_WHY ? { ...d, blocked: blockedOf() } : d
+    const blocked = (x) => (noBlock ? x : { ...x, blocked: blockedOf() })
+    if (d.action !== 'switch') return d.why === NO_TARGET_WHY ? blocked(d) : d
     let r = await autoSwitch(d, base.active, at, info, all)
     let parked = Boolean(d.park)
     if (!switched(r) && !d.park) { // a failed leave: park instead (never stay on the seat)
@@ -539,7 +599,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
       if (to) { r = await autoSwitch({ ...d, to, park: true, note: PARK_NOTE }, base.active, at, info, all); parked = true }
     }
     if (switched(r)) { const n = await respawnAfterLeave(); if (n) { state.last.respawnQueued = n; await save() } }
-    return parked || !switched(r) ? { ...r, blocked: blockedOf() } : r
+    return parked || !switched(r) ? blocked(r) : r
   }
 
   /**
@@ -548,11 +608,14 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
    */
   async function leaveSeat(reason) {
     await load()
-    if (provider !== 'claude' || (await account.profile()) === 'pool') return { action: 'none', why: 'not on a company seat' }
+    if (provider !== 'claude') return { action: 'none', why: 'not on a company seat' }
+    const list = await account.accounts.load(), saved = list.map((a) => a.id), company = companyOf(list, provider)
+    // No company seat saved and the last seat seen was personal: nothing to get off, and no usage call (S-new-5).
+    if (!company.size && !state.lastSeat?.company) return { action: 'none', why: 'not on a company seat' }
+    if ((await account.profile()) === 'pool') return { action: 'none', why: 'not on a company seat' }
     const u = await account.accounts.activeUsage()
     if (!u) return { action: 'none', why: 'no login' }
     const at = now()
-    const list = await account.accounts.load(), saved = list.map((a) => a.id), company = companyOf(list, provider)
     const seat = await liveSeat(u, list, company, at)
     if (!seat.company) return { action: 'none', why: 'not on a company seat' }
     const cached = typeof account.accounts.cachedUsage === 'function' ? [...account.accounts.cachedUsage()].map(([id, x]) => ({ id, ...x })) : []
@@ -562,7 +625,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
       onWork: Boolean(net.work), quarantine: new Set(list.filter((a) => a.quarantine).map((a) => a.id)), lowPriority: lowOf(list), company, activeCompany: true, leave: reason }
     const d = decideT({ ...base, usage })
     const info = { active: { id: u.id, fiveHour: u.fiveHour?.used ?? null, weekly: u.weekly?.used ?? null, ageMs: null }, limitHit: [] }
-    const out = await companyLeave(d, { at, info, all: { accounts: cached }, base, usage })
+    const out = await companyLeave(d, { at, info, all: { accounts: cached }, base, usage, noBlock: seat.unsaved && !company.size })
     await noteBlocked(out)
     return out
   }
@@ -693,6 +756,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
       await save()
     }
     await refreshHeadroom(at)
+    if (state.tooBig && !seat.company) return { action: 'none', why: 'login entry too big' } // as before seats: ahead of the stale-login nudge
     const net = network ? (await network.status()).current : { id: null, work: false }
     // A reading older than STALE_MS (a held-over one while rate-limited) is moved on to now at the local pace.
     const ageMs = u.stale && u.asOf ? Math.max(0, at - u.asOf) : 0
@@ -725,10 +789,17 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     latest.companyBlock = block || null
     if (block) {
       if (account.isBusy()) return { action: 'none', why: 'a switch is running' }
+      // Left for a limit hit or a rise in extra usage: kept out until its next reset, so it isn't taken straight back.
+      if (u.id && (rose || base.limitHit)) {
+        const hold = { ...pruneHold(at), [u.id]: Math.max(holdUntil(u, at), state.companyHold?.[u.id] || 0) }
+        if (JSON.stringify(hold) !== JSON.stringify(state.companyHold)) { state.companyHold = hold; await save() }
+      }
+      // A company login live during an add: finish the add (save it, put the previous login back) rather than overwrite it.
+      if (seat.unsaved && seat.pending && u.id) { const f = await finishAdd(at, block); if (f) return f }
       const all = await account.accounts.usage({ fresh: true })
       const usage = usageMap(all.accounts, company, at)
       const d = decideT({ ...base, usage, busy: account.isBusy() })
-      return companyLeave(d, { at, info, all, base, usage })
+      return companyLeave(d, { at, info, all, base, usage, noBlock: seat.unsaved && !company.size })
     }
     if (!u.saved) return { action: 'none', why: 'not a saved account' }
     if (state.tooBig) return { action: 'none', why: 'login entry too big' }

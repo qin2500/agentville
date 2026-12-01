@@ -46,8 +46,9 @@ export function orgSuffix(orgId) {
  * Which saved entry a login (`uuid`, `orgId`) is, or the id a new entry for it gets.
  * -> `{ id, entry }` (`entry` null when it isn't saved), or `{ id: null, entry: null, … }` when it
  * can't be told safely:
- *  - org known: the entry with that uuid and org. An entry of that uuid whose org was never recorded
- *    never claims it (it may be the other seat): while one exists the answer is
+ *  - org known: the entry with that uuid and that org confirmed by a profile (`orgFrom: 'profile'`). An
+ *    entry of that uuid whose org no profile confirmed (never recorded, or only backfilled from a stored
+ *    oauthAccount, which can be another seat's) never claims it: while one exists the answer is
  *    `{ id: null, unresolved: [those entries] }`, and the caller learns their orgs from their own
  *    tokens (accounts.mjs) or refuses. Else a new id.
  *  - org unknown (a profile without an organization): `{ id: null, unknown: true }` when the uuid has
@@ -56,9 +57,9 @@ export function orgSuffix(orgId) {
 export function seatOf(list, { uuid, orgId }) {
   const mine = list.filter((a) => uuidOf(a) === uuid)
   if (!orgId) return mine.length ? { id: null, entry: null, unknown: true } : { id: uuid, entry: null }
-  const e = mine.find((a) => a.orgId === orgId)
+  const e = mine.find((a) => a.orgId === orgId && a.orgFrom === 'profile')
   if (e) return { id: e.id, entry: e }
-  const unresolved = mine.filter((a) => !a.orgId)
+  const unresolved = mine.filter((a) => !a.orgId || a.orgFrom !== 'profile')
   if (unresolved.length) return { id: null, entry: null, unresolved }
   if (!list.some((a) => a.id === uuid)) return { id: uuid, entry: null }
   return { id: `${uuid}.${orgSuffix(orgId)}`, entry: null }
