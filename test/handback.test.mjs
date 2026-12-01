@@ -14,7 +14,7 @@ const EXHAUSTED = { usable: false, exhausted: { since: 1_000_000, until: null } 
 function world({ dataDir = tmp(), mode = 'auto' } = {}) {
   const w = {
     dataDir, t: 1_000_000, agents: [], calls: [], logs: [], startOk: true, resumeOk: true, nextRef: 1,
-    resumeHang: false, newAgent: {},
+    resumeHang: false, newAgent: {}, resumeWaiters: [],
     state: { claude: { ...EXHAUSTED }, gemini: { usable: true, exhausted: null } },
     settings: { defaultProvider: 'claude', providerOrder: ['claude', 'gemini'], handoff: { mode, maxHops: 2 } },
   }
@@ -40,6 +40,7 @@ function world({ dataDir = tmp(), mode = 'auto' } = {}) {
         return { ok: true }
       }
       if (plan.kind === 'resume') {
+        w.resumeWaiters.splice(0).forEach((f) => f())
         if (w.resumeHang) return new Promise(() => {}) // the server dies while the resume is out
         if (w.resumeOk) { const a = w.agents.find((x) => x.id === plan.id); if (a) a.live = true }
         return { ok: w.resumeOk }
@@ -63,6 +64,7 @@ function world({ dataDir = tmp(), mode = 'auto' } = {}) {
   })
   w.resumes = (id) => w.calls.filter((c) => c.kind === 'resume' && (!id || c.id === id))
   w.recover = () => { w.state.claude = { usable: true, exhausted: null } }
+  w.resumeSent = () => (w.resumes().length ? Promise.resolve() : new Promise((res) => w.resumeWaiters.push(res)))
   w.newOf = (r) => w.agents.find((a) => a.id === r.to.agentId)
   return w
 }
@@ -198,7 +200,7 @@ test('a restart while the resume is out never resumes twice', async () => {
   w.recover()
   w.resumeHang = true
   await h1.tick() // the hand-back starts; its resume never returns (the server "dies")
-  for (let i = 0; i < 50 && !w.resumes().length; i++) await new Promise((res) => setImmediate(res))
+  await w.resumeSent() // awaited, not polled: the hand-back saves to disk (real async I/O) before it sends
   assert.equal(w.resumes().length, 1)
   w.resumeHang = false
   const h2 = w.make() // restart on the same data folder
@@ -219,7 +221,7 @@ test('a restart while the resume is out never resumes twice', async () => {
   w2.recover()
   w2.resumeHang = true
   await g1.tick()
-  for (let i = 0; i < 50 && !w2.resumes().length; i++) await new Promise((res) => setImmediate(res))
+  await w2.resumeSent()
   w2.agents.find((a) => a.id === 'claude:j1').live = true
   const g2 = w2.make()
   await run(g2)
