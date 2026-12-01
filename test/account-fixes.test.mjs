@@ -29,7 +29,7 @@ function setup({ check = (id, live) => ({ ok: live === id }), activity = () => '
   const state = { live: slots.A }
   const idOf = (text) => Object.keys(slots).find((k) => slots[k] === text) || null
   const accounts = {
-    load: async () => [{ id: 'A', label: 'A' }, { id: 'B', label: 'B' }],
+    load: async () => [{ id: 'A', label: 'A', orgKind: 'personal' }, { id: 'B', label: 'B', orgKind: 'personal' }],
     readLive: async () => state.live,
     identify: async (text) => idOf(text),
     syncSlot: async () => {},

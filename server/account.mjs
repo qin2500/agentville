@@ -12,7 +12,9 @@
  * store and restarts nothing: a running job reads the swapped login on its next request. The swap
  * is checked directly (the live login read back and confirmed against the API) and rolled back if
  * it is another account or missing; a check that can't decide (expired token, no network) leaves
- * the switch in place, logged as unverified. Only a job that still carries leftover pool settings
+ * the switch in place, logged as unverified, unless the login has two seats (same account uuid,
+ * account-seat.mjs), which only that check tells apart: then it is rolled back too. A manual switch,
+ * an Undo or a rollback never lands on a company seat that autoswitch's companyBlock refuses. Only a job that still carries leftover pool settings
  * is changed, and only that job is restarted (when idle).
  *
  * Every edit is preceded by a backup set (including Claude's credential; newest 10 kept). A
@@ -29,6 +31,9 @@ import { findExecutable } from './terminal.mjs'
 import { cliDirs } from './platform.mjs'
 import { launch, windowsActionsOff } from './actions.mjs'
 import { createAccounts, writeAtomic } from './accounts.mjs'
+import { uuidOf } from './account-seat.mjs'
+// A namespace import: `companyBlock` is looked up when it is used (see companyGuard below).
+import * as autoswitchRules from './autoswitch.mjs'
 
 /** Settings env keys that make up the pool profile. */
 export const POOL_KEYS = [
@@ -202,6 +207,36 @@ export function stderrLine(text) {
     .slice(0, 160)
 }
 
+/**
+ * A Claude saved account that is a company seat. Unknown counts as company: only an entry known to be
+ * personal is not one (Gemini rows never reach here: `accounts` is Claude's).
+ */
+export const isCompanySeat = (a) => Boolean(a) && a.orgKind !== 'personal'
+
+/**
+ * Stand-in for autoswitch.mjs's `companyBlock(reading, now, { active })` while that export is missing
+ * (it lands from a parallel branch). Same contract: null when the company seat is usable, else a
+ * short reason. Deliberately strict: usable only on a reading received within 3 min (active) / 5 min,
+ * extra usage known to be off, every window under 90 %, and as a candidate at least 25 % of the
+ * 5-hour and 10 % of the weekly window left. Delete once autoswitch.mjs exports companyBlock.
+ */
+export function interimCompanyBlock(reading, now, { active = false } = {}) {
+  if (!reading || reading.error || !Number(reading.receivedAt)) return 'no usage reading'
+  if (now - Number(reading.receivedAt) > (active ? 3 : 5) * 60e3) return 'usage reading is too old'
+  if (reading.extraUsage?.enabled !== false) return reading.extraUsage?.enabled === true ? 'SideShift has pay-as-you-go on, so this seat is never used' : 'SideShift pay-as-you-go is unknown, so this seat is never used'
+  const wins = Array.isArray(reading.windows) && reading.windows.length ? reading.windows : [reading.fiveHour, reading.weekly].filter(Boolean)
+  if (!wins.length) return 'no usage reading'
+  if (wins.some((w) => !(Number(w.used) < 90))) return 'out'
+  if (!active) {
+    if (!reading.fiveHour?.none && !(100 - Number(reading.fiveHour?.used) >= 25)) return 'less than 25% of the 5-hour window left'
+    if (!(100 - Number(reading.weekly?.used) >= 10)) return 'less than 10% of the weekly window left'
+  }
+  return null
+}
+
+/** autoswitch.mjs's companyBlock when it exists, else the interim rule above. */
+const defaultCompanyBlock = (...args) => (typeof autoswitchRules.companyBlock === 'function' ? autoswitchRules.companyBlock : interimCompanyBlock)(...args)
+
 /** Keep `why` (from autoswitch) to plain JSON, bounded, for the audit log. */
 function plainWhy(why) {
   if (!why || typeof why !== 'object') return undefined
@@ -216,13 +251,14 @@ function plainWhy(why) {
  * `permBusy()`: true while a permission-mode switch (permmode.mjs) runs; a switch or Undo is then
  * refused. `permBusyJob(short)`: true for the job that switch is working on; its queued restart waits.
  * Tests may inject `accounts` (a fake of createAccounts()), `run`, `bin`, `blocked`, `activity`
- * (short -> 'idle' | 'busy' | 'gone'), `now`, `sleep`, `idleMs` and `everyMs`.
+ * (short -> 'idle' | 'busy' | 'gone'), `now`, `sleep`, `idleMs`, `everyMs` and `companyBlock`
+ * (autoswitch.mjs's `companyBlock(reading, now, { active })`: null = a company seat is usable).
  */
 export function createAccount({
   dataDir, claudeHome, onReading, network,
   accounts: injectedAccounts, run: runCmd = run, bin: findBin = claudeBin, blocked: isBlocked = switchingBlocked,
   activity, now: clock = Date.now, sleep: nap = sleep, idleMs = idleMaxMs, everyMs = pollMs,
-  permBusy = () => false, permBusyJob = () => false,
+  permBusy = () => false, permBusyJob = () => false, companyBlock = defaultCompanyBlock,
 }) {
   const stashFile = path.join(dataDir, 'pool-profile.json')
   const backupRoot = path.join(dataDir, 'account-backups')
@@ -429,10 +465,11 @@ export function createAccount({
    * rewrites it as the job runs, so only `respawnFlags` and `providerEnv` are put back into the
    * current file (read-modify-write).
    */
-  async function restore(dir) {
+  async function restore(dir, { skip = [] } = {}) {
     const meta = JSON.parse(await fsp.readFile(path.join(dir, 'meta.json'), 'utf8'))
     const scope = Array.isArray(meta.changed) ? meta.changed : [...meta.files, 'pool-profile.json']
     for (const f of scope) {
+      if (skip.includes(f)) continue
       const has = meta.files.includes(f)
       if (f === 'pool-profile.json') {
         if (has) await writeAtomic(stashFile, await fsp.readFile(path.join(dir, f), 'utf8'), 0o600)
@@ -712,9 +749,40 @@ export function createAccount({
     return draining
   }
 
+  /**
+   * Why saved account `id` must not become Claude's login now (a company seat that isn't usable:
+   * companyBlock's reason), or null (not a company seat, or usable). Reads that account's usage
+   * (received within the last minute, else checked now); no reading is a refusal too. Never throws.
+   */
+  async function companyGuard(id, { active = false } = {}) {
+    try {
+      const entry = id ? (await accounts.load()).find((a) => a.id === id) : null
+      if (!entry || !isCompanySeat(entry)) return null
+      const reading = typeof accounts.readingFor === 'function' ? await accounts.readingFor(id)
+        : (typeof accounts.cachedUsage === 'function' ? accounts.cachedUsage().get(id) : null) ?? null
+      const why = companyBlock(reading, clock(), { active })
+      return why ? String(why).slice(0, 200) : null
+    } catch { return 'its usage could not be checked' }
+  }
+
+  /**
+   * A rollback: restore(dir), except that a company login is never put back unless it is usable
+   * (the switch's credential and Claude's oauthAccount then stay as they are now). Never throws:
+   * `{ ok, extra, kept? }` (`kept`: the reason the company login was not put back).
+   */
+  async function rollback(dir) {
+    let meta = {}
+    try { meta = JSON.parse(await fsp.readFile(path.join(dir, 'meta.json'), 'utf8')) } catch { /* restore reports it */ }
+    const credChanged = !Array.isArray(meta.changed) || meta.changed.includes('credential.json')
+    const kept = credChanged && meta.credentialAccount ? await companyGuard(meta.credentialAccount) : null
+    if (kept) console.warn(`[account] rollback leaves the company seat off: ${kept}`)
+    const back = await safeRestore(dir, kept ? { skip: ['credential.json', 'oauth-account.json'] } : undefined)
+    return kept ? { ...back, kept, extra: { ...back.extra, companyKept: kept } } : back
+  }
+
   /** restore(dir) that never throws: `{ ok, extra }` (`extra` goes into the audit entry). */
-  async function safeRestore(dir) {
-    try { await restore(dir); return { ok: true, extra: {} } } catch (e) {
+  async function safeRestore(dir, opts) {
+    try { await restore(dir, opts); return { ok: true, extra: {} } } catch (e) {
       const detail = e?.message ? stderrLine(e.message) : 'error'
       console.warn(`[account] restore failed: ${detail}`)
       return { ok: false, extra: { restoreFailed: detail } }
@@ -793,6 +861,11 @@ export function createAccount({
     if (!body || !(['pool', 'personal'].includes(body.to) || saved.some((a) => a.id === body.to))) throw fail(400, 'to must be "pool", "personal" or a saved account id')
     const target = saved.find((a) => a.id === body.to)
     if (target?.quarantine && (await network?.onWork())) throw fail(409, `${target.label} is a quarantine account, and quarantine accounts can't be used on the work Wi-Fi.`)
+    // A manual switch to a company seat needs it usable now (autoswitch decides its own switches).
+    if (!auto && target && !busy) {
+      const why = await companyGuard(target.id)
+      if (why) throw Object.assign(fail(409, `${target.label} is a company seat and can't be used now: ${why}. Nothing was changed.`), { code: 'company_blocked' })
+    }
     if (busy) throw fail(409, 'A switch is already running')
     if (respawning) throw fail(409, RESTARTING)
     if (permBusy()) throw fail(409, 'A permission-mode switch is running')
@@ -822,6 +895,11 @@ export function createAccount({
       const toAccount = toProfile === 'personal' && body.to !== 'personal' && body.to !== liveId ? body.to : null
       const repairPersonal = body.to === 'personal' && from === 'personal' && !hasPersonalRouting(settings.json.env)
       if (toProfile === from && !toAccount && !repairPersonal) throw fail(409, body.to === 'personal' || from === 'pool' ? `Already on the ${from === 'pool' ? 'pool' : 'personal account'}` : 'Already on that account')
+      // Pool -> personal by hand puts every agent on the stored login: the same company guard.
+      if (!auto && !toAccount && toProfile === 'personal' && from === 'pool' && liveId) {
+        const why = await companyGuard(liveId)
+        if (why) throw Object.assign(fail(409, `Claude's stored login is a company seat that can't be used now: ${why}. Nothing was changed.`), { code: 'company_blocked' })
+      }
       // Every non-finished job gets the new settings (so a later restart uses them), but only the
       // ones running now are restarted: a switch must never revive a dormant job.
       const liveIds = new Set(agents.filter((a) => a.jobId && a.live).map((a) => a.jobId))
@@ -864,10 +942,15 @@ export function createAccount({
       if (expected) {
         const check = await checkLogin(expected)
         verified = check.ok ? { verified: true } : { verified: false, note: check.reason }
-        if (!check.ok && check.wrong) {
-          const back = await safeRestore(dir)
-          const reason = back.ok ? `The new login couldn't be confirmed (${check.reason}); everything was put back`
-            : `The new login couldn't be confirmed (${check.reason}), and putting it back failed: use Undo`
+        // One login with two seats (same account uuid) can only be told apart by this check: an
+        // unverified switch involving such a pair is not left in place.
+        const exp = saved.find((a) => a.id === expected)
+        const pair = Boolean(exp) && saved.some((a) => a.id !== exp.id && uuidOf(a) === uuidOf(exp))
+        if (!check.ok && (check.wrong || pair)) {
+          const back = await rollback(dir)
+          const reason = back.kept ? `The new login couldn't be confirmed (${check.reason}); the rest was put back, but the company seat was not (${back.kept})`
+            : back.ok ? `The new login couldn't be confirmed (${check.reason}); everything was put back`
+              : `The new login couldn't be confirmed (${check.reason}), and putting it back failed: use Undo`
           await audit({ action: 'switch', from, to: toProfile, account: toAccount, ...meta, ...verified, restored: back.ok, ...back.extra, reason, results: [] })
           return { to: body.to, restored: back.ok, reason, results: [], sessions: [] }
         }
@@ -905,9 +988,18 @@ export function createAccount({
     const sets = (await fsp.readdir(backupRoot).catch(() => [])).sort()
     if (!sets.length) throw fail(409, 'Nothing to undo')
     // Undo would put a quarantine account's login back: not on the work Wi-Fi.
-    const prev = JSON.parse(await fsp.readFile(path.join(backupRoot, sets.at(-1), 'meta.json'), 'utf8').catch(() => '{}')).credentialAccount
+    const undoMeta = JSON.parse(await fsp.readFile(path.join(backupRoot, sets.at(-1), 'meta.json'), 'utf8').catch(() => '{}'))
+    const prev = undoMeta.credentialAccount
     const q = prev && (await accounts.load()).find((x) => x.id === prev && x.quarantine)
     if (q && (await network?.onWork())) throw fail(409, `Undo would switch back to ${q.label}, a quarantine account, and quarantine accounts can't be used on the work Wi-Fi.`)
+    // Undo that would put a company seat's login back: only while it is usable.
+    if (prev && (!Array.isArray(undoMeta.changed) || undoMeta.changed.includes('credential.json'))) {
+      const why = await companyGuard(prev)
+      if (why) {
+        const c = (await accounts.load()).find((x) => x.id === prev)
+        throw Object.assign(fail(409, `Undo would switch back to ${c?.label || 'a company seat'}, a company seat that can't be used now: ${why}. Nothing was changed.`), { code: 'company_blocked' })
+      }
+    }
     busy = true
     generation++
     try {

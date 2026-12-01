@@ -35,7 +35,7 @@ function fakeFetch({ mode = 'ok', tokenMode = 'ok', usage = () => reply(200, { f
     }
     const key = /at-([AB])-/.exec(token)?.[1]
     if (mode === '401' || !key) return reply(401, { error: 'nope' })
-    if (String(url).endsWith('/api/oauth/profile')) return reply(200, { account: { uuid: UUID[key], email: `${key.toLowerCase()}@example.com` } })
+    if (String(url).endsWith('/api/oauth/profile')) return reply(200, { account: { uuid: UUID[key], email: `${key.toLowerCase()}@example.com` }, organization: { uuid: `org-${key}`, organization_type: "claude_max" } })
     if (String(url).endsWith('/api/oauth/usage')) return usage(key)
     return reply(404, {})
   }

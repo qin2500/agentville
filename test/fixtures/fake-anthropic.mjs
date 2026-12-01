@@ -3,7 +3,7 @@
  * one. Serves `GET /api/oauth/profile`, `GET /api/oauth/usage` and `POST /v1/oauth/token`, with
  * rotating refresh tokens like the real one: a used refresh token stops working.
  *
- *   const api = await fakeAnthropic({ A: { email, five: 12, week: 40, fiveResetsIn?: ms, status?: 401 }, B: { … } })
+ *   const api = await fakeAnthropic({ A: { email, five: 12, week: 40, fiveResetsIn?: ms, status?: 401, opus?: 30, extra?: { is_enabled } }, B: { … } })
  *   (mutate those objects to change what the next call returns)
  *   api.env       // AGENTVILLE_ANTHROPIC_API + AGENTVILLE_OAUTH_TOKEN_URL for the server
  *   api.cred('A') // a credential JSON text for A, as Claude Code stores it (fresh tokens)
@@ -61,7 +61,9 @@ export async function fakeAnthropic(accounts) {
         // `five: null`: an account Anthropic has taken the 5-hour limit off.
         five_hour: a.five === null ? null : { utilization: a.five, resets_at: new Date(Date.now() + (a.fiveResetsIn ?? 2 * 3600e3)).toISOString() },
         seven_day: { utilization: a.week, resets_at: new Date(Date.now() + 3 * 86400e3).toISOString() },
-        seven_day_opus: null,
+        seven_day_opus: a.opus == null ? null : { utilization: a.opus, resets_at: new Date(Date.now() + 3 * 86400e3).toISOString() },
+        // `extra`: the extra_usage object as Anthropic sends it, e.g. { is_enabled: false }.
+        ...(a.extra && { extra_usage: a.extra }),
       })
     }
     json(404, { error: 'not found' })

@@ -7,7 +7,9 @@
  *    before seats existed keeps its id, its slot file and every reference to it);
  *  - another organization for the same uuid gets `id = <accountUuid>.<first 8 hex of the org uuid>`.
  * Every entry also carries `orgId` (organization uuid), `orgKind` ('personal' | 'company' | null when
- * unknown) and `orgName`, backfilled for older entries from their stored `oauthAccount`.
+ * unknown) and `orgName`, backfilled for older entries from their stored `oauthAccount` (then
+ * `orgFrom: 'oauthAccount'`), and replaced by the profile of the entry's own login whenever one is
+ * asked (`orgFrom: 'profile'`, accounts.mjs).
  */
 import crypto from 'node:crypto'
 
@@ -42,26 +44,28 @@ export function orgSuffix(orgId) {
 
 /**
  * Which saved entry a login (`uuid`, `orgId`) is, or the id a new entry for it gets.
- * -> `{ id, entry }` (`entry` null when it isn't saved).
- *  - org known: the entry with that uuid and org; else an entry of that uuid whose org was never
- *    recorded (it claims this org); else a new id.
- *  - org unknown: the entry of that uuid with id = uuid (the first seat), else any of that uuid.
+ * -> `{ id, entry }` (`entry` null when it isn't saved), or `{ id: null, entry: null, … }` when it
+ * can't be told safely:
+ *  - org known: the entry with that uuid and org. An entry of that uuid whose org was never recorded
+ *    never claims it (it may be the other seat): while one exists the answer is
+ *    `{ id: null, unresolved: [those entries] }`, and the caller learns their orgs from their own
+ *    tokens (accounts.mjs) or refuses. Else a new id.
+ *  - org unknown (a profile without an organization): `{ id: null, unknown: true }` when the uuid has
+ *    any saved entry (which seat it is can't be told); a uuid never saved gets its bare id.
  */
 export function seatOf(list, { uuid, orgId }) {
   const mine = list.filter((a) => uuidOf(a) === uuid)
-  if (orgId) {
-    const e = mine.find((a) => a.orgId === orgId) || mine.find((a) => !a.orgId)
-    if (e) return { id: e.id, entry: e }
-  } else if (mine.length) {
-    const e = mine.find((a) => a.id === uuid) || mine[0]
-    return { id: e.id, entry: e }
-  }
-  if (!orgId || !list.some((a) => a.id === uuid)) return { id: uuid, entry: null }
+  if (!orgId) return mine.length ? { id: null, entry: null, unknown: true } : { id: uuid, entry: null }
+  const e = mine.find((a) => a.orgId === orgId)
+  if (e) return { id: e.id, entry: e }
+  const unresolved = mine.filter((a) => !a.orgId)
+  if (unresolved.length) return { id: null, entry: null, unresolved }
+  if (!list.some((a) => a.id === uuid)) return { id: uuid, entry: null }
   return { id: `${uuid}.${orgSuffix(orgId)}`, entry: null }
 }
 
-/** Is a login (`uuid`, `orgId`) this entry? An unknown org on either side matches by uuid alone. */
-export const isSeat = (entry, { uuid, orgId }) => Boolean(entry) && uuidOf(entry) === uuid && (!orgId || !entry.orgId || entry.orgId === orgId)
+/** Is a login (`uuid`, `orgId`) this entry? Only when both organizations are known and the same. */
+export const isSeat = (entry, { uuid, orgId }) => Boolean(entry) && uuidOf(entry) === uuid && Boolean(orgId) && entry.orgId === orgId
 
 /**
  * Fill `orgId`, `orgKind` and `orgName` of an entry that lacks them from its stored `oauthAccount`
@@ -71,7 +75,7 @@ export function backfillSeat(a) {
   // Only an oauthAccount of this login (and, once the org is known, of this org) says anything here.
   const oa = a?.oauthAccount && (!a.oauthAccount.accountUuid || a.oauthAccount.accountUuid === uuidOf(a)) ? a.oauthAccount : null
   let changed = false
-  if (!a.orgId && oa && typeof oa.organizationUuid === 'string' && oa.organizationUuid) { a.orgId = oa.organizationUuid; changed = true }
+  if (!a.orgId && oa && typeof oa.organizationUuid === 'string' && oa.organizationUuid) { a.orgId = oa.organizationUuid; a.orgFrom = 'oauthAccount'; changed = true }
   const sameOrg = Boolean(oa) && (!a.orgId || oa.organizationUuid === a.orgId)
   if (a.orgKind == null) {
     const kind = orgKindOf(sameOrg ? oa.organizationType : null, a.subscriptionType)
