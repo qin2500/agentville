@@ -158,8 +158,11 @@ export function createAccount(app, { open: openAgent, termName }) {
     const pills = `${plan ? `<span class="acct-pill">${esc(plan)}</span>` : ''}${company ? `<span class="acct-pill work" title="${esc(PILL_WORK)}">work</span>` : ''}${lowPriority ? `<span class="acct-pill lp" title="${esc(LOW_PRIORITY_TIP)}">Low priority</span>` : ''}${quarantine ? `<span class="acct-pill q" title="${PILL_Q}">Quarantine</span>` : ''}`;
     const more = menu ? `<button class="acct-more" type="button" data-more="${esc(id)}" data-key="more:${esc(id)}" aria-haspopup="menu" aria-label="Actions for ${esc(name)}" title="Rename, quarantine, low priority, remove (or right-click)">⋯</button>` : '';
     const l2 = usage ? `<div class="acct-l2" data-usage="${esc(id)}">${usageHTML(id)}${company ? lastResortHTML(id) : ''}</div>` : sub || actions ? `<div class="acct-l2">${sub ? `<span class="acct-note">${esc(sub)}</span>` : ''}${actions || ''}</div>` : '';
-    const glow = usage ? resetGlow(A.usage.get(id)) : null;
-    const glowAttr = glow ? ` data-glow="${glow.state}" style="--glow-p:${(glow.progress * 100).toFixed(1)}%"` : '';
+    const u = usage ? A.usage.get(id) : null;
+    const glow = u && !active ? resetGlow(u) : null;
+    // Whole-row tint: green for the active account, a soft blue for one that has usage to switch to.
+    const fill = active ? 'active' : u && !u.error && !glow ? 'ready' : '';
+    const glowAttr = glow ? ` data-glow="${glow.state}" style="--glow-p:${(glow.progress * 100).toFixed(1)}%"` : fill ? ` data-glow="${fill}"` : '';
     const glowHint = glow ? `<span class="acct-back" title="${esc(glowTip(glow))}">${esc(glowText(glow))}</span>` : '';
     const label = menu ? ` data-acct-menu tabindex="0" data-key="row:${esc(id)}" aria-label="${esc(name)}${active ? ' (active)' : ''}: press the context menu key or Shift+F10 for actions"` : '';
     return `<li class="acct-row${active ? ' on' : ''}${switchBtn ? ' sw' : ''}" data-row="${esc(id)}"${glowAttr}${glow ? ` title="${esc(glowTip(glow))}"` : ''}${label}>
