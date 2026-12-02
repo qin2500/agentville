@@ -47,21 +47,17 @@ test('never picked while any personal account has room', () => {
   // A regular account with target room.
   let d = decide(withUsage([['B', u(w(10, 3 * H), w(50, 5 * DAY))], ['L', OUT], ['C', CO_ROOMY]]))
   assert.deepEqual([d.action, d.to], ['switch', 'B'])
-  // A regular account with only fallback room (5 % of the week) loses to a usable company seat (2026-12-01).
+  // A regular account with only fallback room (5 % of the week) beats a roomy company account.
   d = decide(withUsage([['B', u(w(50, 3 * H), w(95, 5 * DAY))], ['L', OUT], ['C', CO_ROOMY]]))
-  assert.deepEqual([d.action, d.to, d.lastResort], ['switch', 'C', true])
+  assert.deepEqual([d.action, d.to, d.fallback], ['switch', 'B', true])
   // A low-priority account (far from its reset, so held back against regular ones) still beats it.
   d = decide(withUsage([['B', OUT], ['L', u(w(0, 4 * H), w(20, 6.5 * DAY))], ['C', CO_ROOMY]]))
   assert.deepEqual([d.action, d.to], ['switch', 'L'])
   d = decide(withUsage([['B', OUT], ['L', u(w(80, 4 * H), w(96, 6.5 * DAY))], ['C', CO_ROOMY]]))
-  assert.deepEqual([d.action, d.to], ['switch', 'C'], 'a low-priority account with only fallback room loses too')
-  // Nearly out (SWITCH_AT on a window) with no personal room: the usable seat now (2026-12-01).
-  for (const extra of [{ activeUsage: u(w(SWITCH_AT, 2 * H), w(40, 4 * DAY)) }, { activeUsage: u(w(50, 2 * H), w(SWITCH_AT, 4 * DAY)) }]) {
-    d = decide(withUsage([['B', OUT], ['L', OUT], ['C', CO_ROOMY]], extra))
-    assert.deepEqual([d.action, d.to, d.lastResort], ['switch', 'C', true], JSON.stringify(extra))
-  }
-  // Only projected to run out: still stay.
-  for (const extra of [{ activeUsage: u(w(50, 2 * H), w(40, 4 * DAY)), projectedMs: MIN }]) {
+  assert.deepEqual([d.action, d.to, d.fallback], ['switch', 'L', true], 'a low-priority account with fallback room too')
+  // The active personal account isn't really out yet (SWITCH_AT, projected): it still has room, so stay.
+  for (const extra of [{ activeUsage: u(w(SWITCH_AT, 2 * H), w(40, 4 * DAY)) }, { activeUsage: u(w(50, 2 * H), w(SWITCH_AT, 4 * DAY)) },
+    { activeUsage: u(w(50, 2 * H), w(40, 4 * DAY)), projectedMs: MIN }]) {
     d = decide(withUsage([['B', OUT], ['L', OUT], ['C', CO_ROOMY]], extra))
     assert.deepEqual([d.action, d.why], ['none', NO_TARGET_WHY], JSON.stringify(extra))
   }
@@ -113,7 +109,7 @@ test('switched away from as soon as a personal account has room (cooldown and a 
   assert.deepEqual([d.action, d.to, d.why, d.note], ['switch', 'B', 'rebalance', OFF_COMPANY_NOTE])
   d = decide(withUsage([['A', OUT], ['B', u(w(0, 4 * H), w(30, 5 * DAY))], ['L', OUT]], { ...onC, manual: true, lastAutoAt: NOW - MIN }))
   assert.deepEqual([d.action, d.to], ['switch', 'B'], 'manual and within the cooldown: still leaves')
-  // Only fallback room on a personal account: stays on the usable seat (no bounce into a near-empty account).
+  // Only fallback room on a personal account: stay on the usable seat (hysteresis: no bounce into a near-empty account).
   d = decide(withUsage([['A', OUT], ['B', u(w(85, 4 * H), w(95, 5 * DAY))], ['L', OUT]], onC))
   assert.deepEqual([d.action, d.why], ['none', 'not out'])
   // A low-priority account counts as personal room.

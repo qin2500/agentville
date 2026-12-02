@@ -362,9 +362,9 @@ export function decide({ enabled, active, saved, activeUsage, usage, limitHit, b
   if (retryAt && now < retryAt) return { action: 'none', why: 'backoff' } // after a failed attempt, on every path
   // Really out: the only thing that moves us off an account picked by hand.
   const hard = hardOut(activeUsage, limitHit, T)
-  // On a usable company seat (the last resort): leave it as soon as a personal account has room.
-  // Only for real room (TARGET_MIN_ROOM), not a nearly-empty fallback: leaving a usable seat for an account with 3% left
-  // bounced the fleet straight back into the limit (2026-12-01).
+  // On a usable company seat (the last resort): leave it once a personal account has real room.
+  // Hysteresis: the seat is entered only when every personal account is out, and left only for one with real room
+  // (TARGET_MIN_ROOM). Leaving for an account with 3% left bounced the fleet straight back within seconds (2026-12-01).
   const leaveCompany = onCompany && !banned && saved.some((id) => personalRoom(id) && ok(usage.get(id)))
   // The cooldown stops back-and-forth on soft reasons. Really out, staying only stalls the fleet: it
   // doesn't hold (2026-11-15 00:26: every lead sat on the weekly limit 2 min until the cooldown ended).
@@ -417,21 +417,14 @@ export function decide({ enabled, active, saved, activeUsage, usage, limitHit, b
     const co = saved.filter((id) => id !== active && !quarantine.has(id) && company.has(id) && coUsable(id)).sort(fbOrder)[0]
     if (co) return { action: 'switch', to: co, why, lastResort: true, note: LAST_RESORT_NOTE }
   }
-  // Nearly out (SWITCH_AT on a window, not projected) with no personal account that has real room: the usable company
-  // seat now, rather than running this account into its limit first (user, 2026-12-01: "it's over" at 97 % weekly).
-  if (!hard && !banned && (soft === 'five_hour' || soft === 'weekly')) {
-    const co = saved.filter((id) => id !== active && company.has(id) && !(onWork && quarantine.has(id)) && coUsable(id)).sort(fbOrder)[0]
-    if (co) return { action: 'switch', to: co, why, lastResort: true, note: LAST_RESORT_NOTE }
-  }
   // Really out and nothing with TARGET_MIN_ROOM: the best account that can still run, not a stalled fleet.
   if (hard && !banned) {
-    // No personal account has real room (TARGET_MIN_ROOM): a usable company seat beats a nearly-empty personal fallback,
-    // which would only hit its limit again within minutes (user, 2026-12-01).
-    const co = saved.filter((id) => id !== active && company.has(id) && !(onWork && quarantine.has(id)) && coUsable(id)).sort(fbOrder)[0]
-    if (co) return { action: 'switch', to: co, why, fallback: true, lastResort: true, note: LAST_RESORT_NOTE }
     const fb = hold(saved.filter(personalRoom), (id) => usage.get(id))
     const last = fb.kept.sort(fbOrder)[0]
     if (last) return go(last, { fallback: true }, fb.alone)
+    // Last resort: a usable company seat, only when no personal account (regular or low priority) can run at all.
+    const co = saved.filter((id) => id !== active && company.has(id) && !(onWork && quarantine.has(id)) && coUsable(id)).sort(fbOrder)[0]
+    if (co) return { action: 'switch', to: co, why, fallback: true, lastResort: true, note: LAST_RESORT_NOTE }
   }
   if (AUTO_POOL && poolAvailable) return { action: 'switch', to: 'pool', why } // never: AUTO_POOL is false
   return { action: 'none', why: NO_TARGET_WHY }
