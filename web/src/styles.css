@@ -513,17 +513,18 @@ li:hover > .openbtn, li:focus-within > .openbtn, .tw:hover > .openbtn, .tw:focus
 .acct-rows { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--space-1); }
 .pop ul.acct-rows { gap: 1px; }
 .acct-row { position: relative; display: grid; gap: 3px; padding: 6px 8px; border: 1px solid transparent; border-radius: var(--radius); }
-.acct-row[data-glow] { background-image: linear-gradient(90deg, color-mix(in srgb, var(--glow-c) 34%, transparent) 0, color-mix(in srgb, var(--glow-c) 22%, transparent) calc(var(--glow-p) - 6%), color-mix(in srgb, var(--glow-c) 6%, transparent) var(--glow-p), transparent calc(var(--glow-p) + .1%)); border-color: color-mix(in srgb, var(--glow-c) 28%, transparent); }
+.acct-row[data-glow] { background-image: linear-gradient(90deg, color-mix(in srgb, var(--glow-c) 13%, transparent) 0, color-mix(in srgb, var(--glow-c) 8%, transparent) calc(var(--glow-p) - 12%), transparent calc(var(--glow-p) + 10%)); border-color: color-mix(in srgb, var(--glow-c) 14%, transparent); }
+/* Hover and selection set background-color only, so the tint layer (background-image) stays put. */
 .acct-row[data-glow="five"] { --glow-c: var(--glow-five); }
 .acct-row[data-glow="week"] { --glow-c: var(--glow-week); }
-.acct-back { font-size: 11px; color: var(--glow-c); white-space: nowrap; }
-.acct-row.on { border-color: var(--line); background: var(--surface-2); }
+.acct-back { font-size: 11px; color: color-mix(in srgb, var(--glow-c) 75%, var(--text-muted)); white-space: nowrap; }
+.acct-row.on { border-color: var(--line); background-color: var(--surface-2); }
 .acct-row[data-acct-menu] { cursor: context-menu; transition: background-color .12s ease-out; }
-.acct-row[data-acct-menu]:hover, .acct-row.sw:hover { background: var(--surface-2); }
+.acct-row[data-acct-menu]:hover, .acct-row.sw:hover { background-color: var(--surface-2); }
 .acct-row.sw { cursor: pointer; }
-.acct-row.on[data-acct-menu]:hover { background: var(--surface-3); }
+.acct-row.on[data-acct-menu]:hover { background-color: var(--surface-3); }
 .acct-row[data-acct-menu]:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
-.acct-row.cm-target { background: var(--surface-3); border-color: var(--line); }
+.acct-row.cm-target { background-color: var(--surface-3); border-color: var(--line); }
 .reduce-motion .acct-row[data-acct-menu] { transition: none; }
 @media (prefers-reduced-motion: reduce) { .acct-row[data-acct-menu] { transition: none; } }
 .acct-l1 { display: flex; align-items: center; gap: 6px; min-width: 0; }
