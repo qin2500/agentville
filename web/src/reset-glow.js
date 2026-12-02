@@ -1,6 +1,8 @@
 // Reset glow: tints an account row by how close a spent usage window is to coming back.
 // Pure (no DOM, no clock of its own) so test/reset-glow.test.mjs can cover it.
-export const OUT_AT = 99; // percent used at or above which a window counts as out
+// Percent used at or above which a window counts as out. 98, not 99: auto-switch needs 3 % room left
+// (FALLBACK_MIN_ROOM in server/autoswitch.mjs), so an account at 98 % can't take work either.
+export const OUT_AT = 98;
 export const WINDOW_MS = { fiveHour: 5 * 3600e3, weekly: 7 * 86400e3 };
 
 const isOut = w => !!w && !w.none && Number(w.used) >= OUT_AT;
