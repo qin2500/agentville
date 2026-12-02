@@ -5,6 +5,7 @@
   --text: #ecebe7; --text-muted: #a3a7b3; --text-dim: #767b88;
   --stalled: #f2b84b; --stalled-bg: #2e2410; --error: #ff7262; --error-bg: #3a1a18; --waiting: #8ea6d8; --building: #6cc98a; --resting: #8a8f9c; --prompt: #c39bff; --prompt-bg: #261c38; --notice: #3fe0d6; --notice-bg: #0b2e31;
   --focus: #eaf2ff; --accent: #c96442; /* focus/selection: blue-white, never mistaken for amber stalled */
+  --glow-five: #f59e42; --glow-week: #8b7cf6; /* account reset glow: 5-hour out = amber, week out = violet */
   --radius: 6px; --radius-pill: 999px;
   --space-1: 4px; --space-2: 8px; --space-3: 12px; --space-4: 16px; --space-6: 24px;
   --font: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
@@ -512,6 +513,10 @@ li:hover > .openbtn, li:focus-within > .openbtn, .tw:hover > .openbtn, .tw:focus
 .acct-rows { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--space-1); }
 .pop ul.acct-rows { gap: 1px; }
 .acct-row { position: relative; display: grid; gap: 3px; padding: 6px 8px; border: 1px solid transparent; border-radius: var(--radius); }
+.acct-row[data-glow] { background-image: linear-gradient(90deg, color-mix(in srgb, var(--glow-c) 34%, transparent) 0, color-mix(in srgb, var(--glow-c) 22%, transparent) calc(var(--glow-p) - 6%), color-mix(in srgb, var(--glow-c) 6%, transparent) var(--glow-p), transparent calc(var(--glow-p) + .1%)); border-color: color-mix(in srgb, var(--glow-c) 28%, transparent); }
+.acct-row[data-glow="five"] { --glow-c: var(--glow-five); }
+.acct-row[data-glow="week"] { --glow-c: var(--glow-week); }
+.acct-back { font-size: 11px; color: var(--glow-c); white-space: nowrap; }
 .acct-row.on { border-color: var(--line); background: var(--surface-2); }
 .acct-row[data-acct-menu] { cursor: context-menu; transition: background-color .12s ease-out; }
 .acct-row[data-acct-menu]:hover, .acct-row.sw:hover { background: var(--surface-2); }

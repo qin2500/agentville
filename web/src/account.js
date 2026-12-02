@@ -8,6 +8,7 @@ import { icon, esc } from './ui.js';
 import { pauseToggleHTML } from './usage-pause.js';
 import { createAccountMenu } from './acctmenu.js';
 import { patchAccount, LOW_PRIORITY_TIP, isLoginExpired } from './acct-items.js';
+import { resetGlow } from './reset-glow.js';
 import { handoffsHTML, loadHandoffs, handoffAction } from './handoffs.js';
 
 const LOGIN = 'claude auth login';
@@ -151,14 +152,19 @@ export function createAccount(app, { open: openAgent, termName }) {
     return never ? `<span class="acct-note acct-lr" data-never title="${esc(PILL_WORK)}">${esc(never)}</span>`
       : `<span class="acct-note acct-lr" title="${esc(PILL_WORK)}">last resort</span>`;
   }
+  const glowText = g => `${g.state === 'week' ? 'week out' : '5-hour out'} · ${g.resetsAt ? `back in ${until(g.resetsAt)}` : 'back time unknown'}`;
+  const glowTip = g => g.state === 'week' ? `Weekly limit reached; ${glowText(g)}. The tint fills as the week window nears its reset.` : `5-hour limit reached; ${glowText(g)}. The tint fills as the window nears its reset.`;
   function rowHTML({ id, name, tip, plan, active, switchBtn, actions, usage, edit, quarantine, lowPriority, company, menu, sub }) {
     const pills = `${plan ? `<span class="acct-pill">${esc(plan)}</span>` : ''}${company ? `<span class="acct-pill work" title="${esc(PILL_WORK)}">work</span>` : ''}${lowPriority ? `<span class="acct-pill lp" title="${esc(LOW_PRIORITY_TIP)}">Low priority</span>` : ''}${quarantine ? `<span class="acct-pill q" title="${PILL_Q}">Quarantine</span>` : ''}`;
     const more = menu ? `<button class="acct-more" type="button" data-more="${esc(id)}" data-key="more:${esc(id)}" aria-haspopup="menu" aria-label="Actions for ${esc(name)}" title="Rename, quarantine, low priority, remove (or right-click)">⋯</button>` : '';
     const l2 = usage ? `<div class="acct-l2" data-usage="${esc(id)}">${usageHTML(id)}${company ? lastResortHTML(id) : ''}</div>` : sub || actions ? `<div class="acct-l2">${sub ? `<span class="acct-note">${esc(sub)}</span>` : ''}${actions || ''}</div>` : '';
+    const glow = usage ? resetGlow(A.usage.get(id)) : null;
+    const glowAttr = glow ? ` data-glow="${glow.state}" style="--glow-p:${(glow.progress * 100).toFixed(1)}%"` : '';
+    const glowHint = glow ? `<span class="acct-back" title="${esc(glowTip(glow))}">${esc(glowText(glow))}</span>` : '';
     const label = menu ? ` data-acct-menu tabindex="0" data-key="row:${esc(id)}" aria-label="${esc(name)}${active ? ' (active)' : ''}: press the context menu key or Shift+F10 for actions"` : '';
-    return `<li class="acct-row${active ? ' on' : ''}${switchBtn ? ' sw' : ''}" data-row="${esc(id)}"${label}>
+    return `<li class="acct-row${active ? ' on' : ''}${switchBtn ? ' sw' : ''}" data-row="${esc(id)}"${glowAttr}${glow ? ` title="${esc(glowTip(glow))}"` : ''}${label}>
       <div class="acct-l1"><span class="acct-dot${active ? ' on' : ''}" role="img" aria-label="${active ? 'Active' : 'Not active'}" title="${active ? 'Active' : 'Not active'}"></span><b class="acct-nm" title="${esc(tip || name)}">${esc(name)}</b>${pills}<span class="acct-ctl">${switchBtn || ''}${more}</span></div>
-      ${l2}${edit || ''}</li>`;
+      ${l2.replace(/<\/div>$/, `${glowHint}</div>`)}${edit || ''}</li>`;
   }
   function editHTML(a) {
     if (A.edit?.id !== a.id) return '';
