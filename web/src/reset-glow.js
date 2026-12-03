@@ -19,12 +19,15 @@ const isShown = (w, lowPriority) => !!w && !w.none && (lowPriority ? Number(w.us
 
 /**
  * Which tint a row gets: { state: 'week' | 'five', progress: 0..1, resetsAt } or null.
- * The weekly window wins over the 5-hour one. progress runs 0..1 (1 = back): linear through the 5-hour
+ * The weekly window wins over the 5-hour one, unless only the 5-hour one is fully out. `low`: almost out;
+ * `reserved`: a low-priority account held at its reserve. progress runs 0..1 (1 = back): linear through the 5-hour
  * window, curved for the week (see WEEK_CURVE); 0 when resetsAt is unknown.
  */
 export function resetGlow(usage, now = Date.now(), { lowPriority = false } = {}) {
   if (!usage || usage.error) return null;
-  const key = isShown(usage.weekly, lowPriority) ? 'weekly' : isShown(usage.fiveHour, lowPriority) ? 'fiveHour' : null;
+  // A 5-hour window that is fully out beats a week that is only almost out (a held week on a low-priority account does block it).
+  const fiveFirst = !lowPriority && isOut(usage.fiveHour) && !isOut(usage.weekly);
+  const key = !fiveFirst && isShown(usage.weekly, lowPriority) ? 'weekly' : isShown(usage.fiveHour, lowPriority) ? 'fiveHour' : null;
   if (!key) return null;
   const at = Number(usage[key].resetsAt);
   const known = Number.isFinite(at) && at > 0;

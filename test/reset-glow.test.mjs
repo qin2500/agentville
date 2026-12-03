@@ -74,3 +74,9 @@ test('regular: 91 is almost out (low), 98 is out', () => {
 test('low priority never gets the low flag', () => {
   assert.equal('low' in resetGlow({ weekly: { used: 92 } }, now, { lowPriority: true }), false)
 })
+test('a 5-hour window that is out beats a week that is only almost out', () => {
+  const g = resetGlow({ fiveHour: { used: 100, resetsAt: now + H }, weekly: { used: 93, resetsAt: now + 48 * H } }, now)
+  assert.deepEqual([g.state, g.low], ['five', undefined])
+  // On a low-priority account the held week blocks it whatever the 5-hour window does.
+  assert.equal(resetGlow({ fiveHour: { used: 100, resetsAt: now + H }, weekly: { used: 93, resetsAt: now + 48 * H } }, now, { lowPriority: true }).state, 'week')
+})
