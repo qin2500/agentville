@@ -5,8 +5,8 @@ import { resetGlow, WINDOW_MS, LOW_PRIORITY_OUT_AT } from '../web/src/reset-glow
 const now = 1_000_000_000_000
 const H = 3600e3
 
-test('no tint below 98%', () => {
-  assert.equal(resetGlow({ fiveHour: { used: 97, resetsAt: now + H }, weekly: { used: 50 } }, now), null)
+test('no tint at or below 90%', () => {
+  assert.equal(resetGlow({ fiveHour: { used: 90, resetsAt: now + H }, weekly: { used: 50 } }, now), null)
   assert.equal(resetGlow(null, now), null)
   assert.equal(resetGlow({ error: 'x', fiveHour: { used: 100 } }, now), null)
 })
@@ -57,8 +57,20 @@ test('low priority: out at 87% in either window, flagged reserved below 98%', ()
   assert.equal(full.state, 'five'); assert.equal('reserved' in full, false)
 })
 test('regular accounts are unchanged by the reserve', () => {
-  assert.equal(resetGlow({ fiveHour: { used: 90 }, weekly: { used: 95 } }, now), null)
-  assert.equal(resetGlow({ fiveHour: { used: 90 }, weekly: { used: 95 } }, now, { lowPriority: false }), null)
+  assert.equal(resetGlow({ fiveHour: { used: 90 }, weekly: { used: 90 } }, now), null)
+  assert.equal(resetGlow({ fiveHour: { used: 90 }, weekly: { used: 90 } }, now, { lowPriority: false }), null)
   const g = resetGlow({ fiveHour: { used: 100, resetsAt: now + H } }, now)
   assert.equal('reserved' in g, false)
+})
+
+test('regular: 91 is almost out (low), 98 is out', () => {
+  const a = resetGlow({ weekly: { used: 91, resetsAt: now + H } }, now)
+  assert.equal(a.state, 'week'); assert.equal(a.low, true); assert.equal('reserved' in a, false)
+  assert.equal(resetGlow({ fiveHour: { used: 97, resetsAt: now + H } }, now).low, true)
+  const o = resetGlow({ fiveHour: { used: 98, resetsAt: now + H } }, now)
+  assert.equal('low' in o, false)
+  assert.equal(resetGlow({ fiveHour: { used: 95 }, weekly: { used: 92 } }, now).state, 'week')
+})
+test('low priority never gets the low flag', () => {
+  assert.equal('low' in resetGlow({ weekly: { used: 92 } }, now, { lowPriority: true }), false)
 })

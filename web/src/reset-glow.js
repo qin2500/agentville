@@ -11,7 +11,11 @@ export const WEEK_CURVE = 0.3; // exponent on the share of the week still to wai
 // person and stops 3 points early to absorb overshoot (LOW_PRIORITY_STOP_AT in server/autoswitch.mjs).
 export const LOW_PRIORITY_OUT_AT = 87;
 
-const isOut = (w, at = OUT_AT) => !!w && !w.none && Number(w.used) >= at;
+// The tint starts above this on any account that isn't active; OUT_AT and up reads "out" rather than "almost out".
+export const SHOW_ABOVE = 90;
+
+const isOut = w => !!w && !w.none && Number(w.used) >= OUT_AT;
+const isShown = (w, lowPriority) => !!w && !w.none && (lowPriority ? Number(w.used) >= LOW_PRIORITY_OUT_AT : Number(w.used) > SHOW_ABOVE);
 
 /**
  * Which tint a row gets: { state: 'week' | 'five', progress: 0..1, resetsAt } or null.
@@ -20,8 +24,7 @@ const isOut = (w, at = OUT_AT) => !!w && !w.none && Number(w.used) >= at;
  */
 export function resetGlow(usage, now = Date.now(), { lowPriority = false } = {}) {
   if (!usage || usage.error) return null;
-  const at0 = lowPriority ? LOW_PRIORITY_OUT_AT : OUT_AT;
-  const key = isOut(usage.weekly, at0) ? 'weekly' : isOut(usage.fiveHour, at0) ? 'fiveHour' : null;
+  const key = isShown(usage.weekly, lowPriority) ? 'weekly' : isShown(usage.fiveHour, lowPriority) ? 'fiveHour' : null;
   if (!key) return null;
   const at = Number(usage[key].resetsAt);
   const known = Number.isFinite(at) && at > 0;
@@ -30,7 +33,7 @@ export function resetGlow(usage, now = Date.now(), { lowPriority = false } = {})
   // (1 day left = 44 %, 6 h = 63 %, 1 h = 78 %). Linear made a row look nearly back with a day still to go.
   const progress = known ? (key === 'weekly' ? 1 - left ** WEEK_CURVE : 1 - left) : 0;
   const glow = { state: key === 'weekly' ? 'week' : 'five', progress, resetsAt: known ? at : 0 };
-  // Held back by the reserve only: not actually spent (under the regular threshold).
-  if (lowPriority && !isOut(usage[key])) glow.reserved = true;
+  // Not yet out: held by the reserve (low priority) or almost out (regular, 91-97 %).
+  if (!isOut(usage[key])) glow[lowPriority ? 'reserved' : 'low'] = true;
   return glow;
 }
