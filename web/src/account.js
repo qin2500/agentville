@@ -152,14 +152,14 @@ export function createAccount(app, { open: openAgent, termName }) {
     return never ? `<span class="acct-note acct-lr" data-never title="${esc(PILL_WORK)}">${esc(never)}</span>`
       : `<span class="acct-note acct-lr" title="${esc(PILL_WORK)}">last resort</span>`;
   }
-  const glowText = g => `${g.state === 'week' ? 'week out' : '5-hour out'} · ${g.resetsAt ? `back in ${until(g.resetsAt)}` : 'back time unknown'}`;
-  const glowTip = g => g.state === 'week' ? `Weekly limit reached; ${glowText(g)}. The tint fills as the week window nears its reset.` : `5-hour limit reached; ${glowText(g)}. The tint fills as the window nears its reset.`;
+  const glowText = g => g.reserved ? `10% kept for you · ${g.resetsAt ? `back in ${until(g.resetsAt)}` : 'back time unknown'}` : `${g.state === 'week' ? 'week out' : '5-hour out'} · ${g.resetsAt ? `back in ${until(g.resetsAt)}` : 'back time unknown'}`;
+  const glowTip = g => g.reserved ? `${glowText(g)}. Agentville stops using a low-priority account here so you always have some left.` : g.state === 'week' ? `Weekly limit reached; ${glowText(g)}. The tint fills as the week window nears its reset.` : `5-hour limit reached; ${glowText(g)}. The tint fills as the window nears its reset.`;
   function rowHTML({ id, name, tip, plan, active, switchBtn, actions, usage, edit, quarantine, lowPriority, company, menu, sub }) {
     const pills = `${plan ? `<span class="acct-pill">${esc(plan)}</span>` : ''}${company ? `<span class="acct-pill work" title="${esc(PILL_WORK)}">work</span>` : ''}${lowPriority ? `<span class="acct-pill lp" title="${esc(LOW_PRIORITY_TIP)}">Low priority</span>` : ''}${quarantine ? `<span class="acct-pill q" title="${PILL_Q}">Quarantine</span>` : ''}`;
     const more = menu ? `<button class="acct-more" type="button" data-more="${esc(id)}" data-key="more:${esc(id)}" aria-haspopup="menu" aria-label="Actions for ${esc(name)}" title="Rename, quarantine, low priority, remove (or right-click)">⋯</button>` : '';
     const l2 = usage ? `<div class="acct-l2" data-usage="${esc(id)}">${usageHTML(id)}${company ? lastResortHTML(id) : ''}</div>` : sub || actions ? `<div class="acct-l2">${sub ? `<span class="acct-note">${esc(sub)}</span>` : ''}${actions || ''}</div>` : '';
     const u = usage ? A.usage.get(id) : null;
-    const glow = u && !active ? resetGlow(u) : null;
+    const glow = u && !active ? resetGlow(u, undefined, { lowPriority: !!lowPriority && !company }) : null;
     // Whole-row tint: green for the active account, a soft blue for one that has usage to switch to.
     const fill = active ? 'active' : u && !u.error && !glow ? 'ready' : '';
     const glowAttr = glow ? ` data-glow="${glow.state}" style="--glow-p:${(glow.progress * 100).toFixed(1)}%"` : fill ? ` data-glow="${fill}"` : '';

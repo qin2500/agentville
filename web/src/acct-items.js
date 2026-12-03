@@ -1,7 +1,7 @@
 // What the saved-account row menu offers and how it saves a flag. No DOM here: test/account-menu-ctx.test.mjs
 // runs this file directly.
 
-export const LOW_PRIORITY_TIP = 'Used only when it would otherwise go to waste: weighted down, but drained before its weekly reset';
+export const LOW_PRIORITY_TIP = 'Used only when it would otherwise go to waste: weighted down, but drained before its weekly reset. At least 10% is always left for you';
 
 /** The menu for one saved account: Rename, Quarantine, Low priority, a separator, then Remove (never for the signed-in account). */
 export function accountMenuItems(a) {

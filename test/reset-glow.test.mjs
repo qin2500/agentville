@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { resetGlow, WINDOW_MS } from '../web/src/reset-glow.js'
+import { resetGlow, WINDOW_MS, LOW_PRIORITY_OUT_AT } from '../web/src/reset-glow.js'
 
 const now = 1_000_000_000_000
 const H = 3600e3
@@ -43,4 +43,22 @@ test('the week fills slowly far out and fast near the reset', () => {
   assert.ok(at(H) - at(2 * H) > at(48 * H) - at(49 * H))
   assert.equal(at(0), 1)
   assert.equal(at(7 * 24 * H), 0)
+})
+
+test('low priority: out at 87% in either window, flagged reserved below 98%', () => {
+  assert.equal(LOW_PRIORITY_OUT_AT, 87)
+  const lp = { lowPriority: true }
+  const w = resetGlow({ weekly: { used: 87, resetsAt: now + 4 * 24 * H }, fiveHour: { used: 10 } }, now, lp)
+  assert.equal(w.state, 'week'); assert.equal(w.reserved, true)
+  const f = resetGlow({ fiveHour: { used: 90, resetsAt: now + H }, weekly: { used: 10 } }, now, lp)
+  assert.equal(f.state, 'five'); assert.equal(f.reserved, true)
+  assert.equal(resetGlow({ fiveHour: { used: 86 }, weekly: { used: 86 } }, now, lp), null)
+  const full = resetGlow({ fiveHour: { used: 99, resetsAt: now + H } }, now, lp)
+  assert.equal(full.state, 'five'); assert.equal('reserved' in full, false)
+})
+test('regular accounts are unchanged by the reserve', () => {
+  assert.equal(resetGlow({ fiveHour: { used: 90 }, weekly: { used: 95 } }, now), null)
+  assert.equal(resetGlow({ fiveHour: { used: 90 }, weekly: { used: 95 } }, now, { lowPriority: false }), null)
+  const g = resetGlow({ fiveHour: { used: 100, resetsAt: now + H } }, now)
+  assert.equal('reserved' in g, false)
 })
