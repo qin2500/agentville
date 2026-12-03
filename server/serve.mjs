@@ -40,6 +40,7 @@ import { createSampler, OUT_AT } from './autoswitch.mjs'
 import { createSubLimitNudger } from './sub-limit.mjs'
 import { createUsagePause, RESUME_TEXT } from './usage-pause.mjs'
 import { createLimitResume } from './limit-resume.mjs'
+import { createFolderPicker } from './pick-folder.mjs'
 import { createResearch } from './research.mjs'
 import { createNetwork } from './network.mjs'
 import { cliDirs, isWin } from './platform.mjs'
@@ -337,6 +338,7 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
     log: (entry) => logFleet(entry) })
   // The safety net (limit-resume.mjs): once usage is back, a live top-level Claude agent still stopped on the limit
   // gets one "continue", whether or not a switch or a pause noticed the outage (a reset on the same account).
+  const folderPicker = createFolderPicker()
   const limitResume = createLimitResume({ dataDir, selfId: selfId(),
     agents: async ({ fresh } = {}) => { if (fresh) cached = null; return agentsOf('claude') },
     canRequest: subLimitRoom,
@@ -1192,6 +1194,13 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
         if (!plan) return send(res, 400, { error: 'Unknown action' })
         const p = { ...plan, provider: plan.provider || provider }
         return send(res, 200, { kind: p.kind, provider: p.provider, id: p.id || null, name: p.name, command: adapterOf(p.provider).display(p), cwd: p.cwd, blocked: await blockedFor(p.provider), confirm: token(p) })
+      }
+      // The New agent sheet's "Browse…": the system folder picker. Page only (agents calling the API can't pop dialogs).
+      if (url.pathname === '/api/pick-folder' && req.method === 'POST') {
+        json()
+        if (req.headers['x-agentville-ui'] !== '1') return send(res, 403, { error: 'Only the Agentville page can open the folder picker' })
+        const body = await readBody(req)
+        try { return send(res, 200, await folderPicker.pick(typeof body?.start === 'string' ? body.start : '')) } catch (e) { return send(res, e.status || 500, { error: e.status ? e.message : "Couldn't open the folder picker" }) }
       }
       if (url.pathname === '/api/act/run' && req.method === 'POST') {
         json()

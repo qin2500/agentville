@@ -94,7 +94,7 @@ export function createLaunch(app) {
       <form class="body naform" novalidate>
         ${providerControl()}
         ${o.projects.length ? `<label>Project<select name="cwd" ${inval('cwd')}>${o.projects.map(p => `<option value="${esc(p.dir)}" ${p.dir === f.cwd ? 'selected' : ''}>${esc(p.name)} — ${esc(p.dir)}</option>`).join('')}</select></label>` : ''}
-        <label><span>${o.projects.length ? 'Or another folder <span class="opt">(full path)</span>' : 'Folder <span class="opt">(full path)</span>'}</span><input name="folder" value="${esc(f.folder || '')}" ${o.projects.length ? '' : inval('cwd')} spellcheck="false" placeholder="${navigator.userAgent.includes('Windows') ? 'C:\\Users\\you\\code\\my-project' : '/Users/you/code/my-project'}"></label>
+        <label><span>${o.projects.length ? 'Or another folder <span class="opt">(full path)</span>' : 'Folder <span class="opt">(full path)</span>'}</span><span class="na-folder"><input name="folder" value="${esc(f.folder || '')}" ${o.projects.length ? '' : inval('cwd')} spellcheck="false" placeholder="${navigator.userAgent.includes('Windows') ? 'C:\\Users\\you\\code\\my-project' : '/Users/you/code/my-project'}"><button class="ghost" type="button" data-na="browse" ${L.picking ? 'disabled' : ''} title="Pick the folder in a file browser">${L.picking ? 'Choosing…' : 'Browse…'}</button></span></label>
         <label>Prompt<textarea name="prompt" rows="6" maxlength="${o.promptMax}" spellcheck="true" ${inval('prompt')} placeholder="What should it do?">${esc(f.prompt)}</textarea></label>
         <label><span>Name <span class="opt">(optional)</span></span><input name="aname" maxlength="${o.nameMax}" value="${esc(f.name)}" ${inval('name')} placeholder="Shown in the list and in claude agents"></label>
         <div class="row3">
@@ -114,6 +114,21 @@ export function createLaunch(app) {
     if (!res.ok) throw Object.assign(new Error(out.error || `Server returned ${res.status}`), { status: res.status });
     return out;
   };
+  // "Browse…": the server opens the system folder picker; the chosen path fills "Or another folder".
+  async function browse() {
+    if (L.picking) return;
+    read();
+    L.picking = true; L.err = ''; render();
+    try {
+      const r = await fetch('/api/pick-folder', { method: 'POST', headers: { 'content-type': 'application/json', 'X-Agentville-UI': '1' }, body: JSON.stringify({ start: L.form.folder || L.form.cwd || '' }) });
+      const out = await r.json().catch(() => ({}));
+      if (!r.ok) throw Object.assign(new Error(out.error || `Server returned ${r.status}`), { status: r.status });
+      if (out.path) { L.form.folder = out.path; L.form.cwd = out.path; }
+    } catch (e) { L.err = `Couldn't pick a folder: ${fail(e)}`; }
+    L.picking = false;
+    render();
+    sheet.querySelector('[name="folder"]')?.focus();
+  }
   const fail = e => (e instanceof TypeError ? "the Agentville server isn't reachable." : e.message);
   async function review() {
     read();
@@ -157,6 +172,7 @@ export function createLaunch(app) {
     switch (t.dataset.na) {
       case 'close': return sheet.close();
       case 'plain': read(); sheet.close(); return app.openPlain(t.dataset.kind, L.form.cwd);
+      case 'browse': return browse();
       case 'review': return review();
       case 'back': L.view = 'form'; L.err = ''; render(); return sheet.querySelector('[name="prompt"]')?.focus();
       case 'start': return start();
