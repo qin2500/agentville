@@ -16,7 +16,7 @@ const DAY = 24 * H
 const w = (used, resetsIn = H) => ({ used, resetsAt: NOW + resetsIn })
 const u = (five, week) => ({ fiveHour: five, weekly: week })
 const base = {
-  enabled: true, active: 'A', saved: ['A', 'B', 'C'], limitHit: false, busy: false, lastAutoAt: 0, poolAvailable: true, now: NOW,
+  enabled: true, active: 'A', saved: ['A', 'B', 'C'], limitHit: false, busy: false, lastAutoAt: 0, poolAvailable: false, now: NOW,
   rebalance: true,
   activeUsage: u(w(20, 2 * H), w(30, 5 * DAY)),
   usage: new Map([['B', u(w(10, 2 * H), w(30, 1 * DAY))]]),
@@ -153,8 +153,8 @@ test('guards: cooldown, busy, disabled, pool active all suppress a rebalance', (
   assert.equal(decide({ ...base, lastAutoAt: NOW - COOLDOWN_MS - 1 }).why, 'rebalance')
   assert.equal(decide({ ...base, busy: true }).why, 'a switch is running')
   assert.equal(decide({ ...base, enabled: false }).why, 'off')
-  assert.equal(decide({ ...base, active: 'pool' }).why, 'on the pool')
-  for (const d of [{ lastAutoAt: NOW - 1000 }, { busy: true }, { enabled: false }, { active: 'pool' }]) {
+  assert.notEqual(decide({ ...base, active: 'pool' }).why, 'rebalance', 'on the pool: only the way off (pool-gap.test.mjs)')
+  for (const d of [{ lastAutoAt: NOW - 1000 }, { busy: true }, { enabled: false }]) {
     assert.equal(decide({ ...base, ...d }).action, 'none')
   }
 })

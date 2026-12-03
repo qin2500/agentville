@@ -18,7 +18,7 @@ const NOW = 1_800_000_000_000
 const MIN = 60e3, H = 3600e3, DAY = 24 * H
 const w = (used, resetsIn = 3 * H) => ({ used, resetsAt: NOW + resetsIn })
 const base = {
-  enabled: true, active: 'A', saved: ['A', 'B', 'C', 'D'], limitHit: false, busy: false, lastAutoAt: 0, poolAvailable: true, now: NOW,
+  enabled: true, active: 'A', saved: ['A', 'B', 'C', 'D'], limitHit: false, busy: false, lastAutoAt: 0, poolAvailable: false, now: NOW,
   activeUsage: { fiveHour: w(50, 3 * H), weekly: w(30, 4 * DAY) },
   usage: new Map([['B', { fiveHour: w(10), weekly: w(10, 4 * DAY) }]]),
 }

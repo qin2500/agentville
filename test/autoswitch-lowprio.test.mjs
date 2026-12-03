@@ -27,7 +27,7 @@ const w = (used, resetsIn = H) => ({ used, resetsAt: NOW + resetsIn })
 const u = (five, week) => ({ fiveHour: five, weekly: week })
 const LOW = new Set(['L'])
 const base = {
-  enabled: true, active: 'A', saved: ['A', 'B', 'L'], limitHit: false, busy: false, lastAutoAt: 0, poolAvailable: true, now: NOW,
+  enabled: true, active: 'A', saved: ['A', 'B', 'L'], limitHit: false, busy: false, lastAutoAt: 0, poolAvailable: false, now: NOW,
   activeUsage: u(w(OUT_AT, 2 * H), w(40, 4 * DAY)), lowPriority: LOW,
 }
 const withUsage = (entries, extra = {}) => ({ ...base, usage: new Map(entries), ...extra })
@@ -177,7 +177,7 @@ test('regular-only: the same decisions as before, on the existing fixtures and o
     })
   }
   for (const f of fixtures) {
-    const args = { enabled: true, active: 'A', saved: ['A', 'B', 'C', 'D'], limitHit: false, busy: false, lastAutoAt: 0, poolAvailable: true, now: NOW, ...f }
+    const args = { enabled: true, active: 'A', saved: ['A', 'B', 'C', 'D'], limitHit: false, busy: false, lastAutoAt: 0, poolAvailable: false, now: NOW, ...f } // the pool rule: pool-gap.test.mjs
     const before = decideBefore(args)
     assert.deepEqual(decide(args), before)
     assert.deepEqual(decide({ ...args, lowPriority: new Set(['Z']) }), before, 'a low-priority id that is not in play changes nothing')
