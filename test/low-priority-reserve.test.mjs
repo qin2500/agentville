@@ -32,7 +32,7 @@ const LOW = new Set(['L'])
 
 // A regular account A is the active one and really out; B and L are the candidates.
 const base = {
-  enabled: true, active: 'A', saved: ['A', 'B', 'L'], limitHit: false, busy: false, lastAutoAt: 0, poolAvailable: true, now: NOW,
+  enabled: true, active: 'A', saved: ['A', 'B', 'L'], limitHit: false, busy: false, lastAutoAt: 0, poolAvailable: false, now: NOW,
   activeUsage: u(w(OUT_AT, 2 * H), w(40, 4 * DAY)), lowPriority: LOW,
 }
 const withUsage = (entries, extra = {}) => ({ ...base, usage: new Map(entries), ...extra })

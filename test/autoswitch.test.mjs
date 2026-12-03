@@ -7,7 +7,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { decide, COOLDOWN_MS, OUT_AT } from '../server/autoswitch.mjs'
+import { decide, COOLDOWN_MS, OUT_AT, NO_TARGET_WHY, POOL_FALLBACK_NOTE, POOL_RETURN_NOTE } from '../server/autoswitch.mjs'
 import { createServer } from '../server/serve.mjs'
 import { makeAccountHome } from './fixtures/account-home.mjs'
 import { fakeAnthropic, UUID, TOKEN_MARK } from './fixtures/fake-anthropic.mjs'
@@ -39,21 +39,24 @@ test('decide: the available account whose 5-hour window resets soonest (weeks re
   assert.equal(decide({ ...base, usage: errored }).to, 'B', 'an account whose usage is unknown is not a target')
   const left = new Map([...errored].filter(([k]) => k !== 'B'))
   assert.equal(decide({ ...base, usage: left }).to, 'D', 'last resort before the pool: D is not out (5% of its week left)')
-  assert.equal(decide({ ...base, usage: new Map([...left].filter(([k]) => k !== 'D')) }).action, 'none', 'no pool fallback')
+  assert.equal(decide({ ...base, usage: new Map([...left].filter(([k]) => k !== 'D')) }).to, 'pool', 'pool fallback when every account is out')
+  assert.equal(decide({ ...base, poolAvailable: false, usage: new Map([...left].filter(([k]) => k !== 'D')) }).action, 'none', 'nowhere to go without a pool')
 })
 
-test('decide: all exhausted never goes to the pool, with or without one available', () => {
+test('decide: all exhausted falls back to the pool when available, stays put without one', () => {
   const out = new Map([...base.usage].map(([k, u]) => [k, { ...u, fiveHour: w(97) }]))
-  const stay = { action: 'none', why: 'every account is out; the pool is never chosen automatically' }
-  assert.deepEqual(decide({ ...base, usage: out }), stay)
-  assert.deepEqual(decide({ ...base, usage: out, poolAvailable: true }), stay)
+  const toPool = (why) => ({ action: 'switch', to: 'pool', why, fallback: true, note: POOL_FALLBACK_NOTE })
+  const stay = { action: 'none', why: NO_TARGET_WHY }
+  assert.deepEqual(decide({ ...base, usage: out }), toPool('five_hour'))
+  assert.deepEqual(decide({ ...base, usage: out, poolAvailable: true }), toPool('five_hour'))
   assert.deepEqual(decide({ ...base, usage: out, poolAvailable: false }), stay)
-  assert.deepEqual(decide({ ...base, usage: out, limitHit: true, manual: true }), stay, 'a limit hit on a hand-picked account too')
+  assert.deepEqual(decide({ ...base, usage: out, limitHit: true, manual: true }), toPool('five_hour'), 'a limit hit on a hand-picked account falls back too')
 })
 
-test('decide: guards — toggle off, on the pool, unsaved login, busy, cooldown, not out', () => {
+test('decide: guards — toggle off, manual pool, auto pool return, unsaved login, busy, cooldown, not out', () => {
   assert.equal(decide({ ...base, enabled: false }).why, 'off')
-  assert.equal(decide({ ...base, active: 'pool' }).why, 'on the pool', 'never from the pool back to an account')
+  assert.equal(decide({ ...base, active: 'pool', manual: true }).why, 'on the pool', 'manual pool pick stays on the pool')
+  assert.deepEqual(decide({ ...base, active: 'pool', manual: false }), { action: 'switch', to: 'C', why: 'pool_return', note: POOL_RETURN_NOTE }, 'auto pool returns when a personal account has room')
   assert.equal(decide({ ...base, active: 'X' }).why, 'not a saved account')
   assert.equal(decide({ ...base, busy: true }).why, 'a switch is running')
   const soft = { fiveHour: w(96), weekly: w(10) } // SWITCH_AT, not really out: the cooldown holds
@@ -164,7 +167,7 @@ test('sampler: samples the active account only; when it runs out, switches to an
   } finally { await t.done() }
 })
 
-test('sampler: everything exhausted stays put (never the pool); the toggle and a running switch stop it', async () => {
+test('sampler: everything exhausted switches to the pool, then returns when an account frees up; toggle and running switch stop it', async () => {
   const t = await setup()
   try {
     assert.deepEqual((await t.req('POST', '/api/autoswitch', { enabled: false })).json, { enabled: false })
@@ -173,19 +176,33 @@ test('sampler: everything exhausted stays put (never the pool); the toggle and a
     assert.equal((await t.req('POST', '/api/autoswitch', { enabled: 'yes' })).status, 400)
     await t.req('POST', '/api/autoswitch', { enabled: true })
 
-    // Every account is out: stay on the account, never the pool.
+    // Every account is out: fall back to the pool.
     t.people.A.five = 100; t.people.B.five = 99.5; t.people.C.week = 98 // 2% of C's week: not even a last resort
-    const d = await t.server.sampler.sample()
-    assert.deepEqual([d.action, d.why], ['none', 'every account is out; the pool is never chosen automatically'])
-    assert.notEqual((await t.req('GET', '/api/accounts')).json.active, 'pool')
-    t.people.B.five = 0
+    let d = await t.server.sampler.sample()
+    assert.deepEqual([d.action, d.to, d.why], ['switch', 'pool', 'five_hour'])
+    assert.equal((await t.req('GET', '/api/accounts')).json.active, 'pool')
 
-    // A manual switch in progress: the sampler stands aside. Held open by a slow login check on B, which
-    // runs after the profile has left the pool (the sampler checks "on the pool" before "busy").
-    t.people.B.profileDelayMs = 800
-    const manual = t.req('POST', '/api/account/switch', { to: UUID.B, confirm: (await t.req('GET', '/api/account')).json.confirm })
-    for (let i = 0; i < 100 && (await t.req('GET', '/api/account')).json.profile !== 'personal'; i++) await new Promise((r) => setTimeout(r, 20))
-    t.people.B.five = 100
+    // Still out on all accounts while on the pool: stay on the pool.
+    d = await t.server.sampler.sample()
+    assert.deepEqual([d.action, d.why], ['none', 'on the pool'])
+
+    // B's 5-hour window resets: automatically leave the pool back to B.
+    t.people.B.five = 0
+    await t.req('GET', '/api/accounts/usage?fresh=1')
+    d = await t.server.sampler.sample()
+    assert.deepEqual([d.action, d.to, d.why], ['switch', UUID.B, 'pool_return'])
+    assert.equal((await t.req('GET', '/api/accounts')).json.active, UUID.B)
+  } finally { await t.done() }
+})
+
+test('sampler: stands aside while a manual switch is running', async () => {
+  const t = await setup()
+  try {
+    // Held open by a slow login check on B after B is written to the credential store.
+    t.people.B.five = 100; t.people.B.profileDelayMs = 800
+    const confirm = (await t.req('GET', '/api/account')).json.confirm
+    const manual = t.req('POST', '/api/account/switch', { to: UUID.B, confirm })
+    for (let i = 0; i < 100 && t.live() !== t.creds.B; i++) await new Promise((r) => setTimeout(r, 10))
     assert.equal((await t.server.sampler.sample()).why, 'a switch is running')
     assert.equal((await manual).status, 200)
   } finally { await t.done() }
@@ -202,7 +219,7 @@ test('decide: quarantine accounts — gone at once on the work Wi-Fi, preferred 
   const spent = new Map([['A', { fiveHour: w(100, 2 * 3600e3), weekly: w(40) }], ['C', { fiveHour: w(100, 600e3), weekly: w(99) }], ['D', fine]])
   assert.deepEqual(decide({ ...banned, usage: spent }), { action: 'switch', to: 'C', why: 'quarantine' })
   assert.deepEqual(decide({ ...banned, usage: new Map() }), { action: 'switch', to: 'A', why: 'quarantine' }, 'usage unknown: still a regular account')
-  assert.equal(decide({ ...banned, saved: ['B', 'D'], poolAvailable: false }).why, 'every account is out; the pool is never chosen automatically', 'no regular account at all')
+  assert.equal(decide({ ...banned, saved: ['B', 'D'], poolAvailable: false }).why, NO_TARGET_WHY, 'no regular account at all')
   // Out on the work Wi-Fi: regular accounts only.
   const both = new Map([['B', { fiveHour: w(10, 600e3), weekly: w(10) }], ['C', { fiveHour: w(10, 3600e3), weekly: w(10) }]])
   assert.equal(decide({ ...base, usage: both, onWork: true, quarantine }).to, 'C')
@@ -270,11 +287,23 @@ test('decide: soonest weekly reset first only within 36 h, then the 5-hour one',
   assert.deepEqual(decide({ ...base, usage: soon }), { action: 'switch', to: 'C', why: 'five_hour' }, 'a week resetting within 36 h goes first')
 })
 
-test('AUTO_POOL is a hard-off constant and decide() never returns the pool for any input mix', async () => {
+test('AUTO_POOL enables pool fallback only when really out and not banned/proactive/rebalance/prefer', async () => {
   const { AUTO_POOL } = await import('../server/autoswitch.mjs')
-  assert.equal(AUTO_POOL, false)
+  assert.equal(AUTO_POOL, true)
   const out = new Map([...base.usage].map(([k, u]) => [k, { ...u, fiveHour: w(100), weekly: w(100) }]))
-  for (const extra of [{}, { limitHit: true }, { manual: true, limitHit: true }, { prefer: true }, { rebalance: true }, { onWork: true, quarantine: new Set(['A']) }, { saved: ['A'] }, { usage: new Map() }]) {
+  for (const extra of [{}, { limitHit: true }, { manual: true, limitHit: true }, { saved: ['A'] }, { usage: new Map() }]) {
+    const d = decide({ ...base, usage: out, poolAvailable: true, activeUsage: { fiveHour: w(100), weekly: w(100) }, ...extra })
+    assert.equal(d.to, 'pool', JSON.stringify(extra))
+  }
+  // Never for soft-out, rebalance, prefer, quarantine ban, or when poolAvailable is false.
+  for (const extra of [
+    { activeUsage: { fiveHour: w(96), weekly: w(10) } },
+    { activeUsage: { fiveHour: w(50), weekly: w(10) }, projectedMs: 60e3 },
+    { activeUsage: { fiveHour: w(10), weekly: w(10) }, rebalance: true },
+    { activeUsage: { fiveHour: w(10), weekly: w(10) }, prefer: true },
+    { activeUsage: { fiveHour: w(10), weekly: w(10) }, onWork: true, quarantine: new Set(['A']) },
+    { poolAvailable: false },
+  ]) {
     const d = decide({ ...base, usage: out, poolAvailable: true, activeUsage: { fiveHour: w(100), weekly: w(100) }, ...extra })
     assert.notEqual(d.to, 'pool', JSON.stringify(extra))
   }

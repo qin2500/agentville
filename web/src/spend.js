@@ -5,7 +5,7 @@
 import { esc } from './ui.js';
 
 const POLL_MS = 5000;
-const WHY = { five_hour: '5-hour limit reached', weekly: 'weekly limit reached', limit: 'agents hit a usage limit', quarantine: 'quarantine account on the work Wi-Fi', prefer: 'off the work Wi-Fi, quarantine accounts come first', company: 'left the company seat (it may not be used now)' };
+const WHY = { five_hour: '5-hour limit reached', weekly: 'weekly limit reached', limit: 'agents hit a usage limit', quarantine: 'quarantine account on the work Wi-Fi', prefer: 'off the work Wi-Fi, quarantine accounts come first', company: 'left the company seat (it may not be used now)', pool_return: 'a Claude account has room again' };
 const store = {
   get(k) { try { return localStorage.getItem(k); } catch { return null; } },
   set(k, v) { try { localStorage.setItem(k, v); } catch { /* not persisted */ } },
