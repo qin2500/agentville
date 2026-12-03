@@ -54,11 +54,11 @@ export function shouldPause({ blocked, now = Date.now() } = {}) {
   return !(Number(blocked.until) > 0 && blocked.until <= now)
 }
 
-/** Why `a` is not an agent to pause or resume ('' = it is). */
 /** The provider an agent belongs to: its `provider` field, else derived from its harness (claude-code when unset). */
 const providerOf = (a) => providerOfAgent(a) || 'claude'
 
-function problem(a, selfId, provider = 'claude') {
+/** Why `a` is not an agent to pause or resume ('' = it is). Shared with limit-resume.mjs. */
+export function problem(a, selfId, provider = 'claude') {
   if (!a || typeof a.id !== 'string' || !a.id) return 'unknown'
   if (a.hidden) return 'hidden'
   if (a.role === 'sub' || SUB_KINDS.has(a.kind) || a.id.includes(':sub:')) return 'sub-agent'

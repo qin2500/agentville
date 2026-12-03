@@ -19,12 +19,16 @@
  * - Hops: at most `maxHops` handoffs per lineage per 6 h (automatic handoffs only; a manual one is the user's call).
  * - Logs carry ids, providers and states only, never prompt or note text.
  *
- * Automatic hand-back (§3.5): once the source provider has room again (no current episode for it), an automatic
+ * Automatic hand-back (§3.5): once the source provider has room again (no current episode for it, no raw "out"
+ * signal either, and the injected `sourceReady(provider)` agrees), an automatic
  * record in `done` whose new agent is no longer working (finished, idle, failed, gone or stalled) is undone through
  * the same path as the Undo button: stop the new agent if it still runs, resume the old one with UNDO_PROMPT.
  * A new agent that is still live and working is left alone (it is checked again on later ticks). Manual handoffs,
  * records whose old agent was never stopped, and records made before this feature first ran (`handbackSince`) are
- * never handed back. One record at a time, `staggerMs` apart, at most `HANDBACK_MAX_ATTEMPTS` tries each. Intent
+ * never handed back. The raw signal matters: an episode stops counting as exhausted while its reset is under
+ * `handoff.minWaitMs` away, but the provider is still out, and an agent resumed then hits the limit again at once
+ * (2026-12-02 07:30: two agents handed back 30 min before the reset stopped on the weekly limit within seconds).
+ * One record at a time, `staggerMs` apart, at most `HANDBACK_MAX_ATTEMPTS` tries each. Intent
  * (`handback`, then `undoResumeAt`) is saved before every side effect, so a restart never resumes the old agent twice.
  *
  * Dependencies are injected (adapters, note builder, launch ledger, provider state) so tests use fakes.
@@ -130,6 +134,7 @@ export function createHandoffs({
   sleep = (ms) => new Promise((r) => setTimeout(r, ms)), selfId = null,
   pollMs = POLL_MS, idleMaxMs = IDLE_MAX_MS, appearMaxMs = APPEAR_MAX_MS, retryMs = RETRY_MS,
   staggerMs = STAGGER_MS, concurrency = CONCURRENCY, projects = async () => undefined,
+  sourceReady = () => true,
   stallMs = HANDBACK_STALL_MS, handbackRetryMs = HANDBACK_RETRY_MS, handbackMaxAttempts = HANDBACK_MAX_ATTEMPTS,
 }) {
   const file = path.join(dataDir, 'handoffs.json')
@@ -144,6 +149,7 @@ export function createHandoffs({
   const undoing = new Map() // hid -> undo promise: a manual Undo and the hand-back never run on one record at once
   let handingBack = null
   let lastMode = 'auto'
+  const rawOut = new Set() // providers whose "out" signal stands (an episode in providerState), confirmed or not
   // One-time cutoff: records that existed before hand-back first ran are never handed back automatically.
   const sinceMissing = !Number.isFinite(db.handbackSince)
   if (sinceMissing) db.handbackSince = now()
@@ -186,10 +192,12 @@ export function createHandoffs({
     try { const l = await agents(); return Array.isArray(l) ? l : [] } catch { return [] }
   }
   async function stateNow() {
-    let s = {}
-    try { s = (await providerState()) || {} } catch { s = {} }
+    let s = {}, read = true
+    try { s = (await providerState()) || {} } catch { s = {}; read = false }
     let changed = false
+    if (read) rawOut.clear() // a failed read keeps the last raw signal: never "room" by accident
     for (const [p, st] of Object.entries(s)) {
+      if (st?.exhausted || st?.episode) rawOut.add(p)
       const ex = st?.exhausted
       if (ex && Number(ex.since)) {
         const id = `${p}-${Number(ex.since)}`
@@ -623,7 +631,7 @@ export function createHandoffs({
   /** Records the hand-back may act on now. Sync, over the db only. */
   function handbackCandidates(t) {
     return Object.values(db.records).filter((r) => !r.manual && ['started', 'done'].includes(r.state)
-      && Number(r.createdAt) >= db.handbackSince && !db.episodes[r.from.provider]
+      && Number(r.createdAt) >= db.handbackSince && !db.episodes[r.from.provider] && !rawOut.has(r.from.provider)
       && !active.has(r.id) && !queue.includes(r.id) && !undoing.has(r.id) && !oldStillRunning(r) && handbackOpen(r)
       && !(r.handback?.state === 'retry' && t - (r.handback.at || 0) < handbackRetryMs))
   }
@@ -643,8 +651,12 @@ export function createHandoffs({
     if (handingBack || !handbackCandidates(now()).length) return handingBack
     handingBack = (async () => {
       let first = true
+      const ok = new Map() // provider -> has room now, asked once per pass
       for (const r of handbackCandidates(now())) {
         if ((await cfg()).mode === 'off') return
+        const src = r.from.provider
+        if (!ok.has(src)) { let y = false; try { y = Boolean(await sourceReady(src)) } catch { y = false } ok.set(src, y) }
+        if (!ok.get(src)) continue // still out (or not known to have room): never resume into the limit
         if (!first && staggerMs > 0) await sleep(staggerMs)
         first = false
         // Re-check: a manual Undo, a new episode or a runner may have taken it in the meantime.

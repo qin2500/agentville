@@ -1,0 +1,170 @@
+/**
+ * Limit resume: the safety net that tells a top-level Claude agent stopped on the usage limit to continue once
+ * usage is back, whichever path (or none) noticed the outage.
+ *
+ * The other paths each cover one shape of outage: auto-switch nudges the jobs it saw stop on the limit right after
+ * it switches; usage-pause resumes the agents it recorded when every account was out; the hand-back resumes agents
+ * the handoff flow stopped. None of them fires when the pause never started (auto-switch off, a cooldown or
+ * backoff, a reading that never said "out", a model-specific limit) and the window then resets on the SAME
+ * account: there is no switch and no pause, so no "continue". This module closes that gap, and catches any agent
+ * the other paths skipped or failed to reach.
+ *
+ * Each tick, an agent is told RESUME_TEXT once when all of these hold:
+ * - it is a live, top-level Claude Code agent (usage-pause's own filter: never a sub-agent, a hidden agent,
+ *   Agentville's own session, another provider, or a resting one) whose scheduler record says the harness limit
+ *   (`limitStopAt`), newer than the last "continue" it got from any path (`told`, see `noteSent`) and under
+ *   MAX_AGE_MS old;
+ * - usage is back: not holding (usage-pause paused or resuming, or fleet sending off), auto-switch not blocked,
+ *   `canRequest()` true, a usage reading taken AFTER the stop, and Claude's credential cache past the last
+ *   account change (SETTLE_MS);
+ * - no handoff owns it (`owner(id, stopAt)` is 'pause': a non-terminal or done handoff, or a hand-back that
+ *   already resumed it, means the handoff flow resumes it, never this module);
+ * - it did not get a "continue" in the last REPEAT_MS: an agent that stops again right after one is left to the
+ *   stale-login restart (autoswitch.mjs), or waits; at most one message per agent per REPEAT_MS.
+ *
+ * `told[id]` is saved before each send, so a restart never sends twice; a failed delivery is retried on later
+ * ticks, at most MAX_TRIES times per stop. Every other path that sends a "continue" calls `noteSent(ids)`, so an
+ * agent is never told twice for one stop. Ids and statuses only in logs. State: `<dataDir>/limit-resume.json`.
+ */
+import fs from 'node:fs'
+import fsp from 'node:fs/promises'
+import path from 'node:path'
+import { writeAtomic } from './accounts.mjs'
+import { NUDGE_AFTER_SWITCH_MS } from './autoswitch.mjs'
+import { problem, shouldPause, RESUME_TEXT } from './usage-pause.mjs'
+
+/** Stops older than this are history: never resumed from here (e.g. right after a fresh install). */
+export const MAX_AGE_MS = 12 * 3600e3
+/** An agent that got a "continue" (from any path) is not told again for this long. */
+export const REPEAT_MS = 30 * 60e3
+/** After an account change, wait out Claude's credential cache before any "continue" (autoswitch.mjs). */
+export const SETTLE_MS = NUDGE_AFTER_SWITCH_MS
+export const MAX_TRIES = 3
+export const STAGGER_MS = 2000
+
+/**
+ * The agents stopped on the limit that this module may resume, ignoring usage: `[{ id, name, stopAt }]`. Pure.
+ * `told`: id -> when it last got a "continue".
+ */
+export function stoppedAgents(agents, { told = {}, now = Date.now(), selfId = null, maxAgeMs = MAX_AGE_MS } = {}) {
+  const seen = new Set()
+  const out = []
+  for (const a of agents || []) {
+    const stopAt = Number(a?.limitStopAt) || 0
+    if (!(stopAt > 0) || seen.has(a.id) || problem(a, selfId)) continue
+    if (now - stopAt > maxAgeMs || stopAt <= (told[a.id] || 0)) continue
+    seen.add(a.id)
+    out.push({ id: a.id, name: typeof a.name === 'string' ? a.name : '', stopAt })
+  }
+  return out
+}
+
+/**
+ * `agents({ fresh })`: Claude's agents with the private `limitStopAt` (fresh: a new scan); `canRequest()`: true when
+ * the active account has room; `readingAt()`: when that reading was taken (ms); `changedAt()`: when Claude's
+ * account last changed (ms); `blocked()`: auto-switch's `info().blocked` or null; `holding()`: true while nothing
+ * automated may message agents; `owner(id, since)`: 'pause' when no handoff owns the agent (handoff.resumeOwner);
+ * `deliverTo(id, text)`: resolves true when delivered; `log(entry)`: one fleet-log line (ids and statuses only).
+ */
+export function createLimitResume({ dataDir, agents, canRequest, readingAt = () => 0, changedAt = () => 0, blocked = () => null,
+  holding = () => false, owner = () => 'pause', deliverTo, selfId = null, log = () => {}, now = Date.now,
+  sleep = (ms) => new Promise((r) => setTimeout(r, ms)), repeatMs = REPEAT_MS, settleMs = SETTLE_MS, maxTries = MAX_TRIES,
+  staggerMs = STAGGER_MS, text = RESUME_TEXT }) {
+  const file = path.join(dataDir, 'limit-resume.json')
+  let state = loadSync()
+  let running = null
+  let saving = Promise.resolve()
+
+  function loadSync() {
+    let s = null
+    try { s = JSON.parse(fs.readFileSync(file, 'utf8')) } catch { s = null }
+    const out = { enabled: true, told: {}, tries: {} }
+    if (!s || typeof s !== 'object' || Array.isArray(s)) return out
+    if (typeof s.enabled === 'boolean') out.enabled = s.enabled
+    const map = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : {})
+    for (const [id, at] of Object.entries(map(s.told))) if (Number(at) > 0) out.told[id] = Number(at)
+    for (const [id, x] of Object.entries(map(s.tries))) if (Number(x?.stop) > 0) out.tries[id] = { stop: Number(x.stop), n: Number(x.n) || 0 }
+    return out
+  }
+  /** Saves are chained, so `noteSent` during a tick never shares the temp file and the last state always lands. */
+  function save() {
+    const run = saving.then(async () => {
+      await fsp.mkdir(dataDir, { recursive: true })
+      await writeAtomic(file, JSON.stringify(state) + '\n', 0o600)
+    })
+    saving = run.catch(() => {})
+    return run
+  }
+  const safe = async (fn, fallback) => { try { return await fn() } catch { return fallback } }
+  const safeLog = (entry) => { try { Promise.resolve(log(entry)).catch(() => {}) } catch { /* never let logging break a tick */ } }
+  const isHolding = () => { try { return Boolean(holding()) } catch { return true } }
+  const ownerOf = (id, since) => { try { return owner(id, since) || 'pause' } catch { return 'pending' } }
+  const list = async (fresh) => { const l = await safe(() => agents({ fresh }), []); return Array.isArray(l) ? l : [] }
+
+  /** Another path sent these agents a "continue" (or the resume text) at `at`: none of their current stops is ours to resume. */
+  async function noteSent(ids, at = now()) {
+    let changed = false
+    for (const id of ids || []) {
+      if (typeof id !== 'string' || !id || (state.told[id] || 0) >= at) continue
+      state.told[id] = at
+      delete state.tries[id]
+      changed = true
+    }
+    if (changed) await save().catch(() => {})
+  }
+
+  async function tickOnce() {
+    if (!state.enabled || isHolding()) return []
+    const t = now()
+    const opts = () => ({ told: state.told, now: t, selfId })
+    const first = stoppedAgents(await list(false), opts())
+    if (!first.length) return []
+    // Usage must really be back: auto-switch not blocked, room on the active account, the credential cache past the last change.
+    if (shouldPause({ blocked: await safe(blocked, null), now: t })) return []
+    if (!(await safe(canRequest, false))) return []
+    if (t - (Number(await safe(changedAt, 0)) || 0) < settleMs) return []
+    const readAt = Number(await safe(readingAt, 0)) || 0
+    const due = (a) => readAt > a.stopAt // a reading taken since it stopped says there is room
+      && !(state.told[a.id] && t - state.told[a.id] < repeatMs) // stopped again soon after a "continue": once per outage
+      && ownerOf(a.id, a.stopAt) === 'pause' // a handoff owns it otherwise: only the hand-back resumes it
+    if (!first.some(due)) return []
+    // Re-check against a fresh scan: still stopped, still messageable.
+    const ready = stoppedAgents(await list(true), opts()).filter(due)
+    const results = []
+    for (const a of ready) {
+      if (isHolding()) break
+      const prev = state.told[a.id] || 0
+      if (results.length && staggerMs > 0) await sleep(staggerMs)
+      const tries = state.tries[a.id]?.stop === a.stopAt ? state.tries[a.id] : { stop: a.stopAt, n: 0 }
+      tries.n += 1
+      state.tries[a.id] = tries
+      // Recorded before the send: a restart in between skips it rather than sending it twice.
+      state.told[a.id] = now()
+      await save()
+      const ok = await safe(() => deliverTo(a.id, text), false)
+      if (ok) delete state.tries[a.id]
+      else if (tries.n < maxTries) { if (prev) state.told[a.id] = prev; else delete state.told[a.id] } // not delivered: the next tick tries again
+      else delete state.tries[a.id] // given up: covered as if told
+      await save()
+      results.push({ id: a.id, status: ok ? 'sent' : tries.n < maxTries ? 'retry' : 'failed' })
+    }
+    // Forget agents whose stops are long past.
+    let pruned = false
+    for (const [id, at] of Object.entries(state.told)) if (t - at > 2 * MAX_AGE_MS) { delete state.told[id]; pruned = true }
+    if (pruned) await save()
+    if (results.length) safeLog({ at: t, action: 'limit-resume', source: 'limit-resume', results })
+    return results
+  }
+
+  /** One pass at a time; a failure is logged without detail and the next tick carries on. */
+  const tick = () => (running ??= tickOnce().catch((e) => { safeLog({ at: now(), action: 'limit-resume-error', source: 'limit-resume', code: e?.code || 'failed' }); return [] })
+    .finally(() => { running = null }))
+  const info = () => ({ enabled: state.enabled, told: { ...state.told } })
+  async function setEnabled(enabled) {
+    if (typeof enabled !== 'boolean') throw Object.assign(new Error('enabled must be true or false'), { status: 400 })
+    state.enabled = enabled
+    await save()
+    return info()
+  }
+  return { tick, noteSent, info, setEnabled }
+}

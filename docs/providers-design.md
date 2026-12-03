@@ -384,6 +384,14 @@ list its children's new ids. At most 2 run at once, 2 s apart (like `usage-pause
   (a handoff still in flight: deferred and asked again on later ticks, up to 6 h), or `pause` (no handoff took it,
   or it was cancelled or failed, or the old agent was never stopped: usage-pause sends the resume text).
 - `sub-limit` and the stale-login nudges skip agents whose `handoff.state` is non-terminal.
+- `limit-resume` (Claude only) is the safety net: once usage is back it sends the resume text once to any live
+  top-level agent still stopped on the limit, whether or not a switch or a pause saw the outage. It asks the same
+  `resumeOwner` (plus `inFlight`) and stays silent unless the answer is `pause`. Every other path that sends a
+  "continue" calls its `noteSent`, so no stop is answered twice.
+- The automatic hand-back waits for the source provider's raw "out" signal (its `episode`) to clear, not only for
+  `exhausted`, and for the injected `sourceReady(provider)` (Claude: not paused, and room on the active login).
+  `exhausted` turns false while the reset is under `minWaitMs` away, and a hand-back then resumed agents straight
+  into the limit.
 
 ---
 

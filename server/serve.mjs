@@ -38,7 +38,8 @@ import { geminiModelFacts } from './gemini/models.mjs'
 import { agyDir as agyDirOf, defaultHome as agyHome } from './gemini/scan.mjs'
 import { createSampler, OUT_AT } from './autoswitch.mjs'
 import { createSubLimitNudger } from './sub-limit.mjs'
-import { createUsagePause } from './usage-pause.mjs'
+import { createUsagePause, RESUME_TEXT } from './usage-pause.mjs'
+import { createLimitResume } from './limit-resume.mjs'
 import { createResearch } from './research.mjs'
 import { createNetwork } from './network.mjs'
 import { cliDirs, isWin } from './platform.mjs'
@@ -232,6 +233,9 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
     // record of the same ref is then a no-op. reparent and the reads go to the ledger as they are.
     launches: Object.assign(Object.create(launches), { record: (x) => (x?.ref && launches.refOf(x.ref) ? null : launches.record(x)) }),
     fallbackTarget, providerOfAgent, selfId: selfId(),
+    // The hand-back resumes a Claude agent only when requests can work: not while the fleet is paused for usage, and
+    // with room on the active login. Other providers rely on their raw "out" signal (handoff.mjs).
+    sourceReady: async (p) => p !== 'claude' || (!usagePause.holding() && await subLimitRoom()),
     projects: async () => knownProjects((await snapshot()).agents),
     log: (e) => logFleet({ ...e, source: 'handoff' }),
   }) : null
@@ -324,6 +328,27 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
     canRequest: subLimitRoom,
     deliverTo: async (id, text) => {
       if (sendingBlocked() || dryRun()) return false
+      const inbox = inboxes.get(id)
+      if (!inbox || inboxProblem(inbox)) return false
+      const ok = (await deliver(inbox, text)).ok
+      if (ok && text === RESUME_TEXT) limitResume.noteSent([id]) // a "continue": limit-resume never repeats it
+      return ok
+    },
+    log: (entry) => logFleet(entry) })
+  // The safety net (limit-resume.mjs): once usage is back, a live top-level Claude agent still stopped on the limit
+  // gets one "continue", whether or not a switch or a pause noticed the outage (a reset on the same account).
+  const limitResume = createLimitResume({ dataDir, selfId: selfId(),
+    agents: async ({ fresh } = {}) => { if (fresh) cached = null; return agentsOf('claude') },
+    canRequest: subLimitRoom,
+    readingAt: () => sampler.reading()?.at || 0,
+    changedAt: () => account.lastChangeAt(),
+    blocked: async () => (await sampler.info()).blocked,
+    holding: () => usagePause.holding() || Boolean(sendingBlocked()) || dryRun(),
+    // A handoff in flight, done, or undone after the stop owns the agent: only the hand-back resumes it.
+    owner: (id, since) => (handoffs?.inFlight(id) ? 'pending' : handoffs?.resumeOwner ? handoffs.resumeOwner(id, since) : 'pause'),
+    deliverTo: async (id, text) => {
+      if (usagePause.holding() || sendingBlocked() || dryRun()) return false
+      if (!limitStops.get(id)) return false // resumed since: its limit stop is gone from the fresh scan
       const inbox = inboxes.get(id)
       if (!inbox || inboxProblem(inbox)) return false
       return (await deliver(inbox, text)).ok
@@ -464,6 +489,7 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
       if (sent.size === ids.length) break
     }
     if (sent.size) await logFleet({ at: Date.now(), action: 'continue', source: 'autoswitch', results: [...sent].map((id) => ({ id, status: 'sent' })) })
+    if (sent.size) await limitResume.noteSent([...sent]) // limit-resume never repeats a "continue" sent here
     cached = null
     return [...sent]
   }
@@ -1308,8 +1334,13 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
   if (sampleMs && !accountsBlocked()) {
     // tokens keep pace with readings, page open or not; stopped sub-agents are checked on the fresh reading
     // then the usage pause (enter, hold, or resume), then sub-limit (held while paused; after a resume it picks up the killed sub-agents)
+    // and limit-resume (any top-level agent still stopped on the limit once usage is back, paused or not)
     const tick = () => {
-      Promise.resolve(sampler.sample()).finally(() => Promise.resolve(usagePause.tick()).catch(() => {}).finally(() => { if (!usagePause.holding()) subLimit.tick() }))
+      Promise.resolve(sampler.sample()).finally(() => Promise.resolve(usagePause.tick()).catch(() => {}).finally(() => {
+        if (usagePause.holding()) return
+        subLimit.tick()
+        limitResume.tick()
+      }))
       for (const [id, s] of Object.entries(samplers)) if (id !== 'claude') Promise.resolve(s.sample()).catch(() => {})
       spend.update().catch(() => {})
     }
@@ -1358,7 +1389,7 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
     Promise.resolve().then(() => sampler.park('shutdown')).catch(() => {}),
     new Promise((r) => setTimeout(r, ms).unref?.()),
   ]))
-  Object.assign(server, { beforeExit, sampler, samplers, providerSwitch, handoffs, providerSettings, launches, spend, terms, updater, subLimit, usagePause, prewarm: () => snapshot().catch(() => {}) })
+  Object.assign(server, { beforeExit, sampler, samplers, providerSwitch, handoffs, providerSettings, launches, spend, terms, updater, subLimit, usagePause, limitResume, prewarm: () => snapshot().catch(() => {}) })
   return server
 }
 
