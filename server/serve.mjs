@@ -361,6 +361,7 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
     if ((await account.profile()) === 'pool') return true
     const r = sampler.reading()
     if (!r || r.error || r.stale || !r.at || r.at < (await account.lastChangeAt())) return false
+    if (r.held) return false // a low-priority account down to its reserve (autoswitch.mjs withReserve)
     if (r.companyBlock) return false // a company seat that may not be used (autoswitch.mjs companyBlock) is never room
     return !(r.fiveHour?.used >= OUT_AT) && !(r.weekly?.used >= OUT_AT)
   }

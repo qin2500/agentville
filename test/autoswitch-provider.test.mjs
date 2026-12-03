@@ -9,8 +9,8 @@ import { decide, hardOut, createSampler, SWITCH_AT, OUT_AT, SOON_WEEK_MS, WAIT_R
 import { createUsagePause, pauseTargets, resumeTargets, PAUSE_TEXT, RESUME_TEXT } from '../server/usage-pause.mjs'
 
 const NOW = 1_800_000_000_000
-// 972 decisions from the pre-change decide() on a fixed grid; the hash was taken from the original module.
-const GOLDEN = 'd8b39d2500dc9b3ac5cb890853a5e7c4b6974722249dc167af3a5c525836f11c'
+// 972 decisions on a fixed grid (see the reserve note below for when the hash last changed).
+const GOLDEN = 'bbec5b310d0c194e94dda2c765ae2c9cecfda8a311eacb022aeb0684e1ece4e4'
 
 function* grid(NOW) {
   const used = [0, 10, 50, 80, 94, 95, 98, 99, 100]
@@ -30,16 +30,24 @@ function* grid(NOW) {
   }
 }
 
-const hash = (tuning) => {
+const hash = (tuning, extra = {}) => {
   const out = []
-  for (const i of grid(NOW)) out.push(tuning === undefined ? decide(i) : decide({ ...i, tuning }))
+  for (const g of grid(NOW)) { const i = { ...g, ...extra }; out.push(tuning === undefined ? decide(i) : decide({ ...i, tuning })) }
   return crypto.createHash('sha256').update(JSON.stringify(out)).digest('hex')
 }
 
 // 2026-11-30: Claude's WAIT_RESET_MS went 15 min -> 0 (always switch). The original 972-case golden still holds
 // with the old wait passed as tuning; the new default has its own golden.
 const OLD_WAIT = { WAIT_RESET_MS: 15 * 60e3 }
-const GOLDEN_NO_WAIT = 'd8bd7b972317474f10f5cd5b9c7b70029b6df2dbbd4c9d946aa4d9357fe9dae1'
+const GOLDEN_NO_WAIT = '0722215c7f60a5eb142259db2feff81611e6dc8251603a6eacbdc7068fdd1396'
+// 2026-12-03: the low-priority reserve changed the two goldens above (the grid has a low-priority account). Without one,
+// every decision is still the pre-reserve module's: these two hashes were taken from it.
+const GOLDEN_NO_LOW = 'b9ee35beb306f328316ea4b8d827f084e94e1254229e996c222a5bef02d6d54d'
+const GOLDEN_NO_LOW_NO_WAIT = '8fb9c76f00c2027575e34652f3f4b644ddf8d16671c9a092dd518b8e3fd2c1e6'
+test('decide: with no low-priority account the reserve changes nothing', () => {
+  assert.equal(hash(OLD_WAIT, { lowPriority: new Set() }), GOLDEN_NO_LOW)
+  assert.equal(hash({}, { lowPriority: new Set() }), GOLDEN_NO_LOW_NO_WAIT)
+})
 test('decide: the original decisions are unchanged with the old 15-min wait tuned on', () => assert.equal(hash(OLD_WAIT), GOLDEN))
 test('decide: no tuning is the new no-wait default', () => assert.equal(hash(), GOLDEN_NO_WAIT))
 test('decide: empty tuning and explicit Claude constants are byte-identical', () => {

@@ -77,10 +77,10 @@ test("chosen near its reset with lots of room (the user's 1 day / 80 % example),
 
 test('used when every regular account is out: never excluded, only weighted down', () => {
   const outB = u(w(97, 3 * H), w(50, 5 * DAY))
-  assert.deepEqual(decide(withUsage([['B', outB], ['L', u(w(0), w(70, 7 * DAY - MIN))]])),
+  assert.deepEqual(decide(withUsage([['B', outB], ['L', u(w(0), w(60, 7 * DAY - MIN))]])),
     { action: 'switch', to: 'L', why: 'five_hour', note: 'low priority, but no regular account has room' })
   // The last resort too: only nearly-used accounts left, L is one of them and the only one that can run.
-  const fb = decide(withUsage([['B', u(w(95), w(98, 5 * DAY))], ['L', u(w(50), w(90, 6 * DAY))]]))
+  const fb = decide(withUsage([['B', u(w(95), w(98, 5 * DAY))], ['L', u(w(50), w(80, 6 * DAY))]])) // 80 %: room above its reserve
   assert.deepEqual(fb, { action: 'switch', to: 'L', why: 'five_hour', fallback: true, note: 'low priority, but no regular account has room' })
   // In the last resort a regular one that can run still beats a low-priority one far from its reset.
   const fb2 = decide(withUsage([['B', u(w(50), w(92, 4 * DAY))], ['L', u(w(50), w(85, 6 * DAY))]]))
@@ -101,7 +101,7 @@ test('rebalance onto a low-priority account: only when its reset is sooner AND i
 })
 
 test('leaving a low-priority account: rebalance moves to a regular one that is clearly more urgent', () => {
-  const onL = { active: 'L', rebalance: true, activeUsage: u(w(20, 2 * H), w(40, 3 * DAY)) } // 60 % in 72 h: 0.83, weighted 0.21
+  const onL = { active: 'L', rebalance: true, activeUsage: u(w(20, 2 * H), w(28, 3 * DAY)) } // 60 % above the reserve in 72 h: 0.83, weighted 0.21
   // B resets later (no "sooner" rule) but 50 % in 5 days = 0.42 >= 1.25 x 0.21.
   assert.deepEqual(decide(withUsage([['B', u(w(10, 2 * H), w(50, 5 * DAY))]], onL)),
     { action: 'switch', to: 'B', why: 'rebalance', note: "off a low-priority account: this one's week resets in 5 days with 50% left" })

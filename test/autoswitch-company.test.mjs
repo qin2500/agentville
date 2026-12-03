@@ -53,8 +53,10 @@ test('never picked while any personal account has room', () => {
   // A low-priority account (far from its reset, so held back against regular ones) still beats it.
   d = decide(withUsage([['B', OUT], ['L', u(w(0, 4 * H), w(20, 6.5 * DAY))], ['C', CO_ROOMY]]))
   assert.deepEqual([d.action, d.to], ['switch', 'L'])
-  d = decide(withUsage([['B', OUT], ['L', u(w(80, 4 * H), w(96, 6.5 * DAY))], ['C', CO_ROOMY]]))
+  d = decide(withUsage([['B', OUT], ['L', u(w(70, 4 * H), w(84, 6.5 * DAY))], ['C', CO_ROOMY]]))
   assert.deepEqual([d.action, d.to, d.fallback], ['switch', 'L', true], 'a low-priority account with fallback room too')
+  d = decide(withUsage([['B', OUT], ['L', u(w(70, 4 * H), w(88, 6.5 * DAY))], ['C', CO_ROOMY]]))
+  assert.deepEqual([d.action, d.to, d.lastResort], ['switch', 'C', true], 'one down to its reserve has no room')
   // The active personal account isn't really out yet (SWITCH_AT, projected): it still has room, so stay.
   for (const extra of [{ activeUsage: u(w(SWITCH_AT, 2 * H), w(40, 4 * DAY)) }, { activeUsage: u(w(50, 2 * H), w(SWITCH_AT, 4 * DAY)) },
     { activeUsage: u(w(50, 2 * H), w(40, 4 * DAY)), projectedMs: MIN }]) {
