@@ -112,16 +112,21 @@ svg.role { width: 14px; height: 14px; }
 .main.collapsed .rail { display: flex; } .main.collapsed .pbody { display: none; }
 .rail span { display: flex; flex-direction: column; align-items: center; gap: 2px; }
 .rail b { color: var(--text); }
-.pbody { display: flex; flex-direction: column; min-height: 0; flex: 1; position: relative; }
+.pbody { display: flex; flex-direction: column; min-height: 0; min-width: 0; flex: 1; position: relative; overflow: hidden; container-type: inline-size; }
 .list.tableview { container-type: inline-size; }
 .phead { padding: var(--space-3); display: grid; gap: var(--space-2); border-bottom: 1px solid var(--line); }
-.searchrow { display: flex; gap: var(--space-2); align-items: center; }
+.searchrow { display: flex; gap: var(--space-2); align-items: center; min-width: 0; }
+.searchrow > button { flex: none; }
 .search { flex: 1; display: flex; align-items: center; gap: var(--space-2); background: var(--surface-2); border: 1px solid var(--line); border-radius: var(--radius); padding: 0 var(--space-2); height: 30px; color: var(--text-muted); min-width: 0; }
 .search input { flex: 1; background: none; border: 0; color: var(--text); outline: none; min-width: 0; }
 .search input::-webkit-search-cancel-button { filter: invert(.7); }
 .search kbd { font: 11px var(--mono); color: var(--text-muted); border: 1px solid var(--line); border-radius: 4px; padding: 0 5px; }
 .search:focus-within { outline: 2px solid var(--focus); outline-offset: 1px; }
-.tools { display: flex; gap: var(--space-2); align-items: center; }
+.tools { display: flex; flex-wrap: wrap; gap: var(--space-2); align-items: center; min-width: 0; }
+/* A narrow panel (a terminal open beside it): rows wrap and the Expand label drops to its icon, never spilling over. */
+@container (max-width: 360px) {
+  .searchrow .expand .lbl, .search kbd { display: none; }
+}
 .seg { display: inline-flex; background: var(--surface-2); border-radius: var(--radius); padding: 2px; }
 .seg button { background: none; border: 0; padding: 3px 10px; border-radius: 4px; cursor: pointer; color: var(--text-muted); font-size: 12px; }
 .seg button[aria-pressed="true"] { background: var(--surface-3); color: var(--text); }

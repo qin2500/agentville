@@ -421,7 +421,8 @@ ${!loading && errs ? `<button class="counter errors" data-bucket="error" aria-pr
   $('btn-new').hidden = S.view !== 'team';
   plainTerm.update();
   const full = S.panel === 'full' && !S.term; // beside the terminal, Expand still means the whole window
-  $('btn-full').textContent = full ? '⤡ Dock' : '⤢ Expand';
+  $('btn-full').innerHTML = full ? '⤡<span class="lbl"> Dock</span>' : '⤢<span class="lbl"> Expand</span>';
+  $('btn-full').setAttribute('aria-label', full ? 'Dock' : 'Expand'); // the label hides in a narrow panel
   $('btn-full').title = full ? 'Dock the panel beside the village (F or Esc)' : 'Expand to full screen (F)';
   applyPanelWidth();
   // Hidden agents are easy to lose: a muted "N hidden" button is always there while any exist.
