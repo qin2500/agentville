@@ -153,8 +153,8 @@ test('guards: cooldown, busy, disabled, pool active all suppress a rebalance', (
   assert.equal(decide({ ...base, lastAutoAt: NOW - COOLDOWN_MS - 1 }).why, 'rebalance')
   assert.equal(decide({ ...base, busy: true }).why, 'a switch is running')
   assert.equal(decide({ ...base, enabled: false }).why, 'off')
-  assert.equal(decide({ ...base, active: 'pool' }).why, 'on the pool')
-  for (const d of [{ lastAutoAt: NOW - 1000 }, { busy: true }, { enabled: false }, { active: 'pool' }]) {
+  assert.equal(decide({ ...base, active: 'pool', manual: true }).why, 'on the pool')
+  for (const d of [{ lastAutoAt: NOW - 1000 }, { busy: true }, { enabled: false }, { active: 'pool', manual: true }]) {
     assert.equal(decide({ ...base, ...d }).action, 'none')
   }
 })

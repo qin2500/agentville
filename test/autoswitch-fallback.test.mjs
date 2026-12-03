@@ -8,7 +8,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { decide, blockedUntil, createSampler, TARGET_MIN_ROOM, FALLBACK_MIN_ROOM, FALLBACK_MIN_FIVE_ROOM, WAIT_RESET_MS } from '../server/autoswitch.mjs'
+import { decide, blockedUntil, createSampler, TARGET_MIN_ROOM, FALLBACK_MIN_ROOM, FALLBACK_MIN_FIVE_ROOM, WAIT_RESET_MS, NO_TARGET_WHY, POOL_FALLBACK_NOTE } from '../server/autoswitch.mjs'
 
 const NOW = 1_800_000_000_000
 const MIN = 60e3, H = 3600e3, DAY = 24 * H
@@ -45,21 +45,22 @@ test('last resort: ranked by weekly room, then soonest weekly reset; floors are 
   assert.equal(two({ fiveHour: w(90), weekly: w(50) }, { fiveHour: w(91), weekly: w(10) }), 'B', 'exactly 10% of the 5-hour window is enough')
   assert.equal(two({ fiveHour: { used: 0, resetsAt: null, none: true }, weekly: w(96) }, { fiveHour: w(95), weekly: w(10) }), 'B', 'no 5-hour limit always has room')
   const none = decide({ ...INCIDENT, usage: new Map([['B', { error: 'Login expired', fiveHour: null, weekly: null }], ['C', { fiveHour: w(95), weekly: w(10) }]]) })
-  assert.deepEqual(none, { action: 'none', why: 'every account is out; the pool is never chosen automatically' }, 'unknown usage, or under 10% of the 5-hour window: not a last resort')
+  assert.deepEqual(none, { action: 'none', why: NO_TARGET_WHY }, 'unknown usage, or under 10% of the 5-hour window: not a last resort')
 })
 
-test('last resort comes before the pool (the pool is one-way), and a real target before both', () => {
+test('last resort comes before the pool, a real target before both, and pool is the final fallback', () => {
   assert.equal(decide({ ...INCIDENT, poolAvailable: true }).to, 'C')
   const roomy = new Map([...INCIDENT.usage, ['B', { fiveHour: w(50), weekly: w(70) }]])
   assert.deepEqual(decide({ ...INCIDENT, usage: roomy }), { action: 'switch', to: 'B', why: 'five_hour' })
   const dead = new Map([...INCIDENT.usage].map(([k, u]) => [k, { ...u, weekly: w(99) }]))
-  assert.equal(decide({ ...INCIDENT, usage: dead, poolAvailable: true }).action, 'none', 'never the pool')
+  assert.deepEqual(decide({ ...INCIDENT, usage: dead, poolAvailable: true }), { action: 'switch', to: 'pool', why: 'five_hour', fallback: true, note: POOL_FALLBACK_NOTE })
+  assert.deepEqual(decide({ ...INCIDENT, usage: dead, poolAvailable: false }), { action: 'none', why: NO_TARGET_WHY })
 })
 
 test('proactive switching still needs 20% room: no hop onto a nearly-used account early', () => {
   const soft = { ...INCIDENT, manual: false, limitHit: false }
-  assert.deepEqual(decide({ ...soft, activeUsage: { fiveHour: w(96, 2 * H), weekly: w(27, 5 * DAY) } }), { action: 'none', why: 'every account is out; the pool is never chosen automatically' }, 'at SWITCH_AT, not OUT_AT')
-  assert.deepEqual(decide({ ...soft, activeUsage: { fiveHour: w(80, 2 * H), weekly: w(27, 5 * DAY) }, projectedMs: 2 * MIN }), { action: 'none', why: 'every account is out; the pool is never chosen automatically' }, 'projected to fill')
+  assert.deepEqual(decide({ ...soft, activeUsage: { fiveHour: w(96, 2 * H), weekly: w(27, 5 * DAY) } }), { action: 'none', why: NO_TARGET_WHY }, 'at SWITCH_AT, not OUT_AT')
+  assert.deepEqual(decide({ ...soft, activeUsage: { fiveHour: w(80, 2 * H), weekly: w(27, 5 * DAY) }, projectedMs: 2 * MIN }), { action: 'none', why: NO_TARGET_WHY }, 'projected to fill')
   assert.deepEqual(decide({ ...soft, activeUsage: { fiveHour: w(80, 2 * H), weekly: w(27, 5 * DAY) }, rebalance: true }), { action: 'none', why: 'not out' }, 'rebalance')
 })
 
@@ -130,7 +131,7 @@ test('sampler, every account out: no switch, a { why, until } block for the bann
     ])
     r.env.reading = { fiveHour: w(100, 50 * MIN), weekly: w(27, 5 * DAY) }
     let d = await r.sampler.tick()
-    assert.deepEqual([d.action, d.why], ['none', 'every account is out; the pool is never chosen automatically'])
+    assert.deepEqual([d.action, d.why], ['none', NO_TARGET_WHY])
     assert.equal(r.calls.length, 0)
     assert.deepEqual((await r.sampler.info()).blocked, { why: 'all accounts low', until: NOW + 50 * MIN }, 'the active 5-hour reset is the soonest')
     const blockedLines = () => r.logLines().filter((e) => e.action === 'autoswitch_blocked')

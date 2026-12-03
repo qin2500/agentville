@@ -1,9 +1,11 @@
 /**
  * The usage sampler and automatic account switching.
  *
- * Once a minute (AGENTVILLE_SAMPLE_MS), while the active profile is an account (never on the pool),
- * the sampler asks Anthropic for the usage of the login in Claude's store only (never refreshing
- * it) and records 5-hour and weekly samples for the projection (projection.mjs).
+ * Once a minute (AGENTVILLE_SAMPLE_MS), while the active profile is an account, the sampler asks
+ * Anthropic for the usage of the login in Claude's store only (never refreshing it) and records
+ * 5-hour and weekly samples for the projection (projection.mjs). While on the pool after an
+ * automatic fallback, it watches saved personal accounts (cached, confirmed fresh before switching)
+ * and moves back once one has TARGET_MIN_ROOM % room again; a manual pool pick stays on the pool.
  *
  * Goal: use as much of every account as possible before it resets. Each account's weekly allowance
  * expires at its weekly reset; the 5-hour window only caps how fast it can be spent. So spend from
@@ -21,10 +23,14 @@
  * with the most weekly room. When the active account is really out and no account has that much room, the
  * last resort is the best account that is not out itself (FALLBACK_MIN_ROOM % of the week and
  * FALLBACK_MIN_FIVE_ROOM % of the 5-hour window left), most weekly room first: a nearly-used account beats
- * a stalled fleet. A proactive switch (not yet out) never takes one. The pool is NEVER chosen automatically
- * (AUTO_POOL): with nowhere at all to go it stays put, and `info().blocked` says so ({ why, until }) and the account log gets one line. It uses the normal switch (backups, canary,
- * rollback, audit log, running jobs only). Guards: a persisted toggle (default on), one automatic
- * switch per COOLDOWN_MS unless the account is really out (OUT_AT % or a limit hit), never during another switch, never from the pool back to an account. Switching to the pool is manual only (the Account menu).
+ * a stalled fleet. A proactive switch (not yet out) never takes one. When every saved Claude account
+ * (including any usable company seat) is out and a pool profile is configured (AUTO_POOL), it moves
+ * to the pool to hold the fleet over until a personal account has TARGET_MIN_ROOM % room again. With
+ * nowhere at all to go it stays put, and `info().blocked` says so ({ why, until }) and the account
+ * log gets one line. It uses the normal switch (backups, canary, rollback, audit log, running jobs
+ * only). Guards: a persisted toggle (default on), one automatic switch per COOLDOWN_MS unless the
+ * account is really out (OUT_AT % or a limit hit), never during another switch, never off a manual
+ * pool pick.
  *
  * Quarantine accounts (network.mjs) can't be used on the work Wi-Fi; anywhere else they come
  * first. While a work network is marked, `enforce` checks every 10 s (cached usage only, so it
@@ -277,12 +283,14 @@ export function parkTarget({ active, saved, usage, company = new Set(), onWork =
 }
 
 /**
- * Hard rule, no setting: automatic switching (sampler, limit hits, rebalance, network
- * rules, the suggested next account) never picks the pool, even when every saved account is out. The pool is
- * unreliable right now; going to it is a manual choice in the Account menu.
+ * Automatic pool fallback: when every saved Claude account (including any usable company seat) is
+ * really out and a pool profile is stashed, move to the pool to hold the fleet over until a personal
+ * Claude account has TARGET_MIN_ROOM % room again. A manual switch to the pool stays on the pool.
  */
-export const AUTO_POOL = false
-export const NO_TARGET_WHY = 'every account is out; the pool is never chosen automatically'
+export const AUTO_POOL = true
+export const NO_TARGET_WHY = 'every account is out'
+export const POOL_FALLBACK_NOTE = 'pool: last resort, every Claude account is out'
+export const POOL_RETURN_NOTE = 'off the pool: a Claude account has room again'
 
 const PLAIN_LIMIT_WORDS = new Set(['weekly', 'session', 'daily', 'hourly', 'monthly', '5-hour', 'five-hour', 'usage', 'rate', 'message'])
 /** The model a harness limit string names ("You've hit your Opus weekly limit" -> 'opus'), or '' for a plain limit. */
@@ -326,13 +334,12 @@ export function extrapolate(u, { ageMs = 0, perHour = 0, ratio = 0 } = {}) {
  */
 export function decide({ enabled, active, saved, activeUsage, usage, limitHit, busy, lastAutoAt, poolAvailable, now, onWork = false, quarantine = new Set(), prefer = false, rebalance = false, projectedMs = null, manual = false, retryAt = 0, lowPriority = new Set(), company = new Set(), activeCompany = null, extraRose = false, leave = '', tuning = {} }) {
   const T = { SWITCH_AT, OUT_AT, SOON_WEEK_MS, WAIT_RESET_MS, TARGET_MIN_ROOM, ...tuning } // a provider's overrides; Claude passes none
-  if (active === 'pool') return { action: 'none', why: 'on the pool' }
   usage = reserved(usage, lowPriority, company)
-  if (lowPriority.has(active) && !(activeCompany ?? company.has(active))) activeUsage = withReserve(activeUsage)
+  if (active !== 'pool' && lowPriority.has(active) && !(activeCompany ?? company.has(active))) activeUsage = withReserve(activeUsage)
   // On a company seat (a saved company entry, or a live login the caller says counts as one: unsaved, or unidentified
   // after a company seat). A company candidate is usable only by companyBlock (fresh, extra usage off, margin).
-  const onCompany = activeCompany ?? company.has(active)
-  const banned = onWork && quarantine.has(active)
+  const onCompany = active !== 'pool' && (activeCompany ?? company.has(active))
+  const banned = active !== 'pool' && onWork && quarantine.has(active)
   const coUsable = (id) => !companyBlock(usage.get(id), now, { active: false })
   const personalRoom = (id) => id !== active && !company.has(id) && !(onWork && quarantine.has(id)) && canRun(usage.get(id))
   const ok = (u) => u && !u.error && u.fiveHour && u.weekly && (u.fiveHour.none || 100 - u.fiveHour.used >= T.TARGET_MIN_ROOM) && 100 - u.weekly.used >= T.TARGET_MIN_ROOM
@@ -359,6 +366,19 @@ export function decide({ enabled, active, saved, activeUsage, usage, limitHit, b
   }
   const lowNote = (id, u, alone) => (!lowPriority.has(id) ? null : alone ? 'low priority, but no regular account has room'
     : `low priority, but its week resets in ${fmtHours(u, now)} with ${fmtRoom(u)} left`)
+
+  // On the pool: stay put if picked by hand; if auto-switch put us here as a hold-over, return as soon as
+  // any personal account (never a company seat) has real room (TARGET_MIN_ROOM, preventing bounce).
+  if (active === 'pool') {
+    if (!AUTO_POOL || manual) return { action: 'none', why: 'on the pool' }
+    if (!enabled) return { action: 'none', why: 'off' }
+    if (busy) return { action: 'none', why: 'a switch is running' }
+    if (retryAt && now < retryAt) return { action: 'none', why: 'backoff' }
+    const cand = hold(saved.filter((id) => !company.has(id) && ok(usage.get(id)) && !(onWork && quarantine.has(id))), (id) => usage.get(id))
+    const best = cand.kept.sort(order)[0]
+    if (best) return { action: 'switch', to: best, why: 'pool_return', note: lowNote(best, usage.get(best), cand.alone) || POOL_RETURN_NOTE }
+    return { action: 'none', why: 'on the pool' }
+  }
 
   // The company rule runs first, before the toggle, the backoff, the cooldown and the "not a saved account" guard:
   // billing beats every preference. A seat that isn't usable is left for the best personal account with room, else
@@ -447,8 +467,9 @@ export function decide({ enabled, active, saved, activeUsage, usage, limitHit, b
     // Last resort: a usable company seat, only when no personal account (regular or low priority) can run at all.
     const co = saved.filter((id) => id !== active && company.has(id) && !(onWork && quarantine.has(id)) && coUsable(id)).sort(fbOrder)[0]
     if (co) return { action: 'switch', to: co, why, fallback: true, lastResort: true, note: LAST_RESORT_NOTE }
+    // Final fallback: the shared pool gateway holds the fleet over while waiting for Claude tokens to return.
+    if (AUTO_POOL && poolAvailable) return { action: 'switch', to: 'pool', why, fallback: true, note: POOL_FALLBACK_NOTE }
   }
-  if (AUTO_POOL && poolAvailable) return { action: 'switch', to: 'pool', why } // never: AUTO_POOL is false
   return { action: 'none', why: NO_TARGET_WHY }
 }
 
@@ -497,6 +518,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
   let latest = null // the latest reading { id, saved, at, fiveHour, weekly, error? }
   let running = null
   const isHolding = () => { try { return Boolean(holding()) } catch { return false } }
+  const canAutoPool = () => AUTO_POOL && provider === 'claude' && Boolean(account.poolAvailable?.())
 
   async function load() {
     if (state) return state
@@ -614,7 +636,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
    * decision, with `result` and `blocked` as they apply.
    */
   async function companyLeave(d, ctx) {
-    const { at, info, all, base, usage, noBlock = false } = ctx
+    const { at, info, all, base, usage, noBlock = false, leave = '' } = ctx
     const blockedOf = () => ({ why: 'all accounts low', until: blockedUntil({ ...base, activeUsage: null, usage }), account: base.active ?? null, accounts: base.saved.length, company: d.companyBlock })
     const blocked = (x) => (noBlock ? x : { ...x, blocked: blockedOf() })
     if (d.action !== 'switch') return d.why === NO_TARGET_WHY ? blocked(d) : d
@@ -623,6 +645,15 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     if (!switched(r) && !d.park) { // a failed leave: park instead (never stay on the seat)
       const to = parkTarget({ ...base, usage, now: at, exclude: [d.to] })
       if (to) { r = await autoSwitch({ ...d, to, park: true, note: PARK_NOTE }, base.active, at, info, all); parked = true }
+    }
+    // Parked off the company seat (Keychain is safely on a personal account now): if the pool is set up,
+    // move onto it to hold the fleet over rather than stalling (never on shutdown or when auto-switch is off).
+    if (parked && switched(r) && !leave && state.enabled && canAutoPool()) {
+      const p = await autoSwitch({ action: 'switch', to: 'pool', why: 'company', fallback: true, note: POOL_FALLBACK_NOTE }, r.to, at, info, all)
+      if (switched(p)) return p
+      const n = await respawnAfterLeave()
+      if (n) { state.last.respawnQueued = n; await save() }
+      return blocked(p)
     }
     if (switched(r)) { const n = await respawnAfterLeave(); if (n) { state.last.respawnQueued = n; await save() } }
     return parked || !switched(r) ? blocked(r) : r
@@ -651,7 +682,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
       onWork: Boolean(net.work), quarantine: new Set(list.filter((a) => a.quarantine).map((a) => a.id)), lowPriority: lowOf(list), company, activeCompany: true, leave: reason }
     const d = decideT({ ...base, usage })
     const info = { active: { id: u.id, fiveHour: u.fiveHour?.used ?? null, weekly: u.weekly?.used ?? null, ageMs: null }, limitHit: [] }
-    const out = await companyLeave(d, { at, info, all: { accounts: cached }, base, usage, noBlock: seat.unsaved && !company.size })
+    const out = await companyLeave(d, { at, info, all: { accounts: cached }, base, usage, noBlock: seat.unsaved && !company.size, leave: reason })
     await noteBlocked(out)
     return out
   }
@@ -705,7 +736,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
       }
       return
     }
-    if (state.stuck && (d.action === 'switch' || !UNDECIDED.has(d.why))) { delete state.stuck; await save() }
+    if (state.stuck && ((d.action === 'switch' && (!d.result || switched(d))) || !UNDECIDED.has(d.why))) { delete state.stuck; await save() }
   }
 
   /**
@@ -746,7 +777,38 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
 
   async function decideTick() {
     await load()
-    if ((await account.profile()) === 'pool') { latest = null; return { action: 'none', why: 'on the pool' } }
+    if ((await account.profile()) === 'pool') {
+      latest = null
+      if (!AUTO_POOL || provider !== 'claude') return { action: 'none', why: 'on the pool' }
+      const at = now()
+      const change = await lastChange()
+      if (!change?.auto) return { action: 'none', why: 'on the pool' } // manual pool pick: stay put
+      if (!state.enabled) return { action: 'none', why: 'off' }
+      if (account.isBusy()) return { action: 'none', why: 'a switch is running' }
+      if (state.retryAt && at < state.retryAt) return { action: 'none', why: 'backoff' }
+      const since = await account.lastChangeAt()
+      if (state.tooBig && (since > (state.tooBig.at || 0) || (await headroomLeft()) > 0)) { delete state.tooBig; await save() }
+      await refreshHeadroom(at)
+      if (state.tooBig) return { action: 'none', why: 'login entry too big' }
+      const list = await account.accounts.load(), saved = list.map((a) => a.id)
+      if (!saved.length) return { action: 'none', why: 'on the pool' }
+      const company = companyOf(list, provider)
+      const net = network ? (await network.status()).current : { id: null, work: false }
+      const poolBase = {
+        enabled: state.enabled, active: 'pool', saved, activeUsage: null, limitHit: false,
+        busy: account.isBusy(), lastAutoAt: state.lastAutoAt, poolAvailable: false, now: at,
+        onWork: net.work, quarantine: new Set(list.filter((a) => a.quarantine).map((a) => a.id)),
+        lowPriority: lowOf(list), company, activeCompany: false, manual: false, retryAt: state.retryAt || 0,
+      }
+      // Cached readings first (inactive accounts re-read every 5 min; passed resets count as unused), then confirm fresh.
+      const cached = await account.accounts.usage()
+      const look = decideT({ ...poolBase, usage: usageMap(cached.accounts, company, at) })
+      if (look.action !== 'switch') return look
+      const all = await account.accounts.usage({ fresh: true })
+      const d = decideT({ ...poolBase, usage: usageMap(all.accounts, company, at), busy: account.isBusy() })
+      if (d.action !== 'switch') return d
+      return autoSwitch(d, 'pool', at, { active: { id: 'pool', fiveHour: null, weekly: null, ageMs: null }, limitHit: [] }, all)
+    }
     const u = await account.accounts.activeUsage()
     if (!u) { latest = null; return { action: 'none', why: 'no login' } }
     const key = u.id || 'personal'
@@ -807,7 +869,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     const model = limitAgents.length && models.every(Boolean) ? models[0] : ''
     if (model && state.lastModelHopAt && at - state.lastModelHopAt < MODEL_HOP_MS) limitAgents = []
     const limitIds = limitAgents.map((a) => a.id)
-    const base = { enabled: state.enabled, active: u.id, saved, activeUsage: eff, limitHit: limitIds.length > 0, busy: account.isBusy(), lastAutoAt: state.lastAutoAt, poolAvailable: false, now: at,
+    const base = { enabled: state.enabled, active: u.id, saved, activeUsage: eff, limitHit: limitIds.length > 0, busy: account.isBusy(), lastAutoAt: state.lastAutoAt, poolAvailable: canAutoPool(), now: at,
       onWork: net.work, quarantine: new Set(list.filter((a) => a.quarantine).map((a) => a.id)), lowPriority: lowOf(list), company, activeCompany: seat.company, extraRose: rose, projectedMs, manual, retryAt: state.retryAt || 0 }
     const info = { active: { id: u.id, fiveHour: eff?.fiveHour?.used ?? null, weekly: eff?.weekly?.used ?? null, ageMs }, limitHit: limitIds, model }
     // The company rule first (before the toggle, backoff, tooBig and "not a saved account"): a seat that isn't usable
@@ -831,7 +893,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     if (!u.saved) return { action: 'none', why: 'not a saved account' }
     if (state.tooBig) return { action: 'none', why: 'login entry too big' }
     // Not out, or a guard says no: nothing else to check.
-    const pre = decideT({ ...base, usage: new Map() })
+    const pre = decideT({ ...base, usage: new Map(), poolAvailable: false })
     if (pre.waitUntil && state.waitUntil !== pre.waitUntil) { state.waitUntil = pre.waitUntil; state.waitSetAt = at; await save() }
     // With no usage known, an out account lands on NO_TARGET_WHY ("out, check the others"); any other "none" is a guard.
     if (pre.action === 'none' && pre.why !== NO_TARGET_WHY) {
@@ -878,7 +940,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
   async function autoSwitch(d, from, at, info = { active: { id: from }, limitHit: [] }, all = null) {
     if (!AUTO_POOL && d.to === 'pool') return { action: 'none', why: NO_TARGET_WHY } // belt and braces: never automatic
     const labels = new Map((await account.accounts.load()).map((a) => [a.id, a.label]))
-    const names = { fromLabel: labels.get(from) || '', toLabel: d.to === 'pool' ? 'Pool' : labels.get(d.to) || '' }
+    const names = { fromLabel: from === 'pool' ? 'Pool' : labels.get(from) || '', toLabel: d.to === 'pool' ? 'Pool' : labels.get(d.to) || '' }
     const t = all?.accounts?.find((x) => x.id === d.to)
     const why = { reason: reasonOf(d.why), ...(info.model && d.why === 'limit' && { model: info.model }), ...(d.note && { note: d.note }), active: info.active, limitHit: info.limitHit, target: { id: d.to, fiveHour: t?.fiveHour?.used ?? null, weekly: t?.weekly?.used ?? null } }
     let failed = false
@@ -887,10 +949,12 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
       failed = Boolean(out.restored) // rolled back: the account did not change
       if (!failed) { state.lastAutoAt = at; if (info.model && d.why === 'limit') state.lastModelHopAt = at } // the cooldown starts with a switch that worked; retryAt governs failures
       state.last = { at, from, to: d.to, ...names, why: d.why, ...(d.note && { note: d.note }), restored: out.restored, respawned: out.results.filter((r) => r.status === 'respawned').length }
-      if (!failed && info.limitHit.length && nudge) { // jobs stopped on the limit: tell each to go on, once
-        // Not before Claude's credential cache has let go of the old login, or the "continue" can stop on it again.
-        const wait = at + NUDGE_AFTER_SWITCH_MS - now()
-        if (wait > 0) await sleep(wait)
+      if (!failed && info.limitHit.length && nudge && !isHolding()) { // jobs stopped on the limit: tell each to go on, once
+        // Not before Claude's credential cache has let go of the old login (pool switches restart jobs directly).
+        if (d.to !== 'pool') {
+          const wait = at + NUDGE_AFTER_SWITCH_MS - now()
+          if (wait > 0) await sleep(wait)
+        }
         try { state.last.nudged = (await nudge([...new Set(info.limitHit)])).length } catch { state.last.nudged = 0 }
       }
     } catch (e) {
@@ -977,10 +1041,12 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     const list = await account.accounts.load()
     const net = network ? (await network.status()).current : { work: false }
     const company = companyOf(list, provider), t = now()
-    const d = decideT({ enabled: true, active: latest.id, saved: list.map((a) => a.id), activeUsage: { fiveHour: { used: 100 } }, manual: false, usage: usageMap([...account.accounts.cachedUsage()].map(([id, x]) => ({ ...x, id })), company, t),
-      limitHit: false, busy: false, lastAutoAt: null, poolAvailable: false, now: t, onWork: net.work, quarantine: new Set(list.filter((a) => a.quarantine).map((a) => a.id)), lowPriority: lowOf(list), company, activeCompany: false })
+    const cached = account.accounts.cachedUsage()
+    const allKnown = list.every((a) => a.id === latest.id || cached.has(a.id))
+    const d = decideT({ enabled: true, active: latest.id, saved: list.map((a) => a.id), activeUsage: { fiveHour: { used: 100 } }, manual: false, usage: usageMap([...cached].map(([id, x]) => ({ ...x, id })), company, t),
+      limitHit: false, busy: false, lastAutoAt: null, poolAvailable: canAutoPool() && allKnown, now: t, onWork: net.work, quarantine: new Set(list.filter((a) => a.quarantine).map((a) => a.id)), lowPriority: lowOf(list), company, activeCompany: false })
     if (d.action !== 'switch') return null
-    return { to: d.to, label: list.find((a) => a.id === d.to)?.label || 'another saved account', ...(d.note && { note: d.note }) }
+    return { to: d.to, label: d.to === 'pool' ? 'the pool' : list.find((a) => a.id === d.to)?.label || 'another saved account', ...(d.note && { note: d.note }) }
   }
   async function info() {
     await load()
