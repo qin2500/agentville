@@ -9,7 +9,7 @@
  * expires at its weekly reset; the 5-hour window only caps how fast it can be spent. So spend from
  * the one that expires soonest: when it runs out, go to the next-soonest; when its 5-hour window
  * resets, go back (rebalance: from cached readings, confirmed by a fresh read at most every 15 min,
- * only when its week resets REBALANCE_LEAD_MS sooner and it has room, so it doesn't flip back and forth).
+ * only when it saves a lot: see REBALANCE_MIN_ROOM, since every switch makes each agent re-read its session).
  *
  * It switches before agents hit the wall: when the active account's 5-hour window is projected to fill
  * within PROJECT_WITHIN_MS, or either window is at SWITCH_AT % or more, or running jobs' scheduler
@@ -121,7 +121,12 @@ export const COOLDOWN_MS = 15 * 60e3
 export const KEEP_SAMPLES_MS = 6 * 3600e3
 // Rebalance: move to an account whose weekly allowance expires sooner, before the active one runs out.
 export const REBALANCE_LEAD_MS = 6 * 3600e3 // its week must reset at least this much sooner
-export const REBALANCE_MIN_ROOM = TARGET_MIN_ROOM // weekly % it must have left (same as any target)
+// A switch makes every running agent re-read its whole session at full price (the prompt cache and its thinking don't
+// carry over to another account: about 440k tokens per agent, median, measured 2026-12-03). So an optional rebalance
+// happens only for a big saving: an account with REBALANCE_MIN_ROOM % of its week left that resets within SOON_WEEK_MS
+// (it would otherwise go unused), and at most once per REBALANCE_GAP_MS.
+export const REBALANCE_MIN_ROOM = 30 // weekly % it must have left
+export const REBALANCE_GAP_MS = 6 * 3600e3 // at most one optional rebalance this often
 export const REBALANCE_MAX_FIVE = 80 // 5-hour % it may have used (no 5-hour limit always passes)
 export const REBALANCE_CHECK_MS = 15 * 60e3 // how often the sampler re-reads the other accounts for it
 export const STALE_LOGIN_MS = 10 * 60e3 // a limit stop this soon after a switch, with room left, means the job is still on the old login
@@ -330,7 +335,7 @@ export function extrapolate(u, { ageMs = 0, perHour = 0, ratio = 0 } = {}) {
  * leave it whatever its reading says (toggle off, shutdown). Leaving one has why 'company', `companyBlock` (the
  * reason) and, when no personal account has room, `park: true`.
  */
-export function decide({ enabled, active, saved, activeUsage, usage, limitHit, busy, lastAutoAt, poolAvailable, now, onWork = false, quarantine = new Set(), prefer = false, rebalance = false, projectedMs = null, manual = false, retryAt = 0, lowPriority = new Set(), company = new Set(), activeCompany = null, extraRose = false, leave = '', tuning = {} }) {
+export function decide({ enabled, active, saved, activeUsage, usage, limitHit, busy, lastAutoAt, lastRebalanceAt = 0, poolAvailable, now, onWork = false, quarantine = new Set(), prefer = false, rebalance = false, projectedMs = null, manual = false, retryAt = 0, lowPriority = new Set(), company = new Set(), activeCompany = null, extraRose = false, leave = '', tuning = {} }) {
   const T = { SWITCH_AT, OUT_AT, SOON_WEEK_MS, WAIT_RESET_MS, TARGET_MIN_ROOM, ...tuning } // a provider's overrides; Claude passes none
   usage = reserved(usage, lowPriority, company)
   if (lowPriority.has(active) && !(activeCompany ?? company.has(active))) activeUsage = withReserve(activeUsage)
@@ -437,15 +442,16 @@ export function decide({ enabled, active, saved, activeUsage, usage, limitHit, b
     // The active account's week must be known: an unreadable one (rate-limited, expired) is not "never expires".
     const w = !activeUsage?.error && activeUsage?.weekly
     if (!w || (w.resetsAt == null && w.used > 0)) return { action: 'none', why: 'not out' }
+    if (lastRebalanceAt && now - lastRebalanceAt < REBALANCE_GAP_MS) return { action: 'none', why: 'not out' }
     const b = best && usage.get(best), mine = w.resetsAt ?? Infinity
     const room = b && 100 - b.weekly.used >= REBALANCE_MIN_ROOM && (b.fiveHour.none || b.fiveHour.used < REBALANCE_MAX_FIVE)
-    const sooner = b && rank(best) <= rank(active) && at(best, 'weekly') + REBALANCE_LEAD_MS <= mine
+    const sooner = b && rank(best) <= rank(active) && at(best, 'weekly') + REBALANCE_LEAD_MS <= mine && at(best, 'weekly') - now <= T.SOON_WEEK_MS
     // Off a low-priority account to a regular one that is clearly more urgent (the margin keeps them from trading places).
     const off = b && weak(active, mineU, true) && !weak(best, b) // a low-priority account (not one to drain) to a regular one
     const leave = off && urgency(b, now) >= LOW_PRIORITY_MARGIN * LOW_PRIORITY_WEIGHT * urgency(mineU, now)
     if (!room || !(sooner || leave)) return { action: 'none', why: 'not out' }
-    if (off) return { action: 'switch', to: best, why, note: `off a low-priority account: this one's week resets in ${fmtHours(b, now)} with ${fmtRoom(b)} left` }
-    return go(best, {}, cand.alone)
+    if (off) return { action: 'switch', to: best, why, optional: true, note: `off a low-priority account: this one's week resets in ${fmtHours(b, now)} with ${fmtRoom(b)} left` }
+    return go(best, { optional: true }, cand.alone)
   }
   if (best) return go(best, {}, cand.alone)
   if (why === 'prefer') return { action: 'none', why: cand.held ? 'the quarantine account is low priority' : 'no quarantine account available' }
@@ -872,7 +878,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
       if (manual) return pre
       state.lastRebalanceCheck = at // a fresh read of the others, at most every 15 min
       const all = await account.accounts.usage({ fresh: true })
-      const d = decideT({ ...base, usage: usageMap(all.accounts, company, at), busy: account.isBusy(), rebalance: true })
+      const d = decideT({ ...base, usage: usageMap(all.accounts, company, at), busy: account.isBusy(), rebalance: true, lastRebalanceAt: state.lastRebalanceAt || 0 })
       return d.action === 'switch' ? autoSwitch(d, u.id, at, info, all) : d
     }
     // Out: check every saved account now (this may refresh inactive ones; never the active one).
@@ -941,7 +947,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     try {
       const out = await account.switchTo({ to: d.to }, await agents(), { auto: true, why })
       failed = Boolean(out.restored) // rolled back: the account did not change
-      if (!failed) { state.lastAutoAt = at; if (info.model && d.why === 'limit') state.lastModelHopAt = at } // the cooldown starts with a switch that worked; retryAt governs failures
+      if (!failed) { state.lastAutoAt = at; if (d.optional) state.lastRebalanceAt = at; if (info.model && d.why === 'limit') state.lastModelHopAt = at } // the cooldown starts with a switch that worked; retryAt governs failures
       state.last = { at, from, to: d.to, ...names, why: d.why, ...(d.note && { note: d.note }), restored: out.restored, respawned: out.results.filter((r) => r.status === 'respawned').length }
       if (!failed && info.limitHit.length && nudge) { // jobs stopped on the limit: tell each to go on, once
         // Not before Claude's credential cache has let go of the old login, or the "continue" can stop on it again.

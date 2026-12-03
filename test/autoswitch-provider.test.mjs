@@ -10,8 +10,8 @@ import { createUsagePause, pauseTargets, resumeTargets, PAUSE_TEXT, RESUME_TEXT 
 
 const NOW = 1_800_000_000_000
 // 972 decisions on a fixed grid, pool not available (the pool rule: pool-gap.test.mjs). 2026-12-03: re-hashed when the
-// pool became a gap filler; the old module gives these same hashes with only NO_TARGET_WHY's wording changed.
-const GOLDEN = '78227c2686990921c01afc08425be8023780f1bca8b5862296853e25566bef4d'
+// pool became a gap filler, then for the stricter optional rebalance (only rebalance switches became 'not out').
+const GOLDEN = 'b8551cb44ddc3a39bb925fa6e39fe85db0ae48092443c112f15c64c501268f91'
 
 function* grid(NOW) {
   const used = [0, 10, 50, 80, 94, 95, 98, 99, 100]
@@ -40,11 +40,11 @@ const hash = (tuning, extra = {}) => {
 // 2026-11-30: Claude's WAIT_RESET_MS went 15 min -> 0 (always switch). The original 972-case golden still holds
 // with the old wait passed as tuning; the new default has its own golden.
 const OLD_WAIT = { WAIT_RESET_MS: 15 * 60e3 }
-const GOLDEN_NO_WAIT = '3d4b1d3a8a24e0f8e0bb0e34a2a3b1cc5a2779acd6034a91d9d7f04da7717437'
+const GOLDEN_NO_WAIT = '27698c8b31bf126e2ee50d725a17197079585675ac54e0cdc65fb6f026b1d5a1'
 // 2026-12-03: the low-priority reserve changed the two goldens above (the grid has a low-priority account). Without one,
 // every decision is still the pre-reserve module's: these two hashes were taken from it.
-const GOLDEN_NO_LOW = 'edfdaffe96006347b464bff0d6c2f9f9112bbe6639a1360de07674bd3ba210f1'
-const GOLDEN_NO_LOW_NO_WAIT = '1c17b5e7f46f3ac5d0711232976edecd8b685cf5e707b965d8c330bce430a8de'
+const GOLDEN_NO_LOW = '319ee0ce6f43766a38a8aa239c129f645f81db89c91dcac2a1b0fc8558a63201'
+const GOLDEN_NO_LOW_NO_WAIT = 'af5a608be9f971d3168a4ff58be2c41fca7f75bdd2f4e0815ec1302b4de6aca8'
 test('decide: with no low-priority account the reserve changes nothing', () => {
   assert.equal(hash(OLD_WAIT, { lowPriority: new Set() }), GOLDEN_NO_LOW)
   assert.equal(hash({}, { lowPriority: new Set() }), GOLDEN_NO_LOW_NO_WAIT)

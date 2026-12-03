@@ -26,7 +26,7 @@ const NOT_OUT = { action: 'none', why: 'not out' }
 
 test('the exported thresholds are the specified numbers', () => {
   assert.equal(REBALANCE_LEAD_MS, 6 * H)
-  assert.equal(REBALANCE_MIN_ROOM, 20, 'the same room any target needs')
+  assert.equal(REBALANCE_MIN_ROOM, 30, 'a big saving only: every switch makes each agent re-read its session')
   assert.equal(REBALANCE_MAX_FIVE, 80)
 })
 
@@ -60,7 +60,7 @@ test('rebalance off or absent: an account that is not out stays put', () => {
 })
 
 test('rebalance: moves to an account whose weekly resets at least 6h earlier', () => {
-  assert.deepEqual(decide(base), { action: 'switch', to: 'B', why: 'rebalance' })
+  assert.deepEqual(decide(base), { action: 'switch', to: 'B', why: 'rebalance', optional: true })
 })
 
 test('out on 5h; B resets 5h sooner but its week is 7 days away; C week resets in 2 days (not within 36 h) -> most weekly room', () => {
@@ -90,7 +90,7 @@ test('rebalance returns to the earlier-expiring account once its 5h window has r
   const cached = u({ used: 100, resetsAt: NOW - 60e3 }, w(30, 1 * DAY)) // read while out; the window reset since
   const stale = decide(withUsage([['B', cached]]))
   assert.deepEqual(stale, NOT_OUT, 'raw cached reading shows B at 100% on 5h: no move')
-  assert.deepEqual(decide(withUsage([['B', fresh(cached, NOW)]])), { action: 'switch', to: 'B', why: 'rebalance' })
+  assert.deepEqual(decide(withUsage([['B', fresh(cached, NOW)]])), { action: 'switch', to: 'B', why: 'rebalance', optional: true })
 })
 
 test('no flip-flop: from the earliest-expiring account there is nothing earlier to move to', () => {
@@ -101,7 +101,7 @@ test('no flip-flop: from the earliest-expiring account there is nothing earlier 
 })
 
 test('lead threshold: 6h earlier moves, just under 6h does not', () => {
-  const act = w(30, 5 * DAY)
+  const act = w(30, 40 * H) // the target then resets within SOON_WEEK_MS
   const at = (lead) => decide({ ...base, activeUsage: u(w(20), act), usage: new Map([['B', u(w(10), { used: 30, resetsAt: act.resetsAt - lead })]]) })
   assert.equal(at(REBALANCE_LEAD_MS).action, 'switch')
   assert.deepEqual(at(REBALANCE_LEAD_MS - 1), NOT_OUT)
@@ -112,7 +112,7 @@ test('active weekly reset unknown while used: no rebalance (an unreadable week i
   assert.deepEqual(d, NOT_OUT)
 })
 
-test('room threshold: 20% weekly left moves, under 20% does not', () => {
+test('room threshold: 30% weekly left moves, under 30% does not', () => {
   const at = (used) => decide(withUsage([['B', u(w(10), w(used, 1 * DAY))]]))
   assert.equal(at(100 - REBALANCE_MIN_ROOM).action, 'switch')
   assert.deepEqual(at(100 - REBALANCE_MIN_ROOM + 0.5), NOT_OUT)
@@ -127,14 +127,14 @@ test('5-hour threshold: under 80 moves, at 80 does not', () => {
 test('an account without 20% room in both windows is not a candidate: the next one that qualifies is', () => {
   const d = decide(withUsage([
     ['B', u(w(90), w(30, 1 * DAY))], // earliest weekly, but only 10% of its 5-hour window left
-    ['C', u(w(10), w(30, 2 * DAY))],
+    ['C', u(w(10), w(30, 30 * H))],
   ]))
-  assert.deepEqual(d, { action: 'switch', to: 'C', why: 'rebalance' })
+  assert.deepEqual(d, { action: 'switch', to: 'C', why: 'rebalance', optional: true })
   assert.deepEqual(decide(withUsage([['B', u(w(90), w(30, 1 * DAY))]])), NOT_OUT)
 })
 
 test('a NO_LIMIT candidate counts as 5-hour room', () => {
-  assert.deepEqual(decide(withUsage([['B', u(NO_LIMIT, w(30, 1 * DAY))]])), { action: 'switch', to: 'B', why: 'rebalance' })
+  assert.deepEqual(decide(withUsage([['B', u(NO_LIMIT, w(30, 1 * DAY))]])), { action: 'switch', to: 'B', why: 'rebalance', optional: true })
   const still = decide(withUsage([['B', u(NO_LIMIT, w(95 - 5 + 1, 1 * DAY))]])) // weekly room 4%: still gated on weekly
   assert.deepEqual(still, NOT_OUT)
 })
@@ -165,11 +165,22 @@ test('when the active account IS out, rebalance does not change the reason', () 
 })
 
 test('rebalance: never away from an account whose week is unreadable (rate-limited or errored)', () => {
-  const usage = new Map([['B', { fiveHour: { used: 5, resetsAt: NOW + 3600e3 }, weekly: { used: 5, resetsAt: NOW + 6.5 * 86400e3 } }]])
+  const usage = new Map([['B', { fiveHour: { used: 5, resetsAt: NOW + 3600e3 }, weekly: { used: 5, resetsAt: NOW + 30 * 3600e3 } }]])
   const args = { enabled: true, active: 'A', saved: ['A', 'B'], usage, limitHit: false, busy: false, lastAutoAt: 0, poolAvailable: true, now: NOW, rebalance: true }
   assert.equal(decide({ ...args, activeUsage: { error: 'Anthropic is rate-limiting usage checks' } }).action, 'none')
   assert.equal(decide({ ...args, activeUsage: { fiveHour: { used: 10, resetsAt: NOW + 3600e3 } } }).action, 'none')
   assert.equal(decide({ ...args, activeUsage: { fiveHour: { used: 10, resetsAt: NOW + 3600e3 }, weekly: { used: 40, resetsAt: null } } }).action, 'none')
   // A week not started yet (nothing used, no reset) really has no deadline.
   assert.equal(decide({ ...args, activeUsage: { fiveHour: { used: 0, resetsAt: null }, weekly: { used: 0, resetsAt: null } } }).why, 'rebalance')
+})
+
+test('optional rebalances: at most one per REBALANCE_GAP_MS, and only to a week resetting within SOON_WEEK_MS', async () => {
+  const { REBALANCE_GAP_MS, SOON_WEEK_MS } = await import('../server/autoswitch.mjs')
+  const args = withUsage([['B', u(w(10), w(30, 1 * DAY))]])
+  assert.equal(decide(args).optional, true)
+  assert.deepEqual(decide({ ...args, lastRebalanceAt: NOW - REBALANCE_GAP_MS + 60e3 }), NOT_OUT)
+  assert.equal(decide({ ...args, lastRebalanceAt: NOW - REBALANCE_GAP_MS - 1 }).to, 'B')
+  assert.deepEqual(decide(withUsage([['B', u(w(10), w(30, SOON_WEEK_MS + 3600e3))]])), NOT_OUT, 'its week is not about to go to waste')
+  // Running out is never held back by the gap.
+  assert.equal(decide({ ...args, rebalance: false, lastRebalanceAt: NOW - 60e3, activeUsage: u(w(100), w(30, 5 * DAY)) }).to, 'B')
 })

@@ -94,17 +94,17 @@ test('rebalance onto a low-priority account: only when its reset is sooner AND i
   const reb = { rebalance: true, activeUsage: u(w(20, 2 * H), w(50, 5 * DAY)) } // A: 50 % in 120 h = 0.42
   // The user's example: L at 80 % with a day left. Its week resets 4 days sooner; 0.83 weighted (in fact drained in full).
   assert.deepEqual(decide(withUsage([['L', u(w(10, 2 * H), w(20, 24 * H))]], reb)),
-    { action: 'switch', to: 'L', why: 'rebalance', note: 'low priority, but its week resets in 24 h with 80% left' })
+    { action: 'switch', to: 'L', why: 'rebalance', optional: true, note: 'low priority, but its week resets in 24 h with 80% left' })
   // Resets 2 days sooner, but 50 % in 3 days = 0.69, weighted 0.17 < 1.25 x 0.42: stays.
   assert.deepEqual(decide(withUsage([['L', u(w(10, 2 * H), w(50, 3 * DAY))]], reb)), { action: 'none', why: 'not out' })
-  assert.equal(decide({ ...withUsage([['L', u(w(10, 2 * H), w(50, 3 * DAY))]], reb), lowPriority: new Set() }).to, 'L', 'a regular one would be taken')
+  assert.equal(decide({ ...withUsage([['L', u(w(10, 2 * H), w(50, 30 * H))]], reb), lowPriority: new Set() }).to, 'L', 'a regular one would be taken (resetting within 36 h)')
 })
 
 test('leaving a low-priority account: rebalance moves to a regular one that is clearly more urgent', () => {
   const onL = { active: 'L', rebalance: true, activeUsage: u(w(20, 2 * H), w(28, 3 * DAY)) } // 60 % above the reserve in 72 h: 0.83, weighted 0.21
   // B resets later (no "sooner" rule) but 50 % in 5 days = 0.42 >= 1.25 x 0.21.
   assert.deepEqual(decide(withUsage([['B', u(w(10, 2 * H), w(50, 5 * DAY))]], onL)),
-    { action: 'switch', to: 'B', why: 'rebalance', note: "off a low-priority account: this one's week resets in 5 days with 50% left" })
+    { action: 'switch', to: 'B', why: 'rebalance', optional: true, note: "off a low-priority account: this one's week resets in 5 days with 50% left" })
   assert.equal(decide({ ...withUsage([['B', u(w(10, 2 * H), w(50, 5 * DAY))]], onL), lowPriority: new Set() }).action, 'none', 'a regular active one stays (unchanged)')
   // Inside the margin: B 0.24 vs 1.25 x 0.21 = 0.26: stays.
   assert.equal(decide(withUsage([['B', u(w(10, 2 * H), w(71, 5 * DAY))]], onL)).action, 'none')
@@ -178,9 +178,14 @@ test('regular-only: the same decisions as before, on the existing fixtures and o
   }
   for (const f of fixtures) {
     const args = { enabled: true, active: 'A', saved: ['A', 'B', 'C', 'D'], limitHit: false, busy: false, lastAutoAt: 0, poolAvailable: false, now: NOW, ...f } // the pool rule: pool-gap.test.mjs
+    // Optional rebalances changed on purpose (2026-12-03, REBALANCE_MIN_ROOM / SOON_WEEK_MS / REBALANCE_GAP_MS): compare the rest.
     const before = decideBefore(args)
-    assert.deepEqual(decide(args), before)
-    assert.deepEqual(decide({ ...args, lowPriority: new Set(['Z']) }), before, 'a low-priority id that is not in play changes nothing')
+    if (before.why === 'rebalance' && before.action === 'switch') continue
+    const now_ = decide(args)
+    if (now_.why === 'rebalance' || (now_.action === 'none' && args.rebalance && before.why === 'not out')) { if (now_.why === 'rebalance') delete now_.optional }
+    assert.deepEqual(now_, before)
+    const z = decide({ ...args, lowPriority: new Set(['Z']) }); delete z.optional
+    assert.deepEqual(z, before, 'a low-priority id that is not in play changes nothing')
   }
 })
 
