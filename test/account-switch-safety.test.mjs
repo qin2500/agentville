@@ -88,10 +88,26 @@ test('a switch restarts an errored agent at once instead of leaving it "restart 
   const t = setup() // the real registry check, on the temp home
   registry(t.home, 'aaaa0001', 'shell')
   jobState(t.home, 'aaaa0001', { state: 'failed', tempo: 'idle', detail: 'API Error: 400 tools: Tool names must be unique.' })
-  registry(t.home, 'aaaa0002', 'shell') // a healthy agent whose turn is waiting on a shell
+  registry(t.home, 'aaaa0002', 'shell') // a healthy agent waiting on a watch-loop shell
   const out = await t.account.switchTo({ to: 'personal' }, t.agents, { auto: true })
-  assert.deepEqual(out.results.map((r) => [r.id, r.status]), [['aaaa0001', 'respawned'], ['aaaa0002', 'waiting']])
-  assert.deepEqual(t.calls, ['aaaa0001'])
+  // A profile change only reaches a job through a restart, and a watch loop rarely ends: both restart now.
+  assert.deepEqual(out.results.map((r) => [r.id, r.status]), [['aaaa0001', 'respawned'], ['aaaa0002', 'respawned']])
+  assert.deepEqual(t.calls, ['aaaa0001', 'aaaa0002'])
+})
+
+test('a profile change treats a session waiting only on a shell as idle; a real turn or a dialog still waits', async () => {
+  const t = setup()
+  registry(t.home, 'aaaa0001', 'shell')
+  jobState(t.home, 'aaaa0001', { state: 'working', tempo: 'idle' })
+  assert.equal(await jobActivity(t.home, 'aaaa0001'), 'busy', 'an account -> account switch still waits for it')
+  assert.equal(await jobActivity(t.home, 'aaaa0001', { shellIdle: true }), 'idle')
+  registry(t.home, 'aaaa0001', 'busy')
+  assert.equal(await jobActivity(t.home, 'aaaa0001', { shellIdle: true }), 'busy', 'mid tool call')
+  registry(t.home, 'aaaa0001', 'needs_user')
+  assert.equal(await jobActivity(t.home, 'aaaa0001', { shellIdle: true }), 'busy', 'in a dialog')
+  jobState(t.home, 'aaaa0001', { state: 'working', tempo: 'active' })
+  registry(t.home, 'aaaa0001', 'shell')
+  assert.equal(await jobActivity(t.home, 'aaaa0001', { shellIdle: true }), 'busy', 'the scheduler says the turn is running')
 })
 
 test('pool -> personal writes explicit Personal routing, so a running agent cannot keep the gateway route', async () => {

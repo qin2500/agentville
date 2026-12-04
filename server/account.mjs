@@ -151,8 +151,10 @@ const IN_DIALOG = new Set(['needs_user', 'blocked', 'needs_trust'])
  * Is job `short` at a turn boundary? 'idle' | 'busy' | 'gone' (no live process, or no job file).
  * Busy when the scheduler says the job is active (`tempo: 'active'`) or a live registry entry for it
  * says busy or is in a dialog; a respawn then would cut a tool call off. Only those fields are read.
+ * `shellIdle`: a session only waiting on a background shell (a watch loop) counts as idle; for a profile change, whose
+ * settings only a restart applies, which such a job would otherwise never get (its shells rarely end).
  */
-export async function jobActivity(home, short) {
+export async function jobActivity(home, short, { shellIdle = false } = {}) {
   let state
   try { state = JSON.parse(await fsp.readFile(path.join(home, 'jobs', short, 'state.json'), 'utf8')) } catch { return 'gone' }
   const ids = new Set([state?.sessionId, state?.resumeSessionId].filter(Boolean))
@@ -172,7 +174,7 @@ export async function jobActivity(home, short) {
     if (!s?.pid || (s.jobId !== short && !ids.has(s.sessionId))) continue
     try { process.kill(s.pid, 0) } catch (e) { if (e.code !== 'EPERM') continue }
     live = true
-    if (stopped ? IN_DIALOG.has(s.status) : NOT_IDLE.has(s.status)) busy = true
+    if (stopped ? IN_DIALOG.has(s.status) : (shellIdle && s.status === 'shell' ? false : NOT_IDLE.has(s.status))) busy = true
   }
   if (!live) return 'gone'
   return busy ? 'busy' : 'idle'
@@ -262,7 +264,7 @@ export function createAccount({
     dataDir, claudeHome, exclusive, onReading,
     poolState: async () => ({ active: profileOf(await readSettings()) === 'pool', available: fs.existsSync(stashFile) }),
   })
-  const jobState = activity || ((short) => jobActivity(claudeHome(), short))
+  const jobState = activity || ((short, opts) => jobActivity(claudeHome(), short, opts))
   const compactor = injectedCompactor === undefined ? createSwitchCompact({ dataDir, claudeHome }) : injectedCompactor
 
   async function readSettings() {
@@ -371,7 +373,7 @@ export function createAccount({
       plan,
       confirm,
       // Jobs a switch is still waiting on to reach a turn boundary, or gave up on (restart by hand).
-      restarts: [...restartQueue.values()].map((q) => ({ id: q.short, status: 'waiting' })).concat(pendingRestarts),
+      restarts: [...restartQueue.values()].filter((q) => !q.reported).map((q) => ({ id: q.short, status: 'waiting' })).concat(pendingRestarts),
     }
   }
 
@@ -691,12 +693,21 @@ export function createAccount({
       // Taken off the queue, or queued again by a later switch: that switch decides it.
       if (restartQueue.get(q.short) !== q) continue
       // A permission-mode switch is restarting this job itself: treat it as busy until that is done.
-      const st = permBusyJob(q.short) ? 'busy' : await jobState(q.short)
+      const st = permBusyJob(q.short) ? 'busy' : await jobState(q.short, q.profile ? { shellIdle: true } : undefined)
       // The check takes time: a switch may have begun, or this job been restarted or re-queued, meanwhile.
       if (!inSwitch && (busy || gen !== generation)) break
       if (restartQueue.get(q.short) !== q) continue
       if (st === 'busy') {
         if (clock() < q.deadline) continue
+        if (q.profile) { // still on the old profile: keep trying at each turn boundary, shown as pending meanwhile
+          if (!q.reported) {
+            q.reported = true
+            const r = { id: q.short, status: 'pending', detail: `Still busy after ${Math.round(idleMs() / 60_000)} min: restarts as soon as its turn ends` }
+            pendingRestarts = pendingRestarts.filter((p) => p.id !== q.short).concat(r)
+            out.push(r)
+          }
+          continue
+        }
         restartQueue.delete(q.short)
         const r = { id: q.short, status: 'pending', detail: `Still busy after ${Math.round(idleMs() / 60_000)} min: restart pending, restart it when it finishes` }
         pendingRestarts = pendingRestarts.filter((p) => p.id !== q.short).concat(r)
@@ -704,6 +715,7 @@ export function createAccount({
         continue
       }
       restartQueue.delete(q.short)
+      if (q.reported) pendingRestarts = pendingRestarts.filter((p) => p.id !== q.short)
       if (st === 'gone') { out.push({ id: q.short, status: 'skipped', detail: 'No longer running: it picks the new settings up when it next starts' }); continue }
       out.push(await respawn(bin, q.short))
     }
@@ -954,7 +966,9 @@ export function createAccount({
       const restartIds = new Set((toProfile !== from ? jobs.map((j) => j.short) : jobs.filter((j) => changedJobs.includes(j.short)).map((j) => j.short))
         .filter((id) => !restartedHere.has(id))) // restarted already, after the settings were written
       pendingRestarts = pendingRestarts.filter((p) => !restartIds.has(p.id))
-      for (const id of restartIds) restartQueue.set(id, { short: id, deadline: clock() + idleMs() })
+      // A profile change (to or from the pool) only reaches a job through a restart: such a job is never given up on.
+      const profileChange = toProfile !== from
+      for (const id of restartIds) restartQueue.set(id, { short: id, deadline: clock() + idleMs(), ...(profileChange && { profile: true }) })
       const first = await restartPass(bin, { inSwitch: true })
       const byId = new Map(first.map((r) => [r.id, r]))
       for (const c of compacted) if (restartedHere.has(c.id)) byId.set(c.id, { id: c.id, status: 'respawned', detail: 'Restarted on a compacted copy of its session' })

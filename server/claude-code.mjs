@@ -304,6 +304,7 @@ async function liveSessions() {
       // 'interactive' (a terminal) or 'bg' (a background job), and when it last started or changed status.
       kind: typeof s.kind === 'string' ? s.kind : '',
       activeAt: Math.max(stamp(s.statusUpdatedAt), stamp(s.startedAt)),
+      startedAt: stamp(s.startedAt), // when this process started (a respawn rewrites the job's state within seconds)
     }
     // Two entries for one conversation: the most recently active one is the one that counts.
     const set = () => { if (!(live.get(s.sessionId)?.activeAt > entry.activeAt)) live.set(s.sessionId, entry) }
@@ -690,6 +691,8 @@ export async function scan(now = Date.now()) {
       // Server-private (not in the API): when the scheduler last recorded the harness's limit message (0 = none).
       limitStopAt: isHarnessLimit(j.detail) ? updatedAt : 0,
       limitDetail: isHarnessLimit(j.detail) ? j.detail.trim().slice(0, 120) : '',
+      // Server-private (not in the API): when the live process started (0 = unknown or not live).
+      liveSince: liveEntry?.startedAt || 0,
       // Server-private (not in the API): where a fleet message would go and where its receipt shows.
       inbox: liveEntry?.inbox || null,
       transcriptFile: current?.file || null,

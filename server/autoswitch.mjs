@@ -290,6 +290,8 @@ export function parkTarget({ active, saved, usage, company = new Set(), onWork =
  * Until 2026-12-03 the pool was never chosen automatically (pool switches broke sessions on 2026-11-18).
  */
 export const AUTO_POOL = true
+/** A limit stop this soon after a process start is the respawn carrying the old stop forward (poolStop). */
+export const RESTART_SETTLE_MS = 60_000
 export const POOL_RETRY_MS = 30 * 60e3
 export const POOL_NOTE = 'pool: every account is out; it is left as soon as one has room'
 export const OFF_POOL_NOTE = 'off the shared pool: an account has room again'
@@ -925,9 +927,22 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     }
     if (d.why !== 'on the pool: no account has room yet') return d
     const since = await account.lastChangeAt()
-    const stops = (await agents()).filter((a) => a.live && a.bucket !== 'resting' && (a.limitStopAt || 0) > since)
+    const stops = (await agents()).filter((a) => a.live && a.bucket !== 'resting' && poolStop(a, since))
     if (!stops.length) return d
     return { ...d, blocked: { why: 'all accounts low', until: blockedUntil({ ...base, active: null, usage }), account: 'pool', accounts: saved.length } }
+  }
+
+  /**
+   * Did agent `a` stop on the limit while running on the pool (switched to at `since`)? Its process must have started
+   * after the switch (an agent not yet restarted still runs on the old login, so its stops say nothing about the pool),
+   * and the stop must come after the restart settled: a respawn rewrites the job's state, carrying the old limit
+   * message forward with a fresh time. An agent whose start time is unknown counts on its stop time alone.
+   */
+  const poolStop = (a, since) => {
+    const at = a.limitStopAt || 0
+    if (at <= since) return false
+    const started = a.liveSince || 0
+    return !started || (started > since && at > started + RESTART_SETTLE_MS)
   }
 
   /** Audit reason for the switch: 'projected' | 'out' | 'limit' | 'rebalance' (the 10 s network rule: 'quarantine' | 'prefer'). */

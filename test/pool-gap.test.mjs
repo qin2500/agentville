@@ -159,7 +159,7 @@ test('on the pool with nothing to go to: stay, and say why', () => {
 })
 
 // ---- the sampler, with a fake account and clock ----
-function rig({ active, profile = 'personal', reading, usage, list, poolAvailable = true, switchFails = false }) {
+function rig({ active, profile = 'personal', reading, usage, list, poolAvailable = true, switchFails = false, agents = [] }) {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'village-auto-pool-'))
   const env = { active, profile, reading, usage, changeAt: NOW - 3 * H, switchFails, at: NOW }
   fs.writeFileSync(path.join(dataDir, 'account-log.jsonl'), JSON.stringify({ at: NOW - 3 * H, action: 'switch', auto: true, to: active, restored: false }) + '\n')
@@ -184,7 +184,8 @@ function rig({ active, profile = 'personal', reading, usage, list, poolAvailable
       cachedUsage: () => env.usage,
     },
   }
-  const sampler = createSampler({ dataDir, account, network: null, agents: async () => [], now: () => env.at })
+  env.agents = agents
+  const sampler = createSampler({ dataDir, account, network: null, agents: async () => env.agents, now: () => env.at })
   return { sampler, env, calls, done: () => fs.rmSync(dataDir, { recursive: true, force: true }) }
 }
 const LIST = [{ id: 'A', label: 'a', orgKind: 'personal' }, { id: 'B', label: 'b', orgKind: 'personal' }, { id: 'L', label: 'l', orgKind: 'personal', lowPriority: true }]
@@ -206,6 +207,25 @@ test('sampler: on the pool with nothing roomy: no switch', async () => {
   try {
     await r.sampler.tick()
     assert.equal(r.calls.length, 0)
+  } finally { r.done() }
+})
+
+test('sampler: on the pool, only limit stops from agents already running on it mean the pool is out', async () => {
+  const since = NOW - 3 * H // rig: the pool came on then
+  const stop = (id, limitStopAt, liveSince) => ({ id, live: true, bucket: 'stalled', limitStopAt, liveSince })
+  const r = rig({ active: 'pool', profile: 'pool', list: LIST, usage: new Map([['A', OUT], ['B', OUT], ['L', LOW_OUT]]), agents: [
+    stop('old-login', since + 10 * MIN, since - H), // never restarted: still on the old login
+    stop('carried', since + 20 * MIN + 2000, since + 20 * MIN), // a respawn carrying its old limit message forward
+  ] })
+  try {
+    await r.sampler.tick()
+    assert.equal((await r.sampler.info()).blocked, null, 'neither says anything about the pool')
+    r.env.agents = [...r.env.agents, stop('on-pool', since + 30 * MIN, since + 20 * MIN)] // restarted, then stopped again
+    await r.sampler.tick()
+    assert.ok((await r.sampler.info()).blocked, 'a stop on the pool itself: blocked')
+    r.env.agents = [stop('unknown-start', since + 10 * MIN, 0)]
+    await r.sampler.tick()
+    assert.ok((await r.sampler.info()).blocked, 'no start time known: the stop time alone counts, as before')
   } finally { r.done() }
 })
 
