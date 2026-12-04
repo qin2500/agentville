@@ -40,6 +40,7 @@ import { createSampler, OUT_AT } from './autoswitch.mjs'
 import { createSubLimitNudger } from './sub-limit.mjs'
 import { createUsagePause, RESUME_TEXT } from './usage-pause.mjs'
 import { createLimitResume } from './limit-resume.mjs'
+import { createSwitchCompact } from './switch-compact.mjs'
 import { createFolderPicker } from './pick-folder.mjs'
 import { createResearch } from './research.mjs'
 import { createNetwork } from './network.mjs'
@@ -176,7 +177,10 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
   const account = createAccount({ dataDir, claudeHome: claude.home, onReading: research.usage, network,
     // Switches refuse while a permission-mode switch runs; permSwitch is built just below, so ask it lazily.
     permBusy: () => typeof permSwitch?.isBusy === 'function' && permSwitch.isBusy(),
-    permBusyJob: (short) => typeof permSwitch?.busyJob === 'function' && permSwitch.busyJob() === short })
+    permBusyJob: (short) => typeof permSwitch?.busyJob === 'function' && permSwitch.busyJob() === short,
+    // Large idle agents move onto a compacted session at an account switch (switch-compact.mjs); never one in a handoff.
+    compactor: createSwitchCompact({ dataDir, claudeHome: claude.home, selfId: selfId(),
+      log: (entry) => logFleet(entry), skip: (id) => Boolean(handoffs?.inFlight(id)) }) })
   // One background job to bypass-permissions mode, on the user's click (permmode.mjs).
   const permSwitch = createPermSwitch({ dataDir, claudeHome: claude.home, busy: () => account.isBusy() })
   // Token spend is read when the page asks (every few seconds while it is open) and with each usage sample.
@@ -187,7 +191,7 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
     // The scan's agents plus, privately, when each job's scheduler record last said the harness limit (claude-code.mjs).
     agents: async () => agentsOf('claude'),
     // A stale-login nudge skips agents in a non-terminal handoff (§3.6).
-    nudge: (ids) => nudgeAgents(ids.filter((id) => !handoffs?.inFlight(id))), holding: () => usagePause.holding() })
+    nudge: (ids, opts) => nudgeAgents(ids.filter((id) => !handoffs?.inFlight(id)), opts), holding: () => usagePause.holding() })
   // ---- providers (docs/providers-design.md §2, §3, §5) ----
   const providerSettings = createProviderSettings({ dataDir }) // get() is synchronous
   const launches = createLaunches({ dataDir })
@@ -474,16 +478,19 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
    * stopped on the limit, once each. Same delivery as /api/fleet/send, with the same checks; a job whose
    * session isn't reachable yet (respawning) gets one retry after a few seconds. Returns the delivered ids.
    */
-  async function nudgeAgents(ids) {
+  async function nudgeAgents(ids, { restarted = [] } = {}) {
     if (usagePause.holding() || sendingBlocked() || dryRun()) return []
     const sent = new Set()
+    // Restarted on a compacted session by the switch (switch-compact.mjs): waiting for a prompt even when the
+    // restart cleared the scheduler's limit stop.
+    const fresh = new Set(restarted)
     for (let attempt = 0; attempt < 2; attempt++) {
       if (attempt) await new Promise((r) => setTimeout(r, 5000))
       cached = null
       const snap = await snapshot()
       for (const id of ids) {
         if (sent.has(id)) continue
-        if (!limitStops.get(id)) continue // resumed since: its limit stop is gone from the fresh scan
+        if (!limitStops.get(id) && !fresh.has(id)) continue // resumed since: its limit stop is gone from the fresh scan
         const a = snap.agents.find((x) => x.id === id)
         const inbox = inboxes.get(id)
         if (!a?.live || !inbox || inboxProblem(inbox)) continue
@@ -932,6 +939,11 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
       if (url.pathname === '/api/sub-limit' && req.method === 'POST') {
         if (!/^application\/json\b/.test(req.headers['content-type'] || '')) return send(res, 415, { error: 'Expected application/json' })
         return send(res, 200, await subLimit.setEnabled((await readBody(req))?.enabled))
+      }
+      if (url.pathname === '/api/switch-compact' && req.method === 'GET') return send(res, 200, await account.compactor.info())
+      if (url.pathname === '/api/switch-compact' && req.method === 'POST') {
+        if (!/^application\/json\b/.test(req.headers['content-type'] || '')) return send(res, 415, { error: 'Expected application/json' })
+        return send(res, 200, await account.compactor.setEnabled((await readBody(req))?.enabled))
       }
       if (url.pathname === '/api/autoswitch' && req.method === 'POST') {
         if (!/^application\/json\b/.test(req.headers['content-type'] || '')) return send(res, 415, { error: 'Expected application/json' })

@@ -23,6 +23,7 @@ Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (data flow, bucket rules) and
 | `server/claude-code.mjs`, `server/codex.mjs` | Harness adapters: files on disk become per-agent facts. |
 | `server/classify.mjs` | Pure: facts to buckets, reasons, boss/lead/sub tree. |
 | `server/accounts.mjs`, `account.mjs`, `autoswitch.mjs` | Claude account switcher. |
+| `server/switch-compact.mjs` | At an account switch, moves large idle background jobs onto a masked `recompact` copy of their session (no model call), so the new account re-reads less. `GET/POST /api/switch-compact` turns it off. |
 | `server/permmode.mjs` | Switches one Claude Code background job to bypass-permissions mode on an explicit click (backs up and rewrites its respawn flags). |
 | `server/prpoll.mjs` | Live PR state (open, merged, checks) from one batched `gh` GraphQL query per interval; overrides the PR cache. |
 | `server/tasks.mjs`, `loops.mjs` | `tasks.json` (follow-up Tasks list) and `loops.json` (seen, done and snooze times per agent for the "For you" strip). |

@@ -34,6 +34,7 @@ import { createAccounts, writeAtomic } from './accounts.mjs'
 import { uuidOf } from './account-seat.mjs'
 // A namespace import: `companyBlock` is looked up when it is used (see companyGuard below).
 import * as autoswitchRules from './autoswitch.mjs'
+import { createSwitchCompact } from './switch-compact.mjs'
 
 /** Settings env keys that make up the pool profile. */
 export const POOL_KEYS = [
@@ -232,12 +233,15 @@ function plainWhy(why) {
  * Tests may inject `accounts` (a fake of createAccounts()), `run`, `bin`, `blocked`, `activity`
  * (short -> 'idle' | 'busy' | 'gone'), `now`, `sleep`, `idleMs`, `everyMs` and `companyBlock`
  * (autoswitch.mjs's `companyBlock(reading, now, { active })`: null = a company seat is usable).
+ * `compactor`: createSwitchCompact() (switch-compact.mjs), or null for none; by default one on `dataDir` and
+ * `claudeHome` (it finds nothing to do without a recompact binary under the Claude home).
  */
 export function createAccount({
   dataDir, claudeHome, onReading, network,
   accounts: injectedAccounts, run: runCmd = run, bin: findBin = claudeBin, blocked: isBlocked = switchingBlocked,
   activity, now: clock = Date.now, sleep: nap = sleep, idleMs = idleMaxMs, everyMs = pollMs,
   permBusy = () => false, permBusyJob = () => false, companyBlock = defaultCompanyBlock,
+  compactor: injectedCompactor,
 }) {
   const stashFile = path.join(dataDir, 'pool-profile.json')
   const backupRoot = path.join(dataDir, 'account-backups')
@@ -259,6 +263,7 @@ export function createAccount({
     poolState: async () => ({ active: profileOf(await readSettings()) === 'pool', available: fs.existsSync(stashFile) }),
   })
   const jobState = activity || ((short) => jobActivity(claudeHome(), short))
+  const compactor = injectedCompactor === undefined ? createSwitchCompact({ dataDir, claudeHome }) : injectedCompactor
 
   async function readSettings() {
     const text = await fsp.readFile(settingsFile(), 'utf8').catch(() => '{}\n')
@@ -935,22 +940,35 @@ export function createAccount({
         }
       }
 
+      // A new login (another saved account): its organization can't use the old prompt cache, so each large idle agent is
+      // first moved onto a compacted copy of its session (switch-compact.mjs). Bounded in time; never fails the switch.
+      const gen = generation
+      const compacted = toAccount && compactor ? await compactor.compact({
+        jobs, agents, switchAt: clock(), stop: () => gen !== generation,
+        activity: async (short) => (permBusyJob(short) ? 'busy' : jobState(short)),
+        respawn: (short) => respawn(bin, short),
+      }).catch(() => []) : []
+      const restartedHere = new Set(compacted.filter((c) => c.status === 'compacted' || c.status === 'unconfirmed').map((c) => c.id))
       // Routing hot-reloads, but remaining model/provider launch state may require an idle
       // restart on a profile change. Account -> account restarts only jobs with changed settings.
-      const restartIds = new Set(toProfile !== from ? jobs.map((j) => j.short) : jobs.filter((j) => changedJobs.includes(j.short)).map((j) => j.short))
+      const restartIds = new Set((toProfile !== from ? jobs.map((j) => j.short) : jobs.filter((j) => changedJobs.includes(j.short)).map((j) => j.short))
+        .filter((id) => !restartedHere.has(id))) // restarted already, after the settings were written
       pendingRestarts = pendingRestarts.filter((p) => !restartIds.has(p.id))
       for (const id of restartIds) restartQueue.set(id, { short: id, deadline: clock() + idleMs() })
       const first = await restartPass(bin, { inSwitch: true })
       const byId = new Map(first.map((r) => [r.id, r]))
+      for (const c of compacted) if (restartedHere.has(c.id)) byId.set(c.id, { id: c.id, status: 'respawned', detail: 'Restarted on a compacted copy of its session' })
       const results = jobs.map((j) => byId.get(j.short)
         || (restartQueue.has(j.short) ? { id: j.short, status: 'waiting', detail: `Busy: restarts at its next turn boundary (up to ${Math.round(idleMs() / 60_000)} min)` }
           : { id: j.short, status: 'unchanged', detail: 'Not restarted: it uses the new login on its next request' }))
-      await audit({ action: 'switch', from, to: toProfile, account: toAccount, ...meta, ...verified, restored: false, results })
+      const compaction = compacted.map(({ id, agentId, status, before, after }) => ({ id, agentId, status, before, ...(after != null && { after }) }))
+      await audit({ action: 'switch', from, to: toProfile, account: toAccount, ...meta, ...verified, restored: false, results, ...(compaction.length && { compaction }) })
       lastAgents = agents
-      lastSwitch = { at: clock(), kind: toProfile === from ? 'account' : 'profile', target: expected, respawned: new Set(), drift: null }
+      // A job restarted on its compacted copy is a new process on the new login: never a stale-login restart.
+      lastSwitch = { at: clock(), kind: toProfile === from ? 'account' : 'profile', target: expected, respawned: new Set(restartedHere), drift: null }
       busy = false
       drain(bin)
-      return { to: body.to, restored: false, results, sessions, ...verified }
+      return { to: body.to, restored: false, results, sessions, ...verified, compaction }
     } finally { busy = false }
   }
 
@@ -993,5 +1011,5 @@ export function createAccount({
     } finally { busy = false }
   }
 
-  return { status, switchTo, undo, settled, respawnStale, noteDrift, accounts, isBusy: () => busy, lastChangeAt, poolAvailable: () => fs.existsSync(stashFile), profile: async () => profileOf(await readSettings()) }
+  return { status, switchTo, undo, settled, respawnStale, noteDrift, accounts, compactor, isBusy: () => busy, lastChangeAt, poolAvailable: () => fs.existsSync(stashFile), profile: async () => profileOf(await readSettings()) }
 }

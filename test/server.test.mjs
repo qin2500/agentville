@@ -80,6 +80,20 @@ test('static paths cannot escape web/dist', async () => {
   assert.equal((await raw('POST', '/', { host: `127.0.0.1:${port}` })).status, 405)
 })
 
+test('GET/POST /api/switch-compact: on by default, the toggle persists, JSON only', async () => {
+  const get = async () => (await fetch(`${base}/api/switch-compact`)).json()
+  const before = await get()
+  assert.equal(before.enabled, true)
+  assert.ok(Array.isArray(before.history))
+  const post = (body, type = 'application/json') => fetch(`${base}/api/switch-compact`, { method: 'POST', headers: { 'content-type': type, origin: base }, body })
+  assert.equal((await post('{"enabled":false}', 'text/plain')).status, 415)
+  assert.equal((await post('{"enabled":"no"}')).status, 400)
+  assert.deepEqual(await (await post('{"enabled":false}')).json(), { enabled: false })
+  assert.equal((await get()).enabled, false)
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dataDir, 'switch-compact.json'), 'utf8')).enabled, false)
+  await post('{"enabled":true}')
+})
+
 test('PATCH refuses self-parents, cycles and prototype keys', async () => {
   const patch = (id, body) => fetch(`${base}/api/overrides/${encodeURIComponent(id)}`, {
     method: 'PATCH', headers: { 'content-type': 'application/json', origin: base }, body: JSON.stringify(body) })

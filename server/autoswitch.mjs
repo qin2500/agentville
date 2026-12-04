@@ -510,7 +510,8 @@ export function blockedUntil({ active, activeUsage, saved, usage, now, onWork = 
 }
 
 /**
- * `account`: createAccount(); `agents()`: the current scan's agents; `nudge(ids)`: send "continue" to those jobs (serve.mjs);
+ * `account`: createAccount(); `agents()`: the current scan's agents; `nudge(ids, { restarted })`: send "continue" to those jobs (serve.mjs;
+ * `restarted`: agent ids just restarted on a compacted session, nudged even if their limit stop is no longer recorded);
  * `holding()`: true while the fleet is paused for usage (usage-pause.mjs): no "continue" nudge and no stale-login respawn then.
  */
 export function createSampler({ dataDir, provider = 'claude', file: fileName = 'autoswitch.json', tuning = {}, account, agents, network, nudge = null, holding = () => false, now = Date.now, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) }) {
@@ -948,12 +949,16 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
       const out = await account.switchTo({ to: d.to }, await agents(), { auto: true, why })
       failed = Boolean(out.restored) // rolled back: the account did not change
       if (!failed) { state.lastAutoAt = at; if (d.optional) state.lastRebalanceAt = at; if (info.model && d.why === 'limit') state.lastModelHopAt = at } // the cooldown starts with a switch that worked; retryAt governs failures
-      state.last = { at, from, to: d.to, ...names, why: d.why, ...(d.note && { note: d.note }), restored: out.restored, respawned: out.results.filter((r) => r.status === 'respawned').length }
+      const compacted = (out.compaction || []).filter((c) => c.status === 'compacted').length
+      state.last = { at, from, to: d.to, ...names, why: d.why, ...(d.note && { note: d.note }), restored: out.restored, respawned: out.results.filter((r) => r.status === 'respawned').length, ...(compacted && { compacted }) }
       if (!failed && info.limitHit.length && nudge) { // jobs stopped on the limit: tell each to go on, once
         // Not before Claude's credential cache has let go of the old login, or the "continue" can stop on it again.
         const wait = at + NUDGE_AFTER_SWITCH_MS - now()
         if (wait > 0) await sleep(wait)
-        try { state.last.nudged = (await nudge([...new Set(info.limitHit)])).length } catch { state.last.nudged = 0 }
+        // A job moved onto a compacted copy of its session was restarted: it waits for a prompt, and its scheduler
+        // record may no longer show the limit stop, so it is named for the nudge (switch-compact.mjs).
+        const restarted = (out.compaction || []).filter((c) => c.status === 'compacted' || c.status === 'unconfirmed').map((c) => c.agentId).filter(Boolean)
+        try { state.last.nudged = (await nudge([...new Set(info.limitHit)], { restarted })).length } catch { state.last.nudged = 0 }
       }
     } catch (e) {
       failed = true
