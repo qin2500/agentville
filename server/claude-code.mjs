@@ -689,8 +689,10 @@ export async function scan(now = Date.now()) {
       fork: current ? { sid: current.sid, cwd: meta.cwd || f?.cwd || j.cwd || null } : null,
       neverStarted: neverRan,
       // Server-private (not in the API): when the scheduler last recorded the harness's limit message (0 = none).
-      limitStopAt: isHarnessLimit(j.detail) ? updatedAt : 0,
-      limitDetail: isHarnessLimit(j.detail) ? j.detail.trim().slice(0, 120) : '',
+      // A turn running now (`tempo: 'active'`) is not stopped: the scheduler keeps the last limit message as its
+      // detail, with a fresh time, until that turn ends (after a restart or a "continue" on another login).
+      limitStopAt: isHarnessLimit(j.detail) && j.tempo !== 'active' ? updatedAt : 0,
+      limitDetail: isHarnessLimit(j.detail) && j.tempo !== 'active' ? j.detail.trim().slice(0, 120) : '',
       // Server-private (not in the API): when the live process started (0 = unknown or not live).
       liveSince: liveEntry?.startedAt || 0,
       // Server-private (not in the API): where a fleet message would go and where its receipt shows.
