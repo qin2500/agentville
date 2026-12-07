@@ -54,7 +54,7 @@ for (const stream of [process.stdout, process.stderr]) stream.on('error', () => 
 const report = (what) => (e) => { try { console.error(`Agentville kept running after ${what}:`, e) } catch { /* disk full */ } }
 process.on('uncaughtException', report('an uncaught error'))
 process.on('unhandledRejection', report('an unhandled rejection'))
-const server = createServer({ dataDir: resolveDataDir(), staleOk: true })
+const server = createServer({ dataDir: resolveDataDir(), staleOk: true, installBundledSkills: true })
 // On the way out: get off a company seat (nothing watches it while the server is down), then hang up the built-in
 // terminals (for `claude attach`, that only detaches).
 for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.once(sig, async () => { await server.beforeExit?.().catch(() => {}); await server.terms.closeAll(); process.exit(0) })

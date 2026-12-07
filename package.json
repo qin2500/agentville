@@ -10,7 +10,7 @@
   "engines": { "node": ">=22.13" },
   "bin": { "agentville": "server/cli.mjs" },
   "imports": { "#agentville/mod": "./web/src/engine/mod/public.js" },
-  "files": ["server", "web/dist", "LICENSE", "NOTICE", "README.md"],
+  "files": ["server", "skills", "web/dist", "LICENSE", "NOTICE", "README.md"],
   "scripts": {
     "setup": "bash ./setup.sh",
     "start": "node server/cli.mjs",

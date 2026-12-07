@@ -21,6 +21,7 @@ Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (data flow, bucket rules) and
 | `server/cli.mjs` | `npm start` entry point. |
 | `server/serve.mjs` | HTTP routes, snapshot cache (`GET /api/agents`), what Open/Terminal may run. |
 | `server/claude-code.mjs`, `server/codex.mjs` | Harness adapters: files on disk become per-agent facts. |
+| `skills/`, `server/skills.mjs` | Official Claude Code skills (`skills/<name>/SKILL.md` plus files), installed at startup into `<claude home>/skills/<name>/` with an ownership marker; user-edited or foreign folders are never overwritten. `GET /api/skills`. |
 | `server/classify.mjs` | Pure: facts to buckets, reasons, boss/lead/sub tree. |
 | `server/accounts.mjs`, `account.mjs`, `autoswitch.mjs` | Claude account switcher. |
 | `server/switch-compact.mjs` | At an account switch, moves large idle background jobs onto a masked `recompact` copy of their session (no model call), so the new account re-reads less. `GET/POST /api/switch-compact` turns it off. |

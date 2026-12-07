@@ -33,6 +33,7 @@ import { createRestore, restoreBlocked, MESSAGE as RESTORE_MESSAGE } from './res
 import { accountsBlocked } from './accounts.mjs'
 import { createSpend } from './spend.mjs'
 import { createArtifacts } from './artifacts.mjs'
+import { installSkills, summarizeSkills } from './skills.mjs'
 import { buildModels, readDefaults } from './models.mjs'
 import { geminiModelFacts } from './gemini/models.mjs'
 import { agyDir as agyDirOf, defaultHome as agyHome } from './gemini/scan.mjs'
@@ -120,7 +121,7 @@ export async function openCommand(a) {
 
 export { defaultDataDir }
 
-export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWaitMs, update = {}, staleOk = false } = {}) {
+export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWaitMs, update = {}, staleOk = false, installBundledSkills = false } = {}) {
   const store = createStore(dataDir)
   const worldPlan = worldPlanRoute(createWorldPlan(dataDir)) // D5: GET/PUT /api/world-plan
   const loops = createLoops(dataDir)
@@ -187,6 +188,14 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
   const spend = createSpend({ dataDir, claudeHome: claude.home, codexHome: codex.home, research })
   const artifacts = createArtifacts({ claudeHome: claude.home, dataDir, log: logSafely })
   let artifactsScanAt = 0
+  // Official skills go into the user-level skills folder once at startup. Best effort: never blocks or crashes the server.
+  let skillResults = []
+  // Opt-in (server/cli.mjs passes it) so servers started by tests never write into the real home.
+  if (installBundledSkills) {
+    installSkills({ claudeHome: claude.home(), sourceDir: path.join(ROOT, 'skills'), dataDir, log: logSafely })
+      .then((r) => { skillResults = r; console.log(summarizeSkills(r)) })
+      .catch(logSafely)
+  }
   const sampler = createSampler({ dataDir, account, network,
     // The scan's agents plus, privately, when each job's scheduler record last said the harness limit (claude-code.mjs).
     agents: async () => agentsOf('claude'),
@@ -906,6 +915,7 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
         if (req.method === 'PATCH' && !what.includes('/') && what !== 'capture') return send(res, 200, await accounts.rename(what, body))
         if (req.method === 'DELETE' && !what.includes('/') && what !== 'capture') return send(res, 200, await accounts.remove(what))
       }
+      if (url.pathname === '/api/skills' && req.method === 'GET') return send(res, 200, { skills: skillResults })
       if (url.pathname === '/api/artifacts' && req.method === 'GET') {
         if (Date.now() - artifactsScanAt >= 15_000) {
           artifactsScanAt = Date.now()
