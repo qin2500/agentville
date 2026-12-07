@@ -1,6 +1,6 @@
 ---
 name: research
-description: Research a topic or question with a fleet of sub-agents, then return a cited, verified report. The lead plans, spawns parallel searchers with self-contained briefs, audits coverage, has separate agents check every key claim against its source, and writes one report. Scales from one agent for a simple fact to about a dozen for a hard question. Use when the user runs /research or asks for researched, sourced answers across many sources; not for a single quick lookup.
+description: Research a topic or question with a fleet of sub-agents, then return a cited, verified report. Any agent may start this on its own, without being asked: use it whenever your task depends on facts you would otherwise guess or recall from memory and that need several sources — comparing tools or libraries, checking current versions, prices, APIs or policies, surveying approaches before a design decision, or confirming a claim before acting on it. Also when the user runs /research or asks for sourced answers. Scales from one agent for a simple fact to about a dozen for a hard question; pick the smallest tier that fits. Not for a lookup one search answers, and not for facts already in the repo.
 argument-hint: "<topic or question> [--depth quick|standard|deep] | resume <slug>"
 effort: high
 ---
@@ -10,6 +10,8 @@ effort: high
 An official Agentville skill, installed for every Claude Code agent on this machine. The rules come from published deep-research systems: Anthropic's multi-agent research system, LangChain open_deep_research, STORM, and others. They also draw on citation-accuracy studies such as DeepResearch Bench, DeepTRACE and LiveResearchBench. Sources are in `${CLAUDE_SKILL_DIR}/references/basis.md`.
 
 Request: $ARGUMENTS
+
+**Started on your own?** That is expected: any agent may run this skill mid-task when it needs sourced facts. Keep it proportionate: prefer `quick` or `standard`, answer only what your task needs, say in one line that you are researching and why, then go back to your task with the report path. Use `deep` only when the user asked for it or the decision is high-stakes. If you are already a sub-agent of a /research run, do not start another one.
 
 You are the **lead**. You plan, brief, track, verify and write. Workers search and read. You never hand the final writing to anyone else.
 
