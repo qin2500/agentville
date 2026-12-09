@@ -391,7 +391,7 @@ export function createAccounts({ dataDir, claudeHome, exclusive, poolState, onRe
     await ensureDir()
     await writeAtomic(slotFile(id), slotText(oauth), 0o600)
   }
-  const publicOf = (a, liveId, pool) => ({ id: a.id, label: a.label, email: a.email, subscriptionType: a.subscriptionType || null, orgKind: a.orgKind || null, orgName: a.orgName || null, quarantine: a.quarantine === true, lowPriority: a.lowPriority === true, active: !pool && a.id === liveId, signedIn: a.id === liveId })
+  const publicOf = (a, liveId, pool) => ({ id: a.id, label: a.label, email: a.email, subscriptionType: a.subscriptionType || null, orgKind: a.orgKind || null, orgName: a.orgName || null, quarantine: a.quarantine === true, lowPriority: a.lowPriority === true, weeklyReserve: a.weeklyReserve || 0, active: !pool && a.id === liveId, signedIn: a.id === liveId })
   const cleanLabel = (label) => {
     if (label == null || label === '') return ''
     if (typeof label !== 'string' || label.trim().length > 60 || /[\u0000-\u001f\u007f]/.test(label)) throw fail(400, 'label must be text of at most 60 characters')
@@ -866,22 +866,25 @@ export function createAccounts({ dataDir, claudeHome, exclusive, poolState, onRe
 
   /**
    * PATCH: a new `label`, and/or `quarantine` (true: never used on the work Wi-Fi), and/or `lowPriority`
-   * (true: auto-switch weights it down, autoswitch.mjs). Each flag is stored only when true.
+   * (true: auto-switch weights it down, autoswitch.mjs). Each flag is stored only when true. `weeklyReserve`: whole
+   * percent 0..90 of the weekly limit kept for the user, never used by auto-switch (0 removes it).
    */
   const rename = (id, body) => exclusive(async () => {
     guard()
-    const hasLabel = body?.label !== undefined, hasQ = body?.quarantine !== undefined, hasLow = body?.lowPriority !== undefined
-    if (!hasLabel && !hasQ && !hasLow) throw fail(400, 'Nothing to change: send label, quarantine and/or lowPriority')
+    const hasLabel = body?.label !== undefined, hasQ = body?.quarantine !== undefined, hasLow = body?.lowPriority !== undefined, hasRes = body?.weeklyReserve !== undefined
+    if (!hasLabel && !hasQ && !hasLow && !hasRes) throw fail(400, 'Nothing to change: send label, quarantine, lowPriority and/or weeklyReserve')
     const label = hasLabel ? cleanLabel(body.label) : null
     if (hasLabel && !label) throw fail(400, 'label must be text of at most 60 characters')
     if (hasQ && typeof body.quarantine !== 'boolean') throw fail(400, 'quarantine must be true or false')
     if (hasLow && typeof body.lowPriority !== 'boolean') throw fail(400, 'lowPriority must be true or false')
+    if (hasRes && !(Number.isInteger(body.weeklyReserve) && body.weeklyReserve >= 0 && body.weeklyReserve <= 90)) throw fail(400, 'weeklyReserve must be a whole number from 0 to 90')
     const accounts = await load()
     const entry = accounts.find((a) => a.id === id)
     if (!entry) throw fail(404, 'No such account')
     if (hasLabel) entry.label = label
     if (hasQ) { if (body.quarantine) entry.quarantine = true; else delete entry.quarantine }
     if (hasLow) { if (body.lowPriority) entry.lowPriority = true; else delete entry.lowPriority }
+    if (hasRes) { if (body.weeklyReserve > 0) entry.weeklyReserve = body.weeklyReserve; else delete entry.weeklyReserve }
     await saveMeta(accounts)
     const liveText = await live().read().catch(() => null) // only for `signedIn` in the reply
     return { account: publicOf(entry, liveText ? await identify(liveText).catch(() => null) : null, (await poolState()).active) }

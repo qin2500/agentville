@@ -62,6 +62,11 @@
  *     through `withReserve`, which counts the reserve as already used, so every rule here (out, fallback, draining,
  *     parking, blocked) stops at LOW_PRIORITY_STOP_AT % really used. That holds for a hand-picked account too. With
  *     nowhere else to go the fleet is blocked, so it pauses instead of using the reserve. Not for company seats.
+ *   - Weekly reserve: a saved account may carry `weeklyReserve` R (1..90), the share of its weekly limit the user keeps
+ *     for themselves. Automatic switching never uses it: the weekly window counts as out once the real weekly use
+ *     reaches 100 - R - 3 %, the same 3-point margin. It goes through the same `withReserve` (the larger of the two
+ *     weekly shifts, never their sum; the 5-hour window is not touched) and applies to company seats too. A hand
+ *     pick is never blocked by it, and it is never room for the low-priority drain.
  * Worked example (weights 0.25, margin 1.25): regular R has 50 % left and resets in 5 days (120 h): urgency
  * 0.42. Low-priority L has 80 % left: a week out (168 h) its urgency is 0.48, weighted 0.12, so R wins. A
  * day out (24 h) its urgency is 3.3 %/h: more than 2.5 %/h, so it must be drained and counts in full; it also
@@ -174,15 +179,29 @@ const fmtRoom = (u) => `${Math.round(100 - (u.weekly.real ?? u.weekly.used))}%`
  * A low-priority account's reading with its reserve counted as used (LOW_PRIORITY_STOP_AT reads as OUT_AT). `real`
  * keeps the true figure, and marks a window already shifted. Pure, idempotent.
  */
-export function withReserve(u) {
+export function withReserve(u, weeklyReserve = 0, low = true) {
   if (!u || u.error) return u
-  const shift = (w) => (!w || w.none || w.real != null || !Number.isFinite(w.used) ? w : { ...w, real: w.used, used: Math.min(100, w.used + OUT_AT - LOW_PRIORITY_STOP_AT) })
-  return { ...u, fiveHour: shift(u.fiveHour), weekly: shift(u.weekly) }
+  const lowShift = low ? OUT_AT - LOW_PRIORITY_STOP_AT : 0
+  // A weekly reserve R reads as out at 100 - R - 3 % really used: shift by OUT_AT - that. Never added to the low shift.
+  const weekShift = Math.max(lowShift, weeklyReserve > 0 ? OUT_AT - (100 - weeklyReserve - 3) : 0)
+  const shift = (w, by) => (!w || w.none || w.real != null || !by || !Number.isFinite(w.used) ? w : { ...w, real: w.used, used: Math.min(100, w.used + by) })
+  // A company seat is judged on `windows` (companyBlock, out at COMPANY_OUT_AT): shift its weekly windows so the same stopAt reads as out there.
+  const winBy = weeklyReserve > 0 ? Math.max(0, OUT_AT - (100 - weeklyReserve - 3) - (OUT_AT - COMPANY_OUT_AT)) : 0
+  const windows = winBy && Array.isArray(u.windows)
+    ? u.windows.map((x) => (!x || /hour/i.test(String(x.key || '')) || x.real != null || !Number.isFinite(x.used) ? x : { ...x, real: x.used, used: Math.min(100, x.used + winBy) })) : u.windows
+  return { ...u, fiveHour: shift(u.fiveHour, lowShift), weekly: shift(u.weekly, weekShift), ...(windows ? { windows } : {}) }
 }
-/** The readings with the reserve applied to the low-priority personal accounts. */
-const reserved = (usage, lowPriority, company) => (lowPriority?.size
-  ? new Map([...usage].map(([id, u]) => [id, lowPriority.has(id) && !company.has(id) ? withReserve(u) : u])) : usage)
+/** One account's reading with whichever reserves apply: low priority (not for company seats) and the weekly reserve (all). */
+const reserveFor = (u, id, lowPriority, company, reserves, isCompany = company.has(id)) => {
+  const low = lowPriority.has(id) && !isCompany, r = reserves.get(id) || 0
+  return low || r ? withReserve(u, r, low) : u
+}
+/** The readings with the reserves applied: low-priority personal accounts and any account with a weekly reserve. */
+const reserved = (usage, lowPriority, company, reserves = new Map()) => (lowPriority?.size || reserves?.size
+  ? new Map([...usage].map(([id, u]) => [id, reserveFor(u, id, lowPriority || new Set(), company, reserves || new Map())])) : usage)
 const lowOf = (list) => new Set(list.filter((a) => a.lowPriority === true).map((a) => a.id))
+/** Map id -> weeklyReserve (1..90) for the accounts that keep one. */
+export const reservesOf = (list) => new Map(list.filter((a) => Number.isInteger(a.weeklyReserve) && a.weeklyReserve > 0).map((a) => [a.id, a.weeklyReserve]))
 /**
  * Company (Team/Enterprise) seats: the last resort (see the top of this file). An unknown orgKind counts as company:
  * only `orgKind === 'personal'` is personal. Claude accounts only: another provider's rows are never company.
@@ -273,8 +292,8 @@ function freeAt(u, now) {
  * Where to park the login off a company seat when no personal account has room: the personal (non-company) account
  * that frees up soonest, out or not, never one banned by the work Wi-Fi. `exclude`: ids not to pick. -> id or null.
  */
-export function parkTarget({ active, saved, usage, company = new Set(), onWork = false, quarantine = new Set(), lowPriority = new Set(), now, exclude = [] }) {
-  usage = reserved(usage, lowPriority, company)
+export function parkTarget({ active, saved, usage, company = new Set(), onWork = false, quarantine = new Set(), lowPriority = new Set(), reserves = new Map(), now, exclude = [] }) {
+  usage = reserved(usage, lowPriority, company, reserves)
   const skip = new Set(exclude)
   const five = (id) => usage.get(id)?.fiveHour?.resetsAt ?? Infinity
   return saved.filter((id) => id !== active && !company.has(id) && !skip.has(id) && !(onWork && quarantine.has(id)))
@@ -337,10 +356,10 @@ export function extrapolate(u, { ageMs = 0, perHour = 0, ratio = 0 } = {}) {
  * leave it whatever its reading says (toggle off, shutdown). Leaving one has why 'company', `companyBlock` (the
  * reason) and, when no personal account has room, `park: true`.
  */
-export function decide({ enabled, active, saved, activeUsage, usage, limitHit, busy, lastAutoAt, lastRebalanceAt = 0, poolAvailable, now, onWork = false, quarantine = new Set(), prefer = false, rebalance = false, projectedMs = null, manual = false, retryAt = 0, lowPriority = new Set(), company = new Set(), activeCompany = null, extraRose = false, leave = '', tuning = {} }) {
+export function decide({ enabled, active, saved, activeUsage, usage, limitHit, busy, lastAutoAt, lastRebalanceAt = 0, poolAvailable, now, onWork = false, quarantine = new Set(), prefer = false, rebalance = false, projectedMs = null, manual = false, retryAt = 0, lowPriority = new Set(), reserves = new Map(), company = new Set(), activeCompany = null, extraRose = false, leave = '', tuning = {} }) {
   const T = { SWITCH_AT, OUT_AT, SOON_WEEK_MS, WAIT_RESET_MS, TARGET_MIN_ROOM, ...tuning } // a provider's overrides; Claude passes none
-  usage = reserved(usage, lowPriority, company)
-  if (lowPriority.has(active) && !(activeCompany ?? company.has(active))) activeUsage = withReserve(activeUsage)
+  usage = reserved(usage, lowPriority, company, reserves)
+  activeUsage = reserveFor(activeUsage, active, lowPriority, company, reserves, activeCompany ?? company.has(active))
   // On a company seat (a saved company entry, or a live login the caller says counts as one: unsaved, or unidentified
   // after a company seat). A company candidate is usable only by companyBlock (fresh, extra usage off, margin).
   const onCompany = activeCompany ?? company.has(active)
@@ -397,7 +416,7 @@ export function decide({ enabled, active, saved, activeUsage, usage, limitHit, b
       const to = best || fb.kept.sort(fbOrder)[0]
       if (to) return { action: 'switch', to, why: 'company', companyBlock: block, ...(!best && { fallback: true }), note: lowNote(to, usage.get(to), best ? cand.alone : fb.alone) || OFF_COMPANY_NOTE }
       if (AUTO_POOL && poolAvailable) return { action: 'switch', to: 'pool', why: 'company', companyBlock: block, pool: true, note: POOL_NOTE }
-      const park = parkTarget({ active, saved, usage, company, onWork, quarantine, lowPriority, now })
+      const park = parkTarget({ active, saved, usage, company, onWork, quarantine, lowPriority, reserves, now })
       if (park) return { action: 'switch', to: park, why: 'company', park: true, companyBlock: block, note: PARK_NOTE }
       return { action: 'none', why: NO_TARGET_WHY, companyBlock: block }
     }
@@ -498,9 +517,9 @@ export function canRun(u) {
  * With nowhere to go: the soonest time any account (the active one included) can run again, or null when
  * unknown. An account is free once each window it lacks room in has reset; one whose usage is unknown is skipped.
  */
-export function blockedUntil({ active, activeUsage, saved, usage, now, onWork = false, quarantine = new Set(), lowPriority = new Set(), company = new Set() }) {
-  usage = reserved(usage, lowPriority, company)
-  if (lowPriority.has(active) && !company.has(active)) activeUsage = withReserve(activeUsage)
+export function blockedUntil({ active, activeUsage, saved, usage, now, onWork = false, quarantine = new Set(), lowPriority = new Set(), company = new Set(), reserves = new Map() }) {
+  usage = reserved(usage, lowPriority, company, reserves)
+  activeUsage = reserveFor(activeUsage, active, lowPriority, company, reserves)
   let soonest = Infinity
   for (const id of saved) {
     if (onWork && quarantine.has(id)) continue
@@ -676,7 +695,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     const usage = usageMap(cached, company, at)
     const net = network ? await network.status().then((s) => s.current).catch(() => ({ work: false })) : { work: false }
     const base = { enabled: state.enabled, active: u.id, saved, activeUsage: seat.unread ? null : u, limitHit: false, busy: account.isBusy(), lastAutoAt: state.lastAutoAt, poolAvailable: false, now: at,
-      onWork: Boolean(net.work), quarantine: new Set(list.filter((a) => a.quarantine).map((a) => a.id)), lowPriority: lowOf(list), company, activeCompany: true, leave: reason }
+      onWork: Boolean(net.work), quarantine: new Set(list.filter((a) => a.quarantine).map((a) => a.id)), lowPriority: lowOf(list), reserves: reservesOf(list), company, activeCompany: true, leave: reason }
     const d = decideT({ ...base, usage })
     const info = { active: { id: u.id, fiveHour: u.fiveHour?.used ?? null, weekly: u.weekly?.used ?? null, ageMs: null }, limitHit: [] }
     const out = await companyLeave(d, { at, info, all: { accounts: cached }, base, usage, noBlock: seat.unsaved && !company.size })
@@ -782,7 +801,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     const list = await account.accounts.load(), saved = list.map((a) => a.id)
     const company = companyOf(list, provider)
     // `held`: a low-priority account down to its reserve: no room for anything automated (serve.mjs subLimitRoom).
-    latest = { ...u, at, held: lowOf(list).has(u.id) && !company.has(u.id) && Boolean(hardOut(withReserve(u), false, tuning)) }
+    latest = { ...u, at, held: Boolean(hardOut(reserveFor(u, u.id, lowOf(list), company, reservesOf(list)), false, tuning)) && (lowOf(list).has(u.id) && !company.has(u.id) || reservesOf(list).has(u.id)) }
     if (!u.error && !u.stale) { // a held-over reading (while rate-limited) is not a new sample
       const past = samples.get(key) || []
       past.push({ at, five: u.fiveHour, week: u.weekly })
@@ -836,7 +855,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     if (model && state.lastModelHopAt && at - state.lastModelHopAt < MODEL_HOP_MS) limitAgents = []
     const limitIds = limitAgents.map((a) => a.id)
     const base = { enabled: state.enabled, active: u.id, saved, activeUsage: eff, limitHit: limitIds.length > 0, busy: account.isBusy(), lastAutoAt: state.lastAutoAt, poolAvailable: await poolOk(at), now: at,
-      onWork: net.work, quarantine: new Set(list.filter((a) => a.quarantine).map((a) => a.id)), lowPriority: lowOf(list), company, activeCompany: seat.company, extraRose: rose, projectedMs, manual, retryAt: state.retryAt || 0 }
+      onWork: net.work, quarantine: new Set(list.filter((a) => a.quarantine).map((a) => a.id)), lowPriority: lowOf(list), reserves: reservesOf(list), company, activeCompany: seat.company, extraRose: rose, projectedMs, manual, retryAt: state.retryAt || 0 }
     const info = { active: { id: u.id, fiveHour: eff?.fiveHour?.used ?? null, weekly: eff?.weekly?.used ?? null, ageMs }, limitHit: limitIds, model }
     // The company rule first (before the toggle, backoff, tooBig and "not a saved account"): a seat that isn't usable
     // is left for a personal account with room, else parked on the one that frees up soonest, then blocked (B1, B3).
@@ -889,7 +908,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     const usage = usageMap(all.accounts, company, at)
     const d = decideT({ ...base, usage, busy: account.isBusy() })
     if (d.waitUntil && state.waitUntil !== d.waitUntil) { state.waitUntil = d.waitUntil; state.waitSetAt = at; await save() }
-    if (d.why === NO_TARGET_WHY && hardOut(base.lowPriority.has(u.id) && !seat.company ? withReserve(eff) : eff, base.limitHit, tuning)) { // really out, and every other account is too: say so
+    if (d.why === NO_TARGET_WHY && hardOut(reserveFor(eff, u.id, base.lowPriority, company, base.reserves, seat.company), base.limitHit, tuning)) { // really out, and every other account is too: say so
       return { ...d, blocked: { why: 'all accounts low', until: blockedUntil({ ...base, activeUsage: eff, usage }), account: u.id, accounts: saved.length } }
     }
     if (d.action !== 'switch') return d
@@ -916,7 +935,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     const company = companyOf(list, provider)
     const net = network ? (await network.status()).current : { work: false }
     const base = { enabled: state.enabled, active: 'pool', saved, activeUsage: null, limitHit: false, busy: account.isBusy(), lastAutoAt: state.lastAutoAt, retryAt: state.retryAt || 0,
-      poolAvailable: true, now: at, onWork: net.work, quarantine: new Set(list.filter((a) => a.quarantine).map((a) => a.id)), lowPriority: lowOf(list), company, activeCompany: false }
+      poolAvailable: true, now: at, onWork: net.work, quarantine: new Set(list.filter((a) => a.quarantine).map((a) => a.id)), lowPriority: lowOf(list), reserves: reservesOf(list), company, activeCompany: false }
     let usage = usageMap((await account.accounts.usage()).accounts, company, at)
     let d = decideT({ ...base, usage })
     if (d.action === 'switch') {
@@ -1013,7 +1032,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     let all = await account.accounts.usage()
     const at = now()
     const args = { enabled: state.enabled, active, saved: list.map((a) => a.id), limitHit: false,
-      busy: account.isBusy(), lastAutoAt: state.lastAutoAt, retryAt: state.retryAt || 0, poolAvailable: false, now: at, onWork: st.current.work, quarantine, lowPriority: lowOf(list), company, activeCompany: false, prefer: true }
+      busy: account.isBusy(), lastAutoAt: state.lastAutoAt, retryAt: state.retryAt || 0, poolAvailable: false, now: at, onWork: st.current.work, quarantine, lowPriority: lowOf(list), reserves: reservesOf(list), company, activeCompany: false, prefer: true }
     // The active account is never a company seat here (above), so no activeUsage: decide reads its cached one.
     const decideOn = (rows) => decideT({ ...args, activeUsage: null, usage: new Map(rows.map((x) => [x.id, x])) })
     let d = decideOn(all.accounts)
@@ -1061,7 +1080,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     const net = network ? (await network.status()).current : { work: false }
     const company = companyOf(list, provider), t = now()
     const d = decideT({ enabled: true, active: latest.id, saved: list.map((a) => a.id), activeUsage: { fiveHour: { used: 100 } }, manual: false, usage: usageMap([...account.accounts.cachedUsage()].map(([id, x]) => ({ ...x, id })), company, t),
-      limitHit: false, busy: false, lastAutoAt: null, poolAvailable: await poolOk(t), now: t, onWork: net.work, quarantine: new Set(list.filter((a) => a.quarantine).map((a) => a.id)), lowPriority: lowOf(list), company, activeCompany: false })
+      limitHit: false, busy: false, lastAutoAt: null, poolAvailable: await poolOk(t), now: t, onWork: net.work, quarantine: new Set(list.filter((a) => a.quarantine).map((a) => a.id)), lowPriority: lowOf(list), reserves: reservesOf(list), company, activeCompany: false })
     if (d.action !== 'switch') return null
     return { to: d.to, label: d.to === 'pool' ? 'Pool' : list.find((a) => a.id === d.to)?.label || 'another saved account', ...(d.note && { note: d.note }) }
   }

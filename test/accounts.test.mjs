@@ -84,7 +84,7 @@ test('capture saves the current login (0600 files, 0700 folder) and dedupes by a
     t.login(a1, 'A')
     let r = await t.post('/api/accounts/capture', { label: 'Work' })
     assert.equal(r.status, 200, r.text)
-    assert.deepEqual(r.json.account, { id: UUID.A, label: 'Work', email: 'a@example.com', subscriptionType: 'max', orgKind: 'personal', orgName: 'Org', quarantine: false, lowPriority: false, active: false, signedIn: true }, 'on the pool, so not active')
+    assert.deepEqual(r.json.account, { id: UUID.A, label: 'Work', email: 'a@example.com', subscriptionType: 'max', orgKind: 'personal', orgName: 'Org', quarantine: false, lowPriority: false, weeklyReserve: 0, active: false, signedIn: true }, 'on the pool, so not active')
     process.platform !== 'win32' && assert.equal(fs.statSync(path.join(t.dataDir, 'accounts')).mode & 0o777, 0o700)
     process.platform !== 'win32' && assert.equal(fs.statSync(path.join(t.dataDir, 'accounts.json')).mode & 0o777, 0o600)
     process.platform !== 'win32' && assert.equal(fs.statSync(path.join(t.dataDir, 'accounts', `${UUID.A}.json`)).mode & 0o777, 0o600)
