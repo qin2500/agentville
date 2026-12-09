@@ -150,6 +150,14 @@ export function createPanel(app) {
     return b;
   }
 
+  /** Amber chip on a project header: start-up instruction files over Claude Code's limits. */
+  function instrChip(m) {
+    if (!m?.over) return '';
+    const base = f => String(f.path).split(/[\\/]/).pop();
+    const tip = [...m.files.filter(f => f.over).map(f => `${base(f)}: ${f.why}`), 'Move procedures into skills and path rules into .claude/rules/'].join('\n');
+    return `<span class="chip instr" title="${esc(tip)}">Instructions ${Math.max(1, Math.round(m.totalBytes / 1024))} KB</span>`;
+  }
+
   // ---------- open in terminal (Ghostty / Terminal.app / a Linux terminal; the server picks) ----------
   // The server runs the agent's own resume command in a new terminal window. We only predict whether
   // it can (to hide or explain), using the server's exact reasons; its answer is final.
@@ -435,7 +443,7 @@ export function createPanel(app) {
       }
       const sec = keyed(`fproj:${project}`, () => h('section', { class: 'proj' }));
       const h2 = keyed(`fproj:h2:${project}`, () => h('h2', { class: 'projhead' }));
-      const html = `<span>${esc(project)}</span>${tallyHTML(g.all)}`;
+      const html = `<span>${esc(project)}</span>${instrChip(S.data.instructions?.[project])}${tallyHTML(g.all)}`;
       if (h2._html !== html) { h2.innerHTML = html; h2._html = html; }
       const cards = g.cards.sort(byWorst).map(a => teamCard(a, sets, live));
       if (awakeSolos.length) cards.push(soloCard(project, g.solos, sets, live));

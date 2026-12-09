@@ -21,6 +21,7 @@ import { ACTIONS, createFleetStore, currentPending, preview, continuable } from 
 import { awaitReceipts, deliver, dryRun, inboxProblem, sendingBlocked, wrap } from './inbox.mjs'
 import { actionsBlocked, display, forkPlan, knownProjects, MODELS, EFFORTS, MODES, PROMPT_MAX, NAME_MAX, run as runPlan, startPlan, stopPlan } from './actions.mjs'
 import { createChanges } from './changes.mjs'
+import { createInstructionSizes } from './instructions.mjs'
 import { fanOut, PER_MINUTE as BROADCASTS_PER_MINUTE, MAX_RECIPIENTS, recipientIds, sameSet, SELF_WHY, selfId, summarize, textProblem } from './broadcast.mjs'
 import { createPrStatus } from './prstatus.mjs'
 import { createDock } from './dock.mjs'
@@ -159,6 +160,7 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
   let titles = [] // server-private: conversation names for search (never prompt text)
   let quietIds = new Set() // removed by the last scan: quiet for over QUIET_REMOVE_DAYS
   const changes = createChanges()
+  const instructionSizes = createInstructionSizes({ claudeHome: claude.home() })
   const dock = createDock({ dataDir })
   let lastAgents = [] // the latest snapshot's agents: the live PR poll asks about their open PRs
   const testingEnv = process.env.AGENTVILLE_TEST === '1' || process.env.NODE_ENV === 'test'
@@ -478,7 +480,16 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
     // Which terminal "Open" would use (nothing is opened here); null hides the button.
     const open = { terminal: (await detectTerminal())?.name ?? null }
     const projects = await projectStore.update(agents, now, removed)
-    return { serverTime: now, counts, agents, sources, warnings, fleet, open, projects, dock: dockState, loops: await loops.load(), helper: { enabled: (await helper.status()).enabled } }
+    // Start-up instruction files over Claude Code's limits, per project with a live top-level agent.
+    const instructions = {}
+    const probed = new Set()
+    for (const a of agents) {
+      if (!a.live || a.hidden || !a.cwd || !a.project || probed.has(a.project) || (a.kind !== 'job' && a.kind !== 'session')) continue
+      probed.add(a.project)
+      const m = instructionSizes.get(a.cwd)
+      if (m?.over) instructions[a.project] = m
+    }
+    return { serverTime: now, counts, agents, sources, warnings, fleet, open, projects, instructions, dock: dockState, loops: await loops.load(), helper: { enabled: (await helper.status()).enabled } }
   }
 
   function messageProblem(a) {
