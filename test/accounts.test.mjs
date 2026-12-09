@@ -303,7 +303,10 @@ test('account -> account cleans up a job that still carries pool settings, inste
     r = await t.post('/api/account/switch', { to: UUID.B, confirm: (await status()).confirm })
     assert.equal(r.status, 200, r.text)
     assert.equal(r.json.restored, false, JSON.stringify(r.json.results))
-    assert.deepEqual(r.json.results.map((x) => [x.id, x.status]), [['aaaa0001', 'respawned'], ['aaaa0002', 'unchanged']], 'only the job whose settings changed is restarted')
+    // The job whose settings changed is the only one queued; the first switch restarted it moments ago, so the
+    // respawn guard (RESPAWN_GUARD_MS) holds it as pending instead of restarting it a second time.
+    assert.deepEqual(r.json.results.map((x) => [x.id, x.status]), [['aaaa0001', 'pending'], ['aaaa0002', 'unchanged']], 'only the job whose settings changed is queued')
+    assert.match(r.json.results[0].detail, /^Restarted 1 min ago: waits until it stops or 10 min pass$/)
     const now = JSON.parse(fs.readFileSync(file, 'utf8'))
     assert.deepEqual([now.respawnFlags, now.providerEnv], [['--name', 'API Lead', '--model', 'claude-opus-5-5'], { OTHER: '1' }])
     // Back to the pool: its pool settings come back.

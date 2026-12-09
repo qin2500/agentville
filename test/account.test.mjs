@@ -118,7 +118,8 @@ test('a busy job is restarted only once its turn ends; the switch does not wait 
     t.setTempo('aaaa0001', 'idle') // its turn ended
     await until(() => t.respawns().some((a) => a[1] === 'aaaa0001'))
     await until(() => auditLog(t.dataDir).at(-1).action === 'restart')
-    assert.deepEqual(auditLog(t.dataDir).at(-1).results, [{ id: 'aaaa0001', status: 'respawned' }])
+    const [done] = auditLog(t.dataDir).at(-1).results
+    assert.deepEqual([done.id, done.status, typeof done.at], ['aaaa0001', 'respawned', 'number'], 'each background restart carries its own time')
     assert.deepEqual((await t.status()).restarts, [])
   } finally { t.done() }
 })
@@ -134,8 +135,9 @@ test('a pool switch never gives up on a busy job: pending past the cap, restarte
     assert.deepEqual((await t.status()).restarts.map((x) => [x.id, x.status]), [['aaaa0001', 'pending']], 'listed once')
     t.setTempo('aaaa0001', 'idle') // its turn ended
     await until(() => t.respawns().some((a) => a[1] === 'aaaa0001'))
-    await until(() => auditLog(t.dataDir).at(-1).action === 'restart')
-    assert.deepEqual(auditLog(t.dataDir).at(-1).results.map((x) => [x.id, x.status]), [['aaaa0001', 'pending'], ['aaaa0001', 'respawned']])
+    await until(() => auditLog(t.dataDir).at(-1).action === 'restart' && auditLog(t.dataDir).at(-1).results.some((x) => x.status === 'respawned'))
+    // Logged as each pass happens: the pending notice, then the restart.
+    assert.deepEqual(auditLog(t.dataDir).filter((e) => e.action === 'restart').flatMap((e) => e.results.map((x) => [x.id, x.status])), [['aaaa0001', 'pending'], ['aaaa0001', 'respawned']])
     assert.deepEqual((await t.status()).restarts, [])
   } finally { t.done() }
 })

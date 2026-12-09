@@ -258,7 +258,7 @@ test('sampler: the switch carries { auto, why } with the active and target numbe
     await r.tick()
     assert.equal(r.calls.length, 1)
     assert.deepEqual(r.calls[0].body, { to: 'B' })
-    assert.deepEqual(r.calls[0].opts, { auto: true, why: { reason: 'out', active: { id: 'A', fiveHour: 96, weekly: 30, ageMs: 0 }, limitHit: [], target: { id: 'B', fiveHour: 10, weekly: 10 } } })
+    assert.deepEqual(r.calls[0].opts, { auto: true, reason: 'out', why: { reason: 'out', active: { id: 'A', fiveHour: 96, weekly: 30, ageMs: 0 }, limitHit: [], target: { id: 'B', fiveHour: 10, weekly: 10 } } })
   } finally { r.done() }
 })
 

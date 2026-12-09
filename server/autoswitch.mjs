@@ -980,7 +980,9 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     const why = { reason: reasonOf(d.why), ...(info.model && d.why === 'limit' && { model: info.model }), ...(d.note && { note: d.note }), active: info.active, limitHit: info.limitHit, target: { id: d.to, fiveHour: t?.fiveHour?.used ?? null, weekly: t?.weekly?.used ?? null } }
     let failed = false
     try {
-      const out = await account.switchTo({ to: d.to }, await agents(), { auto: true, why })
+      // An optional rebalance (the active account still has room) leaves busy jobs pending until their turn ends;
+      // every other automatic switch is out of usage, or as urgent, and restarts them as before.
+      const out = await account.switchTo({ to: d.to }, await agents(), { auto: true, why, reason: d.optional ? 'rebalance' : 'out' })
       failed = Boolean(out.restored) // rolled back: the account did not change
       if (!failed) { state.lastAutoAt = at; if (d.optional) state.lastRebalanceAt = at; if (info.model && d.why === 'limit') state.lastModelHopAt = at } // the cooldown starts with a switch that worked; retryAt governs failures
       const compacted = (out.compaction || []).filter((c) => c.status === 'compacted').length

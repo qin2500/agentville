@@ -60,6 +60,12 @@ const idleMaxMs = () => Number(process.env.AGENTVILLE_ACCOUNT_IDLE_MAX_MS) || 60
 const pollMs = () => Number(process.env.AGENTVILLE_ACCOUNT_POLL_MS) || 3_000
 /** Backup sets kept in `<data>/account-backups`. */
 export const KEEP_BACKUPS = 10
+/**
+ * A job an account switch restarted is not restarted for a switch again within this long, unless it has stopped
+ * (failed, or parked on a limit) since: every restart throws its prompt cache away, and pool <-> personal flips
+ * a few minutes apart restarted the same jobs twice (2026-12-09: 46 of 364 switch restarts within 10 min of the last).
+ */
+export const RESPAWN_GUARD_MS = 10 * 60_000
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 const fail = (status, message) => Object.assign(new Error(message), { status })
 const RESTARTING = 'Agents are still restarting from the last switch; try again in a few seconds'
@@ -146,6 +152,21 @@ const NOT_IDLE = new Set(['busy', 'waiting', 'needs_user', 'blocked', 'needs_tru
 const STOPPED_DETAIL = /^(?:You['\u2019]ve hit your (?:[\w-]+ ){0,4}limit\b|API Error\b)/
 /** Registry statuses that mean the session sits in a dialog: a respawn would throw the dialog away. */
 const IN_DIALOG = new Set(['needs_user', 'blocked', 'needs_trust'])
+/** A scheduler record of a job stopped on an error ('failed') or parked on the usage limit / an API error, and not active again. */
+const stoppedRecord = (state) => (state?.state === 'failed' || (state?.state === 'blocked' && STOPPED_DETAIL.test(String(state?.detail || '').trim())))
+  && state?.tempo !== 'active'
+
+/**
+ * When job `short` stopped, if its scheduler record says it is stopped now (the same stop jobActivity treats as a
+ * turn boundary): the record's `updatedAt` in ms, Infinity when it has none, 0 when it isn't stopped or can't be read.
+ */
+export async function jobStoppedAt(home, short) {
+  let state
+  try { state = JSON.parse(await fsp.readFile(path.join(home, 'jobs', short, 'state.json'), 'utf8')) } catch { return 0 }
+  if (!stoppedRecord(state)) return 0
+  const at = Date.parse(state?.updatedAt)
+  return Number.isFinite(at) ? at : Infinity
+}
 
 /**
  * Is job `short` at a turn boundary? 'idle' | 'busy' | 'gone' (no live process, or no job file).
@@ -165,7 +186,7 @@ export async function jobActivity(home, short, { shellIdle = false } = {}) {
   // Only a dialog still counts as busy then. So is one the scheduler parked as 'blocked' on the
   // usage limit or an API error ("You've hit your 5-hour limit …", "API Error: …"): that is how a
   // limit stop is recorded, and it would otherwise wait out the 10 minutes and be left pending.
-  const stopped = (state?.state === 'failed' || (state?.state === 'blocked' && STOPPED_DETAIL.test(String(state?.detail || '').trim()))) && !busy
+  const stopped = stoppedRecord(state)
   const dir = path.join(home, 'sessions')
   for (const f of await fsp.readdir(dir).catch(() => [])) {
     if (!f.endsWith('.json')) continue
@@ -234,7 +255,8 @@ function plainWhy(why) {
  * refused. `permBusyJob(short)`: true for the job that switch is working on; its queued restart waits.
  * Tests may inject `accounts` (a fake of createAccounts()), `run`, `bin`, `blocked`, `activity`
  * (short -> 'idle' | 'busy' | 'gone'), `now`, `sleep`, `idleMs`, `everyMs` and `companyBlock`
- * (autoswitch.mjs's `companyBlock(reading, now, { active })`: null = a company seat is usable).
+ * (autoswitch.mjs's `companyBlock(reading, now, { active })`: null = a company seat is usable), and `stopped`
+ * (short -> when the job stopped, as jobStoppedAt: 0 = not stopped).
  * `compactor`: createSwitchCompact() (switch-compact.mjs), or null for none; by default one on `dataDir` and
  * `claudeHome` (it finds nothing to do without a recompact binary under the Claude home).
  */
@@ -243,7 +265,7 @@ export function createAccount({
   accounts: injectedAccounts, run: runCmd = run, bin: findBin = claudeBin, blocked: isBlocked = switchingBlocked,
   activity, now: clock = Date.now, sleep: nap = sleep, idleMs = idleMaxMs, everyMs = pollMs,
   permBusy = () => false, permBusyJob = () => false, companyBlock = defaultCompanyBlock,
-  compactor: injectedCompactor, onProfile = async () => null,
+  compactor: injectedCompactor, onProfile = async () => null, stopped,
 }) {
   const stashFile = path.join(dataDir, 'pool-profile.json')
   const backupRoot = path.join(dataDir, 'account-backups')
@@ -265,6 +287,7 @@ export function createAccount({
     poolState: async () => ({ active: profileOf(await readSettings()) === 'pool', available: fs.existsSync(stashFile) }),
   })
   const jobState = activity || ((short, opts) => jobActivity(claudeHome(), short, opts))
+  const stoppedAt = stopped || ((short) => jobStoppedAt(claudeHome(), short))
   const compactor = injectedCompactor === undefined ? createSwitchCompact({ dataDir, claudeHome }) : injectedCompactor
 
   async function readSettings() {
@@ -655,7 +678,9 @@ export function createAccount({
     }
   }
 
-  // Restarts waiting for their job to reach a turn boundary: short -> { short, deadline, why }.
+  // Restarts waiting for their job to reach a turn boundary: short -> { short, deadline, profile?, defer? }.
+  // `profile`: a pool <-> personal change, never given up on. `defer`: an optional rebalance, never given up on and
+  // never waited for: a busy job shows as pending at once and restarts at its next turn boundary or stop.
   const restartQueue = new Map()
   // Jobs given up on (still busy at the deadline): restart by hand. Cleared when restarted or switched again.
   let pendingRestarts = []
@@ -666,6 +691,28 @@ export function createAccount({
   // Respawns running right now. A switch, Undo or account edit is refused while one runs, so no
   // process starts while the settings and the login are half written.
   let respawning = 0
+  // When a switch last restarted each job (short -> clock ms): the RESPAWN_GUARD_MS guard. Kept across switches.
+  const lastRespawnAt = new Map()
+  // When each restart in a background pass ran (result -> clock ms), for its audit entry.
+  const ranAt = new WeakMap()
+
+  function noteRespawn(short) {
+    const at = clock()
+    for (const [id, t] of lastRespawnAt) if (at - t >= RESPAWN_GUARD_MS) lastRespawnAt.delete(id)
+    lastRespawnAt.set(short, at)
+  }
+
+  /**
+   * Job `short` was restarted by a switch less than RESPAWN_GUARD_MS ago and hasn't stopped since: -> the time of
+   * that restart (it must wait), else null. Never throws.
+   */
+  async function guardedSince(short) {
+    const last = lastRespawnAt.get(short)
+    if (last == null || clock() - last >= RESPAWN_GUARD_MS) return null
+    let stop = 0
+    try { stop = Number(await stoppedAt(short)) || 0 } catch { stop = 0 }
+    return stop > last ? null : last
+  }
 
   /** Respawn one job now. -> a result `{ id, status, detail? }`; a failure never throws. */
   async function respawn(bin, short) {
@@ -687,25 +734,40 @@ export function createAccount({
   async function restartPass(bin, { inSwitch = false } = {}) {
     const out = []
     const gen = generation
+    // Shown as pending (in status() and, the first time for each `kind`, in this pass's results); still queued.
+    const show = (q, kind, detail) => {
+      q.reported = true
+      const r = { id: q.short, status: 'pending', detail }
+      const i = pendingRestarts.findIndex((p) => p.id === q.short)
+      pendingRestarts = i < 0 ? pendingRestarts.concat(r) : pendingRestarts.map((p, k) => (k === i ? r : p))
+      if (q.shown !== kind) { q.shown = kind; out.push(r) }
+    }
+    const stale = () => !inSwitch && (busy || gen !== generation)
     for (const q of [...restartQueue.values()]) {
       // From the background: stop at once if a switch or Undo started (or ran) since this pass began.
-      if (!inSwitch && (busy || gen !== generation)) break
+      if (stale()) break
       // Taken off the queue, or queued again by a later switch: that switch decides it.
       if (restartQueue.get(q.short) !== q) continue
       // A permission-mode switch is restarting this job itself: treat it as busy until that is done.
       const st = permBusyJob(q.short) ? 'busy' : await jobState(q.short, q.profile ? { shellIdle: true } : undefined)
-      // The check takes time: a switch may have begun, or this job been restarted or re-queued, meanwhile.
-      if (!inSwitch && (busy || gen !== generation)) break
+      // Restarted by a switch a few minutes ago and not stopped since: it waits out the guard, then goes on as usual.
+      const held = st === 'gone' ? null : await guardedSince(q.short)
+      // The checks take time: a switch may have begun, or this job been restarted or re-queued, meanwhile.
+      if (stale()) break
       if (restartQueue.get(q.short) !== q) continue
+      if (held != null) {
+        // Once the guard ends it still restarts only at a turn boundary: the usual wait starts then.
+        q.deadline = Math.max(q.deadline, held + RESPAWN_GUARD_MS + idleMs())
+        const ago = Math.max(1, Math.floor((clock() - held) / 60_000))
+        show(q, 'guard', `Restarted ${ago} min ago: waits until it stops or ${Math.round(RESPAWN_GUARD_MS / 60_000)} min pass`)
+        continue
+      }
       if (st === 'busy') {
+        // An optional rebalance never cuts a turn short and never gives up: pending until its turn ends or it stops.
+        if (q.defer) { show(q, 'defer', 'Busy: switch pending, restarts at its next turn boundary or when it stops'); continue }
         if (clock() < q.deadline) continue
         if (q.profile) { // still on the old profile: keep trying at each turn boundary, shown as pending meanwhile
-          if (!q.reported) {
-            q.reported = true
-            const r = { id: q.short, status: 'pending', detail: `Still busy after ${Math.round(idleMs() / 60_000)} min: restarts as soon as its turn ends` }
-            pendingRestarts = pendingRestarts.filter((p) => p.id !== q.short).concat(r)
-            out.push(r)
-          }
+          show(q, 'busy', `Still busy after ${Math.round(idleMs() / 60_000)} min: restarts as soon as its turn ends`)
           continue
         }
         restartQueue.delete(q.short)
@@ -717,12 +779,19 @@ export function createAccount({
       restartQueue.delete(q.short)
       if (q.reported) pendingRestarts = pendingRestarts.filter((p) => p.id !== q.short)
       if (st === 'gone') { out.push({ id: q.short, status: 'skipped', detail: 'No longer running: it picks the new settings up when it next starts' }); continue }
-      out.push(await respawn(bin, q.short))
+      const r = await respawn(bin, q.short)
+      if (r.status === 'respawned') noteRespawn(q.short)
+      ranAt.set(r, clock())
+      out.push(r)
     }
     return out
   }
 
-  /** Keep polling the queue in the background until it is empty; one restart log entry at the end. */
+  /**
+   * Keep polling the queue in the background until it is empty. Each pass that did something is logged as it
+   * happens, each restart with its own time (`at`): one entry at the end stamped every restart of a drain that
+   * spanned several switches and hours with the drain's end time, and kept them from GET /api/acted-stops until then.
+   */
   function drain(bin) {
     if (draining || !restartQueue.size) return draining
     draining = (async () => {
@@ -731,14 +800,15 @@ export function createAccount({
         while (restartQueue.size) {
           await nap(everyMs())
           if (busy) continue // a switch is writing files: never restart in the middle of one
-          results.push(...await restartPass(bin))
+          const pass = await restartPass(bin)
+          results.push(...pass)
+          if (pass.length) await audit({ action: 'restart', results: pass.map((r) => (ranAt.has(r) ? { ...r, at: ranAt.get(r) } : r)) }).catch(() => {})
         }
       } catch (e) {
         console.warn(`[account] restart queue stopped: ${e?.message ? stderrLine(e.message) : 'error'}`)
         restartQueue.clear()
       } finally {
         draining = null
-        if (results.length) await audit({ action: 'restart', results }).catch(() => {})
       }
       return results
     })()
@@ -848,9 +918,12 @@ export function createAccount({
    * 'respawned', 'waiting' (busy now: restarted at its next turn boundary, see `settled()`),
    * 'unchanged' (an account switch that left the job alone: it picks the new login up itself),
    * 'skipped', 'failed' (its respawn failed; the switch went on). `meta`: `{ auto, why }` from
-   * autoswitch, written to the audit log (`why`: reason, readings, limit-hit agent ids).
+   * autoswitch, written to the audit log (`why`: reason, readings, limit-hit agent ids). `reason`: how promptly
+   * jobs are restarted: 'out' (out of usage; autoswitch's default) and 'manual' (by hand; the default without `auto`)
+   * wait up to the idle cap for a turn boundary; 'rebalance' (an optional switch: the old account still has room)
+   * restarts only idle or stopped jobs now and leaves busy ones pending until their turn ends, however long.
    */
-  async function switchTo(body, agents, { auto = false, why } = {}) {
+  async function switchTo(body, agents, { auto = false, why, reason } = {}) {
     const blocked = isBlocked()
     if (blocked) throw fail(501, blocked)
     const saved = await accounts.load()
@@ -871,6 +944,7 @@ export function createAccount({
     busy = true
     generation++
     const meta = { auto: auto === true, ...(plainWhy(why) && { why: plainWhy(why) }) }
+    const defer = (reason ?? (auto ? 'out' : 'manual')) === 'rebalance'
     try {
       const settings = await readSettings()
       const from = profileOf(settings)
@@ -955,12 +1029,16 @@ export function createAccount({
       // A new login (another saved account): its organization can't use the old prompt cache, so each large idle agent is
       // first moved onto a compacted copy of its session (switch-compact.mjs). Bounded in time; never fails the switch.
       const gen = generation
+      // A job a switch restarted a few minutes ago (and not stopped since) is not restarted onto a compacted copy either.
+      const guarded = new Set()
+      if (toAccount && compactor) for (const j of jobs) if (await guardedSince(j.short) != null) guarded.add(j.short)
       const compacted = toAccount && compactor ? await compactor.compact({
-        jobs, agents, switchAt: clock(), stop: () => gen !== generation,
+        jobs: jobs.filter((j) => !guarded.has(j.short)), agents, switchAt: clock(), stop: () => gen !== generation,
         activity: async (short) => (permBusyJob(short) ? 'busy' : jobState(short)),
         respawn: (short) => respawn(bin, short),
       }).catch(() => []) : []
       const restartedHere = new Set(compacted.filter((c) => c.status === 'compacted' || c.status === 'unconfirmed').map((c) => c.id))
+      for (const id of restartedHere) noteRespawn(id)
       // Routing hot-reloads, but remaining model/provider launch state may require an idle
       // restart on a profile change. Account -> account restarts only jobs with changed settings.
       const restartIds = new Set((toProfile !== from ? jobs.map((j) => j.short) : jobs.filter((j) => changedJobs.includes(j.short)).map((j) => j.short))
@@ -968,7 +1046,7 @@ export function createAccount({
       pendingRestarts = pendingRestarts.filter((p) => !restartIds.has(p.id))
       // A profile change (to or from the pool) only reaches a job through a restart: such a job is never given up on.
       const profileChange = toProfile !== from
-      for (const id of restartIds) restartQueue.set(id, { short: id, deadline: clock() + idleMs(), ...(profileChange && { profile: true }) })
+      for (const id of restartIds) restartQueue.set(id, { short: id, deadline: clock() + idleMs(), ...(profileChange && { profile: true }), ...(defer && { defer: true }) })
       // A VPN that follows the pool (vpn.mjs) changes before anything restarts, so restarts start on the new route.
       // Bounded; it never fails or blocks the switch.
       let vpnTimer
@@ -981,7 +1059,7 @@ export function createAccount({
         || (restartQueue.has(j.short) ? { id: j.short, status: 'waiting', detail: `Busy: restarts at its next turn boundary (up to ${Math.round(idleMs() / 60_000)} min)` }
           : { id: j.short, status: 'unchanged', detail: 'Not restarted: it uses the new login on its next request' }))
       const compaction = compacted.map(({ id, agentId, status, before, after }) => ({ id, agentId, status, before, ...(after != null && { after }) }))
-      await audit({ action: 'switch', from, to: toProfile, account: toAccount, ...meta, ...verified, restored: false, results, ...(compaction.length && { compaction }) })
+      await audit({ action: 'switch', from, to: toProfile, account: toAccount, ...meta, ...(defer && { restarts: 'deferred' }), ...verified, restored: false, results, ...(compaction.length && { compaction }) })
       lastAgents = agents
       // A job restarted on its compacted copy is a new process on the new login: never a stale-login restart.
       lastSwitch = { at: clock(), kind: toProfile === from ? 'account' : 'profile', target: expected, respawned: new Set(restartedHere), drift: null }

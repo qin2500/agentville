@@ -17,7 +17,7 @@ const sessionOfAgentId = (id) => { const u = typeof id === 'string' ? id.slice(i
 
 /**
  * Pure. `limitResume`: `{ told: { agentId: ms } }`; `usagePause`: `{ since, agents: [{id, at?}], resumed: [{id, status, at?}] }`;
- * `accountLog`: parsed entries `{ at, action, results: [{ id, status }] }`; `agents`: the current snapshot's agents.
+ * `accountLog`: parsed entries `{ at, action, results: [{ id, status, at? }] }`; `agents`: the current snapshot's agents.
  * Returns the entries (newest first, at most 500, within 24 h of `now`).
  */
 export function actedStops({ limitResume, usagePause, accountLog, agents, now = Date.now() } = {}) {
@@ -57,8 +57,9 @@ export function actedStops({ limitResume, usagePause, accountLog, agents, now = 
     for (const r of e.results) {
       if (r?.status !== 'respawned' || typeof r.id !== 'string') continue
       const a = byJob.get(r.id)
+      // A background restart carries its own time; older 'restart' entries only the time they were written.
       push({ jobId: r.id, sessionId: sessionOfAgentId(a?.id) || (typeof a?.sessionId === 'string' ? a.sessionId : null), agentId: a?.id ?? null },
-        'respawn', 'account-switch', null, at)
+        'respawn', 'account-switch', null, ms(r.at) ?? at)
     }
   }
 

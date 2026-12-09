@@ -180,7 +180,8 @@ test('a background restart pass that began before a switch never restarts a job 
   assert.ok(checking, 'the background pass is checking aaaa0001')
   t.clock.t += 61_000
   const second = await t.account.switchTo({ to: 'pool' }, t.agents, { auto: true })
-  assert.deepEqual(second.results.map((r) => [r.id, r.status]), [['aaaa0001', 'respawned'], ['aaaa0002', 'respawned']])
+  // aaaa0002 was restarted by the first switch 61 s ago: the respawn guard holds it (RESPAWN_GUARD_MS).
+  assert.deepEqual(second.results.map((r) => [r.id, r.status]), [['aaaa0001', 'respawned'], ['aaaa0002', 'pending']])
   releaseCheck()
   await tick(50)
   await t.account.settled()
