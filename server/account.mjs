@@ -243,7 +243,7 @@ export function createAccount({
   accounts: injectedAccounts, run: runCmd = run, bin: findBin = claudeBin, blocked: isBlocked = switchingBlocked,
   activity, now: clock = Date.now, sleep: nap = sleep, idleMs = idleMaxMs, everyMs = pollMs,
   permBusy = () => false, permBusyJob = () => false, companyBlock = defaultCompanyBlock,
-  compactor: injectedCompactor,
+  compactor: injectedCompactor, onProfile = async () => null,
 }) {
   const stashFile = path.join(dataDir, 'pool-profile.json')
   const backupRoot = path.join(dataDir, 'account-backups')
@@ -969,6 +969,11 @@ export function createAccount({
       // A profile change (to or from the pool) only reaches a job through a restart: such a job is never given up on.
       const profileChange = toProfile !== from
       for (const id of restartIds) restartQueue.set(id, { short: id, deadline: clock() + idleMs(), ...(profileChange && { profile: true }) })
+      // A VPN that follows the pool (vpn.mjs) changes before anything restarts, so restarts start on the new route.
+      // Bounded; it never fails or blocks the switch.
+      let vpnTimer
+      const vpn = profileChange ? await Promise.race([Promise.resolve(onProfile(toProfile)).catch(() => null),
+        new Promise((ok) => { vpnTimer = setTimeout(ok, 45_000, null); vpnTimer.unref?.() })]).finally(() => clearTimeout(vpnTimer)) : null
       const first = await restartPass(bin, { inSwitch: true })
       const byId = new Map(first.map((r) => [r.id, r]))
       for (const c of compacted) if (restartedHere.has(c.id)) byId.set(c.id, { id: c.id, status: 'respawned', detail: 'Restarted on a compacted copy of its session' })
@@ -982,7 +987,7 @@ export function createAccount({
       lastSwitch = { at: clock(), kind: toProfile === from ? 'account' : 'profile', target: expected, respawned: new Set(restartedHere), drift: null }
       busy = false
       drain(bin)
-      return { to: body.to, restored: false, results, sessions, ...verified, compaction }
+      return { to: body.to, restored: false, results, sessions, ...verified, compaction, ...(vpn && { vpn }) }
     } finally { busy = false }
   }
 

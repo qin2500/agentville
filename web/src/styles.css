@@ -971,3 +971,9 @@ body:has(.app.reduce-motion) .zenpill { transition: none; }
 .art-bar a.ghost { text-decoration: none; }
 .art-vt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
 .art-frame { flex: 1; width: 100%; border: 1px solid var(--line); border-radius: var(--radius); background: #fff; }
+
+/* NordVPN automation card (account menu) */
+.acct-vpn { flex-direction: row; }
+.acct-vpn .acct-warn, .acct-vpn .acct-vpn-line { flex: 1 1 100%; margin: 0; }
+.acct-vpn .acct-vpn-line { color: var(--text); }
+.acct-vpn .primary { padding: var(--space-1) var(--space-3); font-size: 12px; }

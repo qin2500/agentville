@@ -45,6 +45,7 @@ import { createSwitchCompact } from './switch-compact.mjs'
 import { createFolderPicker } from './pick-folder.mjs'
 import { createResearch } from './research.mjs'
 import { createNetwork } from './network.mjs'
+import { createVpn, buildHelper } from './vpn.mjs'
 import { cliDirs, isWin } from './platform.mjs'
 import { detectTerminal, findExecutable, openInTerminal, runAppleScript } from './terminal.mjs'
 import { normalizeLayout, layoutLeaves, ghosttyLayoutLaunch } from './ghostty-layout.mjs'
@@ -175,7 +176,12 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
   const network = createNetwork({ dataDir })
   // Restore after crash (restore.mjs): the running-set snapshot and the lost crown/Important jobs.
   const restore = createRestore({ dataDir, claudeHome: claude.home })
+  // NordVPN off while on the pool, on otherwise (vpn.mjs). Inert off macOS, without NordVPN, and under tests.
+  const vpn = createVpn({ dataDir, log: logSafely, profile: () => account.profile(),
+    build: () => buildHelper({ icon: path.join(ROOT, 'desktop', 'icons', 'icon.icns') }) })
+  vpn.check().catch(logSafely)
   const account = createAccount({ dataDir, claudeHome: claude.home, onReading: research.usage, network,
+    onProfile: (to) => vpn.onProfile(to),
     // Switches refuse while a permission-mode switch runs; permSwitch is built just below, so ask it lazily.
     permBusy: () => typeof permSwitch?.isBusy === 'function' && permSwitch.isBusy(),
     permBusyJob: (short) => typeof permSwitch?.busyJob === 'function' && permSwitch.busyJob() === short,
@@ -844,7 +850,7 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
       }
       // Saved Claude accounts (server/accounts.mjs). No response ever carries a token.
       if (url.pathname === '/api/accounts' && req.method === 'GET') {
-        const top = { ...(await account.accounts.list()), network: await network.status(), autoSwitch: await sampler.info() }
+        const top = { ...(await account.accounts.list()), network: await network.status(), vpn: await vpn.status(), autoSwitch: await sampler.info() }
         // byProvider (§5): every provider with accounts; the top level stays Claude's.
         const st = providerSwitch.status()
         const byProvider = { claude: { ...top, exhausted: st.claude?.exhausted || null } }
@@ -856,6 +862,14 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
         return send(res, 200, { ...top, byProvider })
       }
       // The network this Mac is on, and marking it as the work Wi-Fi (network.mjs).
+      // NordVPN follows the pool (vpn.mjs): status, one-click setup, on/off.
+      if (url.pathname === '/api/vpn' && req.method === 'GET') return send(res, 200, await vpn.status())
+      if (url.pathname === '/api/vpn/setup' && req.method === 'POST') return send(res, 200, await vpn.start())
+      if (url.pathname === '/api/vpn/enabled' && req.method === 'POST') {
+        const b = await readBody(req)
+        if (typeof b?.enabled !== 'boolean') return send(res, 400, { error: 'enabled must be true or false' })
+        return send(res, 200, await vpn.setEnabled(b.enabled))
+      }
       if (url.pathname === '/api/network' && req.method === 'GET') return send(res, 200, await network.status({ fresh: true }))
       if (url.pathname === '/api/network/work' && req.method === 'POST') {
         if (!/^application\/json\b/.test(req.headers['content-type'] || '')) return send(res, 415, { error: 'Expected application/json' })

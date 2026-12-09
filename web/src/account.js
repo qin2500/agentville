@@ -91,7 +91,7 @@ export function createAccount(app, { open: openAgent, termName }) {
   const GEMINI_HINT = 'Antigravity CLI not found. Install: curl -fsSL https://antigravity.google/cli/install.sh | bash (Windows: irm https://antigravity.google/cli/install.ps1 | iex)';
   const GEMINI_SIGNIN = 'Sign in in the browser, then paste the code Google shows into the terminal.';
   async function loadList() {
-    try { A.list = await json('/api/accounts'); A.listErr = ''; } catch (e) { A.listErr = `Couldn't load accounts: ${why(e)}`; }
+    try { A.list = await json('/api/accounts'); A.listErr = ''; if (A.list.vpn) A.vpn = A.list.vpn; } catch (e) { A.listErr = `Couldn't load accounts: ${why(e)}`; }
     // An older server, or accounts unavailable here: fall back to the pool/personal profile.
     if (!A.list) A.status = await json('/api/account').catch(() => A.status);
     A.providers = (await json('/api/providers').catch(() => null))?.providers || A.providers;
@@ -263,6 +263,7 @@ export function createAccount(app, { open: openAgent, termName }) {
     return `<div class="acctmenu">
       <div class="acct-head"><h4 id="acct-menu-h">Accounts</h4><button class="linkbtn" type="button" ${k('refresh')} ${A.usageBusy ? 'disabled aria-busy="true"' : ''} aria-label="Refresh usage">${A.usageBusy ? 'Checking…' : '↻ Refresh'}</button></div>
       ${L?.network ? networkHTML(L.network, busy) : ''}
+      ${vpnHTML(A.vpn, busy)}
       ${L?.network?.current.work && accountOf(cur)?.quarantine ? `<p class="acct-warn" role="alert"><b>${esc(nameOf(cur))} is a quarantine account and you're on the work Wi-Fi.</b> No regular account has room to switch to. Switch to one as soon as it frees up, or add one.</p>` : ''}
       ${headroomHTML()}
       ${L ? sectionHTML('claude', `Claude · ${L.accounts.length}`, '', claudeBody) : `<p class="helper">${esc(A.listErr || 'Loading…')}</p>`}
@@ -282,12 +283,54 @@ export function createAccount(app, { open: openAgent, termName }) {
       : `<button class="linkbtn" type="button" ${k('net-work')} data-work="1" ${dis}>This is the work Wi-Fi</button>`;
     return `<div class="acct-net${c.work ? ' work' : ''}"><span>Network: ${text}</span>${act}</div>`;
   }
+  // NordVPN automation card (server/vpn.mjs). Nothing shows off macOS or without NordVPN.
+  const VPN_ACTIVE = s => s === 'building' || s === 'waiting-permission';
+  function vpnHTML(v, busy) {
+    if (!v || !v.supported || !v.app) return '';
+    const dis = busy ? 'disabled' : '', st = v.setup?.state || 'idle', trusted = !!v.helper?.trusted;
+    const done = A.vpnDone ? '<p class="acct-vpn-line" role="status" aria-live="polite">Done. NordVPN will follow the pool from now on.</p>' : '';
+    let body = '';
+    if (st === 'building') body = '<span role="status" aria-live="polite">Setting up…</span>';
+    else if (st === 'waiting-permission') body = `<span role="status" aria-live="polite">In System Settings, switch on <b>Agentville VPN Helper</b>. This finishes by itself.</span><button class="linkbtn" type="button" ${k('vpn-setup')} ${dis}>Open System Settings again</button>`;
+    else if (v.enabled) {
+      const now = v.tunnel === 'up' ? 'Connected' : v.tunnel === 'down' ? 'Disconnected' : 'unknown';
+      const bad = v.last && !v.last.ok ? `<p class="acct-warn" role="alert">Couldn't ${v.last.action === 'disconnect' ? 'turn NordVPN off' : 'turn NordVPN on'}: ${esc(v.last.detail)}</p>` : '';
+      const lost = !trusted ? `<p class="acct-warn" role="alert">Agentville lost permission to control NordVPN.</p>` : '';
+      body = `${lost}${bad}<span>NordVPN: off on the pool, on otherwise · now ${now}</span>`
+        + (trusted ? '' : `<button class="primary" type="button" ${k('vpn-setup')} ${dis}>Fix</button>`)
+        + `<button class="linkbtn" type="button" ${k('vpn-enabled')} data-on="0" ${dis}>Turn off</button>`;
+    } else if (trusted) body = `<span>NordVPN automation is off</span><button class="linkbtn" type="button" ${k('vpn-enabled')} data-on="1" ${dis}>Turn on</button>`;
+    else {
+      const err = st === 'error' && v.setup.error ? `<p class="acct-warn" role="alert">${esc(v.setup.error)}</p>` : '';
+      body = `${err}<span>NordVPN: turn it off automatically while on the pool</span><button class="primary" type="button" ${k('vpn-setup')} ${dis}>${st === 'error' ? 'Try again' : 'Set up'}</button>`;
+    }
+    return `<div class="acct-net acct-vpn">${done}${body}</div>`;
+  }
+  /** While setup is running and the menu is open, follow it live (once a second). */
+  let vpnTimer = 0;
+  function syncVpnPoll() {
+    const want = !pop.hidden && VPN_ACTIVE(A.vpn?.setup?.state);
+    if (!want) { clearInterval(vpnTimer); vpnTimer = 0; return; }
+    if (vpnTimer) return;
+    vpnTimer = setInterval(async () => {
+      if (pop.hidden) { clearInterval(vpnTimer); vpnTimer = 0; return; }
+      try {
+        const was = A.vpn?.setup?.state, v = await json('/api/vpn');
+        A.vpn = v;
+        if (VPN_ACTIVE(was) && v.setup?.state === 'done') A.vpnDone = true;
+        renderMenu();
+        say(A.vpnDone && VPN_ACTIVE(was) && v.setup?.state === 'done' ? 'NordVPN setup done' : '');
+      } catch { /* keep polling */ }
+      if (!VPN_ACTIVE(A.vpn?.setup?.state)) { clearInterval(vpnTimer); vpnTimer = 0; }
+    }, 1000);
+  }
   /** Re-render the open menu, keeping keyboard focus on the same control. */
   function renderMenu() {
     if (pop.hidden) return;
     const f = document.activeElement, key = pop.contains(f) ? f.dataset.key : null;
     pop.innerHTML = menuHTML();
     if (key) pop.querySelector(`[data-key="${CSS.escape(key)}"]`)?.focus();
+    syncVpnPoll();
   }
   /** `quiet`: a background update while the menu is open, with no busy state and no announcement. */
   async function loadUsage(fresh = false, quiet = false) {
@@ -308,6 +351,7 @@ export function createAccount(app, { open: openAgent, termName }) {
    */
   let live = 0;
   function fillMenu(el) {
+    A.vpnDone = false;
     A.menuErr = '';
     el.innerHTML = menuHTML();
     loadList().then(() => { renderMenu(); return loadUsage(false); });
@@ -380,6 +424,8 @@ export function createAccount(app, { open: openAgent, termName }) {
         if (hact === 'undo' && !confirm('Stop the new agent and resume the old one? Files are never reverted.')) return;
         return act('update', () => handoffAction(fetch, id, hact), `Handoff ${hact} sent`).then(() => loadList().then(renderMenu));
       }
+      case 'vpn-setup': A.vpnDone = false; return act('set up NordVPN', async () => { A.vpn = await send('POST', '/api/vpn/setup', {}); });
+      case 'vpn-enabled': return act('change NordVPN automation', async () => { A.vpn = await send('POST', '/api/vpn/enabled', { enabled: t.dataset.on === '1' }); });
       case 'net-work': {
         const work = t.dataset.work === '1';
         return act('mark the network', () => send('POST', '/api/network/work', { work }), work ? 'Marked as the work Wi-Fi' : 'No longer marked as the work Wi-Fi')
