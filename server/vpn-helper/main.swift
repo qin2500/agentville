@@ -158,6 +158,52 @@ func findDisconnect(_ app: AXUIElement, in rs: [AXUIElement], waitMs: Int) -> AX
   return nil
 }
 
+/// A control whose own label is exactly one of `names` (NordVPN's English strings, compared case-insensitively).
+func labelled(_ el: AXUIElement, _ names: Set<String>) -> Bool {
+  let role = str(el, kAXRoleAttribute)
+  guard ["AXButton", "AXMenuItem", "AXMenuButton", "AXLink", "AXPopUpButton", "AXStaticText", "AXCheckBox"].contains(role) else { return false }
+  return labels(el).contains { names.contains($0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) }
+}
+
+/// Inside an open menu only (never the window): the item labelled one of `names`. "Turn off" is only ever
+/// pressed here, in the menu that the connection's own Pause control opened, never as a free-floating button.
+func findInMenus(_ app: AXUIElement, _ names: Set<String>, waitMs: Int) -> AXUIElement? {
+  let end = Date().addingTimeInterval(Double(waitMs) / 1000)
+  repeat {
+    var menus: [AXUIElement] = []
+    walk(roots(app), maxDepth: 10) { el, _ in
+      if str(el, kAXRoleAttribute) == kAXMenuRole { menus.append(el) }
+      return false
+    }
+    var hit: AXUIElement?
+    walk(menus) { el, _ in
+      if labelled(el, names) { hit = el; return true }
+      return false
+    }
+    if let h = hit { return pressable(h) }
+    Thread.sleep(forTimeInterval: 0.15)
+  } while Date() < end
+  return nil
+}
+
+/// Open a control's menu without pressing it (AXShowMenu): a plain press on Pause would pause for the default time.
+func showMenu(_ el: AXUIElement) -> Bool {
+  var names: CFArray?
+  guard own(el), AXUIElementCopyActionNames(el, &names) == .success, ((names as? [String]) ?? []).contains("AXShowMenu") else { return false }
+  return AXUIElementPerformAction(el, "AXShowMenu" as CFString) == .success
+}
+func findLabelled(_ app: AXUIElement, _ names: Set<String>) -> [AXUIElement] {
+  var out: [AXUIElement] = []
+  walk(roots(app)) { el, _ in
+    if labelled(el, names) { out.append(el) }
+    return false
+  }
+  return out
+}
+
+let OFF_ITEMS: Set<String> = ["turn off", "disconnect"]
+let PAUSE_CONTROLS: Set<String> = ["pause", "pause connection"]
+
 func cancelMenus(_ app: AXUIElement) {
   walk(roots(app), maxDepth: 8) { el, _ in
     if str(el, kAXRoleAttribute) == kAXMenuRole { AXUIElementPerformAction(el, kAXCancelAction as CFString) }
@@ -192,11 +238,26 @@ case "disconnect":
   var pressed = false
   // 1. A Disconnect control already on screen.
   if let el = findDisconnect(n.app, in: [], waitMs: 0) { pressed = press(el); via = "visible" }
-  // 2. Its menu bar item.
+  // 2. Its menu bar item: a Disconnect or Turn off item in the menu it opens.
   if !pressed, let item = extras(n.app).flatMap({ kids($0) }).first ?? extras(n.app).first {
-    if press(item), let el = findDisconnect(n.app, in: [], waitMs: 2500) { pressed = press(el); via = "menu bar" }
+    if press(item) {
+      if let el = findInMenus(n.app, OFF_ITEMS, waitMs: 2500) ?? findDisconnect(n.app, in: [], waitMs: 500) { pressed = press(el); via = "menu bar" }
+    }
     cancelMenus(n.app)
   }
+  // 2b. The connection card's Pause control: open its menu (never press Pause) and choose Turn off.
+  func viaPauseMenu() {
+    for c in findLabelled(n.app, PAUSE_CONTROLS) {
+      // The control itself, or a menu-arrow sibling right next to it.
+      var candidates = [c]
+      if let parent = elements(c, kAXParentAttribute).first { candidates += kids(parent).filter { !CFEqual($0, c) && ["AXMenuButton", "AXPopUpButton", "AXButton"].contains(str($0, kAXRoleAttribute)) } }
+      for m in candidates where showMenu(m) {
+        if let el = findInMenus(n.app, OFF_ITEMS, waitMs: 2000) { pressed = press(el); via = "pause menu"; return }
+        cancelMenus(n.app)
+      }
+    }
+  }
+  if !pressed { viaPauseMenu() }
   // 3. Its window, shown without taking focus.
   if !pressed, let url = n.url, genuineBundle(url) {
     let cfg = NSWorkspace.OpenConfiguration()
@@ -205,6 +266,7 @@ case "disconnect":
     NSWorkspace.shared.openApplication(at: url, configuration: cfg) { _, _ in done.signal() }
     _ = done.wait(timeout: .now() + 5)
     if let el = findDisconnect(n.app, in: [], waitMs: 5000) { pressed = press(el); via = "window" }
+    else { Thread.sleep(forTimeInterval: 0.5); viaPauseMenu() }
   }
   // A confirmation, if NordVPN asks for one.
   if pressed, let el = findDisconnect(n.app, in: [], waitMs: 700) { _ = press(el) }
@@ -220,7 +282,7 @@ case "probe":
   guard AXIsProcessTrusted() else { finish(["ok": false, "error": "no permission", "trusted": false]) }
   guard let n = nord() else { finish(["ok": false, "error": "NordVPN isn't running", "trusted": true]) }
   targetPid = n.pid
-  let keep = try! NSRegularExpression(pattern: "^(quick ?connect|connect|disconnect|pause|resume|cancel|close|more|nordvpn|[a-z]*(connect|disconnect|pause)[a-z]*button)$", options: [.caseInsensitive])
+  let keep = try! NSRegularExpression(pattern: "^(quick ?connect|connect|connected|disconnect|pause|pause connection|turn off|resume|cancel|close|more|options|nordvpn|paused|[a-z]*(connect|disconnect|pause)[a-z]*button)$", options: [.caseInsensitive])
   func redact(_ s: String) -> String {
     let t = s.trimmingCharacters(in: .whitespaces)
     return keep.firstMatch(in: t, range: NSRange(t.startIndex..., in: t)) != nil ? t : "#\(t.count)"
@@ -233,6 +295,8 @@ case "probe":
     if !sub.isEmpty { d["subrole"] = sub }
     let l = labels(el).map(redact)
     if !l.isEmpty { d["labels"] = l }
+    var acts: CFArray?
+    if AXUIElementCopyActionNames(el, &acts) == .success, ((acts as? [String]) ?? []).contains("AXShowMenu") { d["menu"] = true }
     if depth < 18 && budget > 0 {
       let ks = kids(el).compactMap { k -> [String: Any]? in budget > 0 ? describe(k, depth + 1) : nil }
       if !ks.isEmpty { d["kids"] = ks }

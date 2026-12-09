@@ -117,8 +117,12 @@ export async function buildHelper({ home = os.homedir(), source = SOURCE, run = 
     await fsp.writeFile(path.join(app, 'Contents', 'Resources', 'source.sha256'), hash + '\n')
     const s = await run('/usr/bin/codesign', ['--force', '--sign', '-', '--options', 'runtime', '--identifier', HELPER_ID, app], 30_000)
     if (!s.ok) throw fail(500, "Couldn't sign the helper")
+    const replacing = fs.existsSync(p.app)
     await fsp.rm(p.app, { recursive: true, force: true })
     await fsp.rename(app, p.app)
+    // A rebuilt app has a new signature, so its old Accessibility entry no longer applies but can still look on.
+    // Clear it, so the prompt that follows adds one clean entry for the user to switch on.
+    if (replacing) await run('/usr/bin/tccutil', ['reset', 'Accessibility', HELPER_ID], 10_000)
     return { built: true, rebuilt: true }
   } finally { await fsp.rm(tmp, { recursive: true, force: true }) }
 }

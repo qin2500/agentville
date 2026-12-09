@@ -340,6 +340,15 @@ test('buildHelper compiles through xcrun (it supplies the SDK), never the resolv
   assert.ok(b.runs.some((x) => x.cmd === '/usr/bin/xcrun' && x.args[0] === 'swiftc'))
 })
 
+test('buildHelper: a rebuild clears the stale Accessibility entry; a first build does not', async () => {
+  const b = buildRig()
+  await buildHelper({ home: b.home, source: b.source, run: b.run })
+  assert.ok(!b.runs.some((x) => x.cmd.endsWith('tccutil')))
+  fs.writeFileSync(b.source, 'print("v2")\n')
+  await buildHelper({ home: b.home, source: b.source, run: b.run })
+  assert.ok(b.runs.some((x) => x.cmd.endsWith('tccutil') && x.args.join(' ') === 'reset Accessibility local.agentville.vpn-helper'))
+})
+
 test('buildHelper: missing swiftc throws 409 mentioning Command Line Tools', async () => {
   const b = buildRig()
   const run = async (cmd) => (cmd.endsWith('xcrun') ? { ok: false, out: '', err: 'no' } : { ok: true, out: '', err: '' })
