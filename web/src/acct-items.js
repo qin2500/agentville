@@ -3,18 +3,21 @@
 
 export const LOW_PRIORITY_TIP = 'Used only when it would otherwise go to waste: weighted down, but drained before its weekly reset. At least 10% is always left for you';
 
+export const RESERVE_TIP = 'Keep this much of the weekly limit for yourself: Agentville switches away before using it. You can still switch to it by hand.';
+
 /** The menu for one saved account: Rename, Quarantine, Low priority, a separator, then Remove (never for the signed-in account). */
 export function accountMenuItems(a) {
   const items = [
     { act: 'rename', label: 'Rename', popup: true },
     { act: 'quarantine', label: a.quarantine ? 'Make regular' : 'Quarantine' },
     { act: 'lowpriority', label: a.lowPriority ? 'Make regular priority' : 'Low priority', title: LOW_PRIORITY_TIP },
+    { act: 'reserve', label: a.weeklyReserve ? `Weekly reserve: ${a.weeklyReserve}%…` : 'Reserve weekly usage…', popup: true, title: RESERVE_TIP },
   ];
   if (!a.signedIn) items.push({ sep: true }, { act: 'remove', label: 'Remove', danger: true, popup: true });
   return items;
 }
 
-/** PATCH one account (`{ quarantine }`, `{ lowPriority }` or `{ label }`), with the same error shape account.js's json() throws. */
+/** PATCH one account (`{ quarantine }`, `{ lowPriority }`, `{ weeklyReserve }` or `{ label }`), with the same error shape account.js's json() throws. */
 export async function patchAccount(fetchImpl, id, body) {
   const res = await fetchImpl(`/api/accounts/${encodeURIComponent(id)}`, {
     cache: 'no-store', method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),

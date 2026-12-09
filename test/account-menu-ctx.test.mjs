@@ -2,18 +2,18 @@
 // Low priority toggle sends. Pure functions and a fake fetch; no network, no real accounts.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { accountMenuItems, patchAccount, LOW_PRIORITY_TIP } from '../web/src/acct-items.js'
+import { accountMenuItems, patchAccount, LOW_PRIORITY_TIP, RESERVE_TIP } from '../web/src/acct-items.js'
 
 const labels = (a) => accountMenuItems(a).map((i) => (i.sep ? '---' : i.label))
 const base = { id: 'A', label: 'Work', quarantine: false, lowPriority: false, signedIn: false }
 
 test('a regular account: Rename, Quarantine, Low priority, a separator, Remove', () => {
-  assert.deepEqual(labels(base), ['Rename', 'Quarantine', 'Low priority', '---', 'Remove'])
+  assert.deepEqual(labels(base), ['Rename', 'Quarantine', 'Low priority', 'Reserve weekly usage…', '---', 'Remove'])
 })
 test('quarantine and low priority flip their labels', () => {
-  assert.deepEqual(labels({ ...base, quarantine: true }), ['Rename', 'Make regular', 'Low priority', '---', 'Remove'])
-  assert.deepEqual(labels({ ...base, lowPriority: true }), ['Rename', 'Quarantine', 'Make regular priority', '---', 'Remove'])
-  assert.deepEqual(labels({ ...base, quarantine: true, lowPriority: true }), ['Rename', 'Make regular', 'Make regular priority', '---', 'Remove'])
+  assert.deepEqual(labels({ ...base, quarantine: true }), ['Rename', 'Make regular', 'Low priority', 'Reserve weekly usage…', '---', 'Remove'])
+  assert.deepEqual(labels({ ...base, lowPriority: true }), ['Rename', 'Quarantine', 'Make regular priority', 'Reserve weekly usage…', '---', 'Remove'])
+  assert.deepEqual(labels({ ...base, quarantine: true, lowPriority: true }), ['Rename', 'Make regular', 'Make regular priority', 'Reserve weekly usage…', '---', 'Remove'])
 })
 test('Remove is last and styled as danger', () => {
   const last = accountMenuItems(base).at(-1)
@@ -21,7 +21,7 @@ test('Remove is last and styled as danger', () => {
   assert.equal(last.danger, true)
 })
 test('Remove (and its separator) is hidden for the signed-in account', () => {
-  assert.deepEqual(labels({ ...base, signedIn: true }), ['Rename', 'Quarantine', 'Low priority'])
+  assert.deepEqual(labels({ ...base, signedIn: true }), ['Rename', 'Quarantine', 'Low priority', 'Reserve weekly usage…'])
 })
 test('a missing lowPriority (an older server) reads as regular priority', () => {
   const { lowPriority, ...old } = base
@@ -30,6 +30,16 @@ test('a missing lowPriority (an older server) reads as regular priority', () => 
 test('the Low priority item carries the explanation', () => {
   assert.equal(accountMenuItems(base).find((i) => i.act === 'lowpriority').title, LOW_PRIORITY_TIP)
   assert.match(LOW_PRIORITY_TIP, /^Used only when it would otherwise go to waste/)
+})
+
+test('the reserve item shows the current percent and carries the explanation', () => {
+  const off = accountMenuItems(base).find((i) => i.act === 'reserve')
+  assert.equal(off.label, 'Reserve weekly usage…')
+  assert.equal(off.popup, true)
+  assert.equal(off.title, RESERVE_TIP)
+  const on = accountMenuItems({ ...base, weeklyReserve: 20 }).find((i) => i.act === 'reserve')
+  assert.equal(on.label, 'Weekly reserve: 20%…')
+  assert.equal(accountMenuItems({ ...base, weeklyReserve: 0 }).find((i) => i.act === 'reserve').label, 'Reserve weekly usage…')
 })
 
 function fakeFetch(res) {

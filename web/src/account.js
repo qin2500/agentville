@@ -7,7 +7,7 @@
 import { icon, esc } from './ui.js';
 import { pauseToggleHTML } from './usage-pause.js';
 import { createAccountMenu } from './acctmenu.js';
-import { patchAccount, LOW_PRIORITY_TIP, isLoginExpired } from './acct-items.js';
+import { patchAccount, LOW_PRIORITY_TIP, RESERVE_TIP, isLoginExpired } from './acct-items.js';
 import { resetGlow } from './reset-glow.js';
 import { handoffsHTML, loadHandoffs, handoffAction } from './handoffs.js';
 
@@ -154,8 +154,8 @@ export function createAccount(app, { open: openAgent, termName }) {
   }
   const glowText = g => g.reserved ? `10% kept for you · ${g.resetsAt ? `back in ${until(g.resetsAt)}` : 'back time unknown'}` : `${g.state === 'week' ? 'week' : '5-hour'} ${g.low ? 'almost out' : 'out'} · ${g.resetsAt ? `${g.low ? 'resets' : 'back'} in ${until(g.resetsAt)}` : g.low ? 'reset time unknown' : 'back time unknown'}`;
   const glowTip = g => g.low ? `${g.state === 'week' ? 'Weekly' : '5-hour'} limit almost reached; ${glowText(g)}. The tint fills as the window nears its reset.` : g.reserved ? `${glowText(g)}. Agentville stops using a low-priority account here so you always have some left.` : g.state === 'week' ? `Weekly limit reached; ${glowText(g)}. The tint fills as the week window nears its reset.` : `5-hour limit reached; ${glowText(g)}. The tint fills as the window nears its reset.`;
-  function rowHTML({ id, name, tip, plan, active, switchBtn, actions, usage, edit, quarantine, lowPriority, company, menu, sub }) {
-    const pills = `${plan ? `<span class="acct-pill">${esc(plan)}</span>` : ''}${company ? `<span class="acct-pill work" title="${esc(PILL_WORK)}">work</span>` : ''}${lowPriority ? `<span class="acct-pill lp" title="${esc(LOW_PRIORITY_TIP)}">Low priority</span>` : ''}${quarantine ? `<span class="acct-pill q" title="${PILL_Q}">Quarantine</span>` : ''}`;
+  function rowHTML({ id, name, tip, plan, active, switchBtn, actions, usage, edit, quarantine, lowPriority, weeklyReserve, company, menu, sub }) {
+    const pills = `${plan ? `<span class="acct-pill">${esc(plan)}</span>` : ''}${company ? `<span class="acct-pill work" title="${esc(PILL_WORK)}">work</span>` : ''}${lowPriority ? `<span class="acct-pill lp" title="${esc(LOW_PRIORITY_TIP)}">Low priority</span>` : ''}${weeklyReserve > 0 ? `<span class="acct-pill rsv" title="${esc(RESERVE_TIP)}">Keeps ${weeklyReserve}%</span>` : ''}${quarantine ? `<span class="acct-pill q" title="${PILL_Q}">Quarantine</span>` : ''}`;
     const more = menu ? `<button class="acct-more" type="button" data-more="${esc(id)}" data-key="more:${esc(id)}" aria-haspopup="menu" aria-label="Actions for ${esc(name)}" title="Rename, quarantine, low priority, remove (or right-click)">⋯</button>` : '';
     const l2 = usage ? `<div class="acct-l2" data-usage="${esc(id)}">${usageHTML(id)}${company ? lastResortHTML(id) : ''}</div>` : sub || actions ? `<div class="acct-l2">${sub ? `<span class="acct-note">${esc(sub)}</span>` : ''}${actions || ''}</div>` : '';
     const u = usage ? A.usage.get(id) : null;
@@ -169,12 +169,26 @@ export function createAccount(app, { open: openAgent, termName }) {
       <div class="acct-l1"><span class="acct-dot${active ? ' on' : ''}" role="img" aria-label="${active ? 'Active' : 'Not active'}" title="${active ? 'Active' : 'Not active'}"></span><b class="acct-nm" title="${esc(tip || name)}">${esc(name)}</b>${pills}<span class="acct-ctl">${switchBtn || ''}${more}</span></div>
       ${l2.replace(/<\/div>$/, `${glowHint}</div>`)}${edit || ''}</li>`;
   }
+  /** The reserve popup's value check: whole numbers 0..90 only. */
+  function reserveState(v) {
+    const t = String(v ?? '').trim(), n = Number(t);
+    if (!t || !Number.isInteger(n) || n < 0 || n > 90) return { ok: false, n: null, hint: 'Enter a whole number from 0 to 90' };
+    return { ok: true, n, hint: n ? `Agentville stops using it when about ${n}% of the week is left` : 'No reserve' };
+  }
   function editHTML(a) {
     if (A.edit?.id !== a.id) return '';
     if (A.edit.mode === 'rename') {
       return `<form class="acct-edit" data-am-form="rename" data-id="${esc(a.id)}"><label class="sr" for="acct-rename">New name for ${esc(a.label)}</label>
         <input id="acct-rename" maxlength="60" autocomplete="off" spellcheck="false" value="${esc(A.edit.value)}" data-key="rename-input">
         <button class="primary" type="submit" data-key="rename-save">Save</button><button class="ghost" type="button" ${k('edit-cancel', a.id)}>Cancel</button></form>`;
+    }
+    if (A.edit.mode === 'reserve') {
+      const r = reserveState(A.edit.value);
+      return `<form class="acct-edit acct-reserve" data-am-form="reserve" data-id="${esc(a.id)}"><p class="acct-rsv-title" id="acct-rsv-t">Reserve weekly usage for ${esc(a.label)}</p>
+        <label class="acct-rsv-in"><span class="sr">Percent of the weekly limit to keep</span><input id="acct-reserve" type="number" min="0" max="90" step="5" inputmode="numeric" autocomplete="off" value="${esc(A.edit.value)}" aria-describedby="acct-rsv-hint" data-key="reserve-input"><span aria-hidden="true">%</span></label>
+        <span class="acct-rsv-q">${[10, 20, 30, 50].map(n => `<button class="ghost" type="button" data-am="reserve-set" data-n="${n}" data-id="${esc(a.id)}">${n}</button>`).join('')}</span>
+        <p class="acct-rsv-hint" id="acct-rsv-hint" aria-live="polite">${esc(r.hint)}</p>
+        <button class="primary" type="submit" data-key="reserve-save" ${r.ok ? '' : 'disabled'}>Save</button><button class="ghost" type="button" ${k('edit-cancel', a.id)}>Cancel</button></form>`;
     }
     return `<div class="acct-edit confirm"><p>Remove ${esc(a.label)}? Agentville forgets its saved login; the account itself isn't affected.</p>
       <button class="primary danger" type="button" ${k('remove-confirm', a.id)}>Remove</button><button class="ghost" type="button" ${k('edit-cancel', a.id)}>Cancel</button></div>`;
@@ -211,7 +225,7 @@ export function createAccount(app, { open: openAgent, termName }) {
         const banned = onWork && a.quarantine;
         const name = a.email || a.label;
         rows += rowHTML({
-          id: a.id, name: a.label, tip: a.email && a.email !== a.label ? `${a.label} (${a.email})` : name, plan, active: cur === a.id, usage: true, edit: editHTML(a), quarantine: a.quarantine, lowPriority: a.lowPriority, company: a.orgKind !== 'personal', menu: true,
+          id: a.id, name: a.label, tip: a.email && a.email !== a.label ? `${a.label} (${a.email})` : name, plan, active: cur === a.id, usage: true, edit: editHTML(a), quarantine: a.quarantine, lowPriority: a.lowPriority, weeklyReserve: a.weeklyReserve, company: a.orgKind !== 'personal', menu: true,
           switchBtn: cur === a.id || banned ? '' : sw(a.id, a.label),
           sub: banned ? 'Not on the work Wi-Fi' : '',
         });
@@ -376,13 +390,28 @@ export function createAccount(app, { open: openAgent, termName }) {
   pop.addEventListener('input', e => {
     if (e.target.id === 'acct-add-label') A.addLabel = e.target.value;
     if (e.target.id === 'acct-rename' && A.edit) A.edit.value = e.target.value;
+    if (e.target.id === 'acct-reserve' && A.edit) {
+      A.edit.value = e.target.value;
+      const r = reserveState(A.edit.value), f = e.target.form;
+      f.querySelector('#acct-rsv-hint').textContent = r.hint;
+      f.querySelector('[data-key="reserve-save"]').disabled = !r.ok;
+    }
   });
   pop.addEventListener('submit', e => {
     e.preventDefault();
     const id = e.target.dataset.id;
+    if (e.target.dataset.amForm === 'reserve') {
+      const r = reserveState(A.edit?.value), a = accountOf(id);
+      if (!r.ok || !a) return;
+      const n = r.n;
+      return act('update', async () => { await patchAccount(fetch, id, { weeklyReserve: n }); A.edit = null; }, n ? `${a.label} keeps ${n}% of its week` : `${a.label} has no weekly reserve`).then(() => focusRow(id));
+    }
     act('rename', async () => { await send('PATCH', `/api/accounts/${encodeURIComponent(id)}`, { label: A.edit?.value || '' }); A.edit = null; }, 'Renamed');
   });
   pop.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && A.edit && e.target.closest?.('.acct-edit')) {
+      e.stopPropagation(); const id = A.edit.id; A.edit = null; renderMenu(); return focusRow(id);
+    }
     if (e.key === 'Enter' && e.target.id === 'acct-add-label') { e.preventDefault(); pop.querySelector('[data-am="finish"]')?.click(); }
   });
   pop.addEventListener('click', async e => {
@@ -392,6 +421,12 @@ export function createAccount(app, { open: openAgent, termName }) {
     const id = t.dataset.id;
     switch (t.dataset.am) {
       case 'refresh': return loadUsage(true);
+      case 'edit-cancel': A.edit = null; renderMenu(); return focusRow(id);
+      case 'reserve-set': {
+        if (!A.edit) return;
+        A.edit.value = t.dataset.n; renderMenu();
+        return pop.querySelector('#acct-reserve')?.focus();
+      }
       case 'toggle-sec': A.sec[id] = !A.sec[id]; saveSec(); return renderMenu();
       case 'toggle-more': A.footMore = !A.footMore; return renderMenu();
       case 'toggle-handoffs': A.hoOpen = !A.hoOpen; return renderMenu();
@@ -455,6 +490,7 @@ export function createAccount(app, { open: openAgent, termName }) {
       switch (action) {
         case 'rename': A.edit = { id, mode: 'rename', value: a.label || '' }; renderMenu(); return pop.querySelector('#acct-rename')?.select();
         case 'remove': A.edit = { id, mode: 'remove' }; renderMenu(); return pop.querySelector('[data-am="remove-confirm"]')?.focus();
+        case 'reserve': A.edit = { id, mode: 'reserve', value: String(a.weeklyReserve || 0) }; renderMenu(); return pop.querySelector('#acct-reserve')?.select();
         case 'quarantine': {
           const q = !a.quarantine;
           return act('update', () => patchAccount(fetch, id, { quarantine: q }), `${a.label} is now a ${q ? 'quarantine' : 'regular'} account`).then(() => focusRow(id));

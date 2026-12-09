@@ -979,3 +979,11 @@ body:has(.app.reduce-motion) .zenpill { transition: none; }
 .acct-vpn .primary { padding: var(--space-1) var(--space-3); font-size: 12px; }
 /* Start-up instruction files over Claude Code's limits (project header chip) */
 .projhead .chip.instr { color: var(--stalled); background: var(--stalled-bg); font-size: 11px; font-weight: 500; padding: 1px 8px; border-radius: 999px; margin-left: 8px; }
+/* Weekly reserve: the row pill and its inline popup in the Account menu */
+.acct-pill.rsv { color: var(--text-muted); }
+.acct-reserve { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+.acct-reserve .acct-rsv-title { flex-basis: 100%; margin: 0; font-weight: 600; }
+.acct-reserve .acct-rsv-in { display: flex; align-items: center; gap: 4px; flex: 0 0 auto; }
+.acct-reserve .acct-rsv-in input { width: 64px; flex: none; }
+.acct-reserve .acct-rsv-q { display: flex; gap: var(--space-1); }
+.acct-reserve .acct-rsv-hint { flex-basis: 100%; margin: 0; font-size: 12px; color: var(--text-muted); }
