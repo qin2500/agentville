@@ -105,7 +105,8 @@ export async function buildHelper({ home = os.homedir(), source = SOURCE, run = 
     const app = path.join(tmp, `${HELPER_NAME}.app`)
     await fsp.mkdir(path.join(app, 'Contents', 'MacOS'), { recursive: true })
     await fsp.mkdir(path.join(app, 'Contents', 'Resources'), { recursive: true })
-    const c = await run(swiftc.out.trim(), ['-O', '-o', path.join(app, 'Contents', 'MacOS', HELPER_EXE), source, '-framework', 'AppKit', '-framework', 'ApplicationServices'], 180_000)
+    // Through xcrun, never the resolved path: xcrun supplies the macOS SDK, without which swiftc can't find its standard library.
+    const c = await run('/usr/bin/xcrun', ['swiftc', '-O', '-o', path.join(app, 'Contents', 'MacOS', HELPER_EXE), source, '-framework', 'AppKit', '-framework', 'ApplicationServices'], 180_000)
     if (!c.ok) throw fail(500, `Couldn't build the helper: ${c.err.split('\n').find((l) => /error/.test(l)) || 'swiftc failed'}`)
     await fsp.writeFile(path.join(app, 'Contents', 'Info.plist'), plist(hash))
     if (icon && fs.existsSync(icon)) {

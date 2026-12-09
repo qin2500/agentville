@@ -297,8 +297,8 @@ function buildRig() {
   const runs = []
   const run = async (cmd, args) => {
     runs.push({ cmd, args })
-    if (cmd.endsWith('xcrun')) return { ok: true, out: '/fake/swiftc\n', err: '' }
-    if (cmd === '/fake/swiftc') { const o = args[args.indexOf('-o') + 1]; fs.writeFileSync(o, '#!/bin/sh\n', { mode: 0o755 }); return { ok: true, out: '', err: '' } }
+    if (cmd.endsWith('xcrun') && args[0] === '--find') return { ok: true, out: '/fake/swiftc\n', err: '' }
+    if (cmd.endsWith('xcrun') && args[0] === 'swiftc') { const o = args[args.indexOf('-o') + 1]; fs.writeFileSync(o, '#!/bin/sh\n', { mode: 0o755 }); return { ok: true, out: '', err: '' } }
     return { ok: true, out: '', err: '' }
   }
   return { home, source, runs, run }
@@ -318,7 +318,7 @@ test('buildHelper: builds the app bundle, signs it, and skips when the source is
   assert.ok(sign)
   const oi = sign.args.indexOf('--options')
   assert.ok(oi >= 0 && sign.args[oi + 1] === 'runtime')
-  assert.ok(b.runs.some((x) => x.cmd === '/fake/swiftc'))
+  assert.ok(b.runs.some((x) => x.cmd.endsWith('xcrun') && x.args[0] === 'swiftc'))
   const n = b.runs.length
   const r2 = await buildHelper({ home: b.home, source: b.source, run: b.run })
   assert.equal(r2.rebuilt, false)
@@ -328,11 +328,18 @@ test('buildHelper: a changed source rebuilds', async () => {
   const b = buildRig()
   await buildHelper({ home: b.home, source: b.source, run: b.run })
   fs.writeFileSync(b.source, 'print("v2")\n')
-  const n = b.runs.filter((x) => x.cmd === '/fake/swiftc').length
+  const n = b.runs.filter((x) => x.cmd.endsWith('xcrun') && x.args[0] === 'swiftc').length
   const r = await buildHelper({ home: b.home, source: b.source, run: b.run })
   assert.equal(r.rebuilt, true)
-  assert.equal(b.runs.filter((x) => x.cmd === '/fake/swiftc').length, n + 1)
+  assert.equal(b.runs.filter((x) => x.cmd.endsWith('xcrun') && x.args[0] === 'swiftc').length, n + 1)
 })
+test('buildHelper compiles through xcrun (it supplies the SDK), never the resolved swiftc path', async () => {
+  const b = buildRig()
+  await buildHelper({ home: b.home, source: b.source, run: b.run })
+  assert.ok(!b.runs.some((x) => x.cmd === '/fake/swiftc'))
+  assert.ok(b.runs.some((x) => x.cmd === '/usr/bin/xcrun' && x.args[0] === 'swiftc'))
+})
+
 test('buildHelper: missing swiftc throws 409 mentioning Command Line Tools', async () => {
   const b = buildRig()
   const run = async (cmd) => (cmd.endsWith('xcrun') ? { ok: false, out: '', err: 'no' } : { ok: true, out: '', err: '' })
