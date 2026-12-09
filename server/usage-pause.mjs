@@ -130,8 +130,8 @@ export function createUsagePause({ dataDir, provider = 'claude', file: fileName 
     out.until = Number(s.until) || null
     out.reason = typeof s.reason === 'string' ? s.reason : null
     const list = (v) => (Array.isArray(v) ? v.filter((x) => x && typeof x.id === 'string') : [])
-    out.agents = list(s.agents).map((a) => ({ id: a.id, name: typeof a.name === 'string' ? a.name : '' }))
-    out.resumed = list(s.resumed).map((r) => ({ id: r.id, status: typeof r.status === 'string' ? r.status : 'failed' }))
+    out.agents = list(s.agents).map((a) => ({ id: a.id, name: typeof a.name === 'string' ? a.name : '', ...(Number(a.at) > 0 && { at: Number(a.at) }) }))
+    out.resumed = list(s.resumed).map((r) => ({ id: r.id, status: typeof r.status === 'string' ? r.status : 'failed', ...(Number(r.at) > 0 && { at: Number(r.at) }) }))
     out.deferred = list(s.deferred).map((d) => ({ id: d.id, name: typeof d.name === 'string' ? d.name : '', since: Number(d.since) || 0, at: Number(d.at) || 0 }))
     return out
   }
@@ -155,7 +155,7 @@ export function createUsagePause({ dataDir, provider = 'claude', file: fileName 
   async function tellPause(targets) {
     const results = []
     for (const t of targets) {
-      state.agents.push(t)
+      state.agents.push({ ...t, at: now() })
       await save()
       results.push({ id: t.id, status: (await send(t.id, pauseText)) ? 'sent' : 'failed' })
     }
@@ -201,7 +201,7 @@ export function createUsagePause({ dataDir, provider = 'claude', file: fileName 
     for (let i = 0; i < targets.length; i++) {
       if (i && staggerMs > 0) await sleep(staggerMs)
       // Recorded before the send: a restart in between skips it rather than sending it twice.
-      const entry = { id: targets[i].id, status: 'sending' }
+      const entry = { id: targets[i].id, status: 'sending', at: now() }
       state.resumed.push(entry)
       await save()
       entry.status = (await send(entry.id, resumeText)) ? 'sent' : 'failed'

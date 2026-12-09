@@ -42,6 +42,7 @@ import { createSampler, OUT_AT } from './autoswitch.mjs'
 import { createSubLimitNudger } from './sub-limit.mjs'
 import { createUsagePause, RESUME_TEXT } from './usage-pause.mjs'
 import { createLimitResume } from './limit-resume.mjs'
+import { loadActedStops } from './acted-stops.mjs'
 import { createSwitchCompact } from './switch-compact.mjs'
 import { createFolderPicker } from './pick-folder.mjs'
 import { createResearch } from './research.mjs'
@@ -966,6 +967,7 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
         }))
       }
       if (url.pathname === '/api/usage-pause' && req.method === 'GET') return send(res, 200, usagePause.info())
+      if (url.pathname === '/api/acted-stops' && req.method === 'GET') return send(res, 200, loadActedStops({ dataDir, agents: (await snapshot()).agents }))
       if (url.pathname === '/api/usage-pause' && req.method === 'POST') {
         if (!/^application\/json\b/.test(req.headers['content-type'] || '')) return send(res, 415, { error: 'Expected application/json' })
         return send(res, 200, await usagePause.setEnabled((await readBody(req))?.enabled))
