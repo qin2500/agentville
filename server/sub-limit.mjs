@@ -42,7 +42,7 @@ export function pending(agents, { covered = {}, changedAt = 0, now = Date.now() 
   const byParent = new Map()
   for (const a of agents || []) {
     const s = a?.limitStop
-    if (!a.parentId || a.bucket !== 'stalled' || !s || !SUB_KINDS.has(a.kind) || !(s.at > 0)) continue
+    if (!a.parentId || !s || !SUB_KINDS.has(a.kind) || !(s.at > 0)) continue
     if (now - s.at > MAX_AGE_MS) continue
     const list = byParent.get(a.parentId) || []
     list.push({ id: a.id, subId: subIdOf(a.id), at: s.at, resetsAt: s.resetsAt || null, kind: s.kind })

@@ -66,20 +66,22 @@ test('apiLimitOf reads the record fields, and the reset time only from the harne
   assert.equal(apiLimitOf({ ...limitRecord(0, 'Request failed'), quotaLimits: { status: 'rejected' } }).reason, 'Stopped by usage limit')
 })
 
-test('a sub-agent the usage limit terminated is stalled red, not Done; the parent says so', async () => {
+test('a sub-agent the usage limit terminated rests, not Done, and only its parent counts as stalled', async () => {
   const out = await agents()
   const a = out.find((x) => x.id === sid('aaa111'))
-  assert.deepEqual([a.bucket, a.severity, a.reason, a.role], ['stalled', 'error', 'Stopped by usage limit · resets 6:20pm', 'sub'])
+  assert.deepEqual([a.bucket, a.severity, a.reason, a.role], ['resting', null, 'Stopped by usage limit · resets 6:20pm', 'sub'])
   assert.equal(a.limitStop.kind, 'limit')
   assert.equal(a.limitStop.resetsAt, resetSec * 1000)
   assert.ok(Math.abs(a.limitStop.at - (Date.now() - 60_000)) < 5000)
   const c = out.find((x) => x.id === sid('ccc333'))
-  assert.deepEqual([c.bucket, c.severity, c.reason, c.limitStop.kind, c.limitStop.resetsAt], ['stalled', 'error', 'Stopped by an API error (500)', 'api', null])
+  assert.deepEqual([c.bucket, c.severity, c.reason, c.limitStop.kind, c.limitStop.resetsAt], ['resting', null, 'Stopped by an API error (500)', 'api', null])
   const d = out.find((x) => x.id === sid('ddd444'))
   assert.deepEqual([d.bucket, d.reason, d.limitStop], ['resting', 'Done', null])
   const p = out.find((x) => x.id === pid)
   assert.deepEqual([p.bucket, p.severity, p.reason], ['stalled', 'error', '3 sub-agents stopped by the usage limit or API errors'])
   assert.deepEqual(p.subsStopped, { count: 3, limit: 2, resetsAt: resetSec * 1000 })
+  // One stall and one error for the whole incident, on the lead.
+  assert.equal(out.filter((x) => x.severity === 'error').length, 1)
   assert.doesNotMatch(JSON.stringify(out), /TOPSECRET|hit your|All done/)
 })
 
@@ -132,7 +134,7 @@ test('Codex: a child thread stopped by the usage limit error code', async () => 
     { type: 'event_msg', timestamp: iso(7000), payload: { type: 'error', message: SECRET, codex_error_info: 'usage_limit_exceeded' } }])
   const out = await agents()
   const c = out.find((x) => x.id === `codex:${C}`)
-  assert.deepEqual([c.bucket, c.severity, c.reason, c.limitStop?.kind], ['stalled', 'error', 'Stopped by usage limit', 'limit'])
+  assert.deepEqual([c.bucket, c.severity, c.reason, c.limitStop?.kind], ['resting', null, 'Stopped by usage limit', 'limit'])
   assert.doesNotMatch(JSON.stringify(c), /TOPSECRET/)
   fs.rmSync(codex, { recursive: true, force: true })
 })
@@ -154,6 +156,13 @@ function harness({ list, changedAt = 0, room = true, deliverOk = true, now = T0 
   })
   return { env, nudger, dir }
 }
+
+test('stopped sub-agents rest in the list and still reach the nudge', async () => {
+  const list = [parent('P', { bucket: 'building' }), { ...stopped('a1', 'P', T0), bucket: 'resting' }]
+  const { env, nudger } = harness({ list, changedAt: T0 + 30_000 })
+  assert.deepEqual(await nudger.tick(), ['P'])
+  assert.match(env.sent[0].text, /^One of your sub-agents was stopped/)
+})
 
 test('nothing until the account changes or the reset passes; then one message per parent', async () => {
   const list = [parent('P'), stopped('a1', 'P', T0), stopped('a2', 'P', T0 + 1000), parent('Q'), stopped('b1', 'Q', T0, { resetsAt: T0 + 30 * 60e3 })]

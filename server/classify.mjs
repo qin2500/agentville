@@ -187,6 +187,13 @@ export function build(facts, overrides = {}, now = Date.now(), prep = null, note
     if (b.bucket === 'building' || b.bucket === 'resting' || own) continue
     final.set(p, { bucket: 'stalled', reason: subsStopped(list), reasonSource: 'children', since: Math.max(...list.map((s) => s.at)) || b.since })
   }
+  // The stopped sub-agents themselves rest: only their lead can resume them (sub-limit.mjs tells it to), so each
+  // one is not a separate stall or error in the counts. They keep their reason and `limitStop`, and the lead
+  // carries the count above while it is idle. One that lost its parent from the list stays stalled.
+  for (const [id, p] of parentOf) {
+    const f = final.get(id)
+    if (p && byId.has(p) && f.bucket === 'stalled' && limitStopOf(byId.get(id))) final.set(id, { ...f, bucket: 'resting', subStop: true })
+  }
 
   const hasKids = (id) => children.get(id).length > 0 || (byId.get(id).fanAgents || 0) > 0
   const detected = new Map()
@@ -241,7 +248,7 @@ export function build(facts, overrides = {}, now = Date.now(), prep = null, note
       // Stalled on a dialog it can't get past without a click: 'permission' | 'question' | 'plan'.
       prompt: c.bucket === 'stalled' && c.prompt ? c.prompt : null,
       // A sub-agent the API terminated: when, and when the limit resets (ms, or null).
-      limitStop: c.bucket === 'stalled' ? limitStopOf(a) : null,
+      limitStop: c.bucket === 'stalled' || c.subStop ? limitStopOf(a) : null,
       // On a parent: its children the API terminated, { count, limit (how many by the usage limit), resetsAt }.
       subsStopped: stoppedKids.has(a.id) ? { count: stoppedKids.get(a.id).length, limit: stoppedKids.get(a.id).filter((s) => s.kind === 'limit').length,
         resetsAt: Math.max(0, ...stoppedKids.get(a.id).map((s) => s.resetsAt || 0)) || null } : null,
