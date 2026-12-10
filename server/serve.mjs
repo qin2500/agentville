@@ -43,6 +43,7 @@ import { createSubLimitNudger } from './sub-limit.mjs'
 import { createUsagePause, RESUME_TEXT } from './usage-pause.mjs'
 import { createLimitResume } from './limit-resume.mjs'
 import { loadActedStops } from './acted-stops.mjs'
+import { loadPoolPressure } from './pool-pressure.mjs'
 import { createSwitchCompact } from './switch-compact.mjs'
 import { createFolderPicker } from './pick-folder.mjs'
 import { createResearch } from './research.mjs'
@@ -968,6 +969,7 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
       }
       if (url.pathname === '/api/usage-pause' && req.method === 'GET') return send(res, 200, usagePause.info())
       if (url.pathname === '/api/acted-stops' && req.method === 'GET') return send(res, 200, loadActedStops({ dataDir, agents: (await snapshot()).agents }))
+      if (url.pathname === '/api/pool-pressure' && req.method === 'GET') return send(res, 200, await poolPressureNow())
       if (url.pathname === '/api/usage-pause' && req.method === 'POST') {
         if (!/^application\/json\b/.test(req.headers['content-type'] || '')) return send(res, 415, { error: 'Expected application/json' })
         return send(res, 200, await usagePause.setEnabled((await readBody(req))?.enabled))
@@ -1386,6 +1388,17 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
       if (!e.status) logSafely(e)
     }
   })
+  // Pool pressure (GET /api/pool-pressure): computed from cached readings; also written to <dataDir>/pool-pressure.json each time and once a minute.
+  const poolPressureNow = async () => loadPoolPressure({
+    dataDir, agents: await snapshot().then((x) => x.agents).catch(() => []),
+    read: async () => ({
+      accounts: (await account.accounts.list()).accounts,
+      usage: (await account.accounts.usage()).accounts,
+      profile: await account.profile().catch(() => null),
+    }) })
+  const poolPressureTimer = setInterval(() => { poolPressureNow().catch(() => {}) }, 60_000)
+  poolPressureTimer.unref()
+  server.on('close', () => clearInterval(poolPressureTimer))
   // The usage sampler (and auto-switch) runs once a minute while the server is up. Under test it
   // runs only when AGENTVILLE_SAMPLE_MS names an interval (and accounts point at a fake home).
   const testing = process.env.AGENTVILLE_TEST === '1' || process.env.NODE_ENV === 'test'

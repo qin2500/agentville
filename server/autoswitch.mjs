@@ -199,7 +199,7 @@ const reserveFor = (u, id, lowPriority, company, reserves, isCompany = company.h
 /** The readings with the reserves applied: low-priority personal accounts and any account with a weekly reserve. */
 const reserved = (usage, lowPriority, company, reserves = new Map()) => (lowPriority?.size || reserves?.size
   ? new Map([...usage].map(([id, u]) => [id, reserveFor(u, id, lowPriority || new Set(), company, reserves || new Map())])) : usage)
-const lowOf = (list) => new Set(list.filter((a) => a.lowPriority === true).map((a) => a.id))
+export const lowOf = (list) => new Set(list.filter((a) => a.lowPriority === true).map((a) => a.id))
 /** Map id -> weeklyReserve (1..90) for the accounts that keep one. */
 export const reservesOf = (list) => new Map(list.filter((a) => Number.isInteger(a.weeklyReserve) && a.weeklyReserve > 0).map((a) => [a.id, a.weeklyReserve]))
 /**
