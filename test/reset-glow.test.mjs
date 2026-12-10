@@ -18,7 +18,7 @@ test('5-hour out: progress is time elapsed in the window', () => {
 test('week out beats 5-hour out', () => {
   const g = resetGlow({ fiveHour: { used: 100, resetsAt: now + H }, weekly: { used: 99, resetsAt: now + 3.5 * 24 * H } }, now)
   assert.equal(g.state, 'week')
-  assert.ok(g.progress > 0.15 && g.progress < 0.25, `half a week left reads as early: ${g.progress}`)
+  assert.ok(g.progress > 0.35 && g.progress < 0.45, `half a week left reads as under half: ${g.progress}`)
 })
 test('98% counts as out (too little room to switch to)', () => {
   assert.equal(resetGlow({ weekly: { used: 98, resetsAt: now + H } }, now).state, 'week')
@@ -37,8 +37,9 @@ test('progress is clamped to 0..1', () => {
 })
 test('the week fills slowly far out and fast near the reset', () => {
   const at = (left) => resetGlow({ weekly: { used: 100, resetsAt: now + left } }, now).progress
-  assert.ok(at(36 * H) < 0.5, `a day and a half left is under half full: ${at(36 * H)}`)
-  assert.ok(at(H) > 0.7, `one hour left is mostly full: ${at(H)}`)
+  assert.ok(Math.abs(at(24 * H) - 0.75) < 1e-9, `one day left is three quarters full: ${at(24 * H)}`)
+  assert.ok(at(3.5 * 24 * H) < 0.5, `half the week left is under half full: ${at(3.5 * 24 * H)}`)
+  assert.ok(at(H) > 0.95, `one hour left is nearly full: ${at(H)}`)
   // Fills faster per hour in the last day than across days 2-3.
   assert.ok(at(H) - at(2 * H) > at(48 * H) - at(49 * H))
   assert.equal(at(0), 1)

@@ -5,7 +5,10 @@
 export const OUT_AT = 98;
 export const WINDOW_MS = { fiveHour: 5 * 3600e3, weekly: 7 * 86400e3 };
 
-export const WEEK_CURVE = 0.3; // exponent on the share of the week still to wait
+// The week bar is a power curve, progress = 1 - left^k (left = share of the week still to wait), pinned by one anchor:
+// with a day to go it reads WEEK_FULL_AT_DAY full. Solving 1 - (1/7)^k = 0.75 gives k = ln 4 / ln 7 ≈ 0.712.
+export const WEEK_FULL_AT_DAY = 0.75;
+export const WEEK_CURVE = Math.log(1 - WEEK_FULL_AT_DAY) / Math.log(1 / 7);
 
 // A low-priority account counts as out here: the server keeps at least 10 % of both windows free for the
 // person and stops 3 points early to absorb overshoot (LOW_PRIORITY_STOP_AT in server/autoswitch.mjs).
@@ -32,8 +35,8 @@ export function resetGlow(usage, now = Date.now(), { lowPriority = false } = {})
   const at = Number(usage[key].resetsAt);
   const known = Number.isFinite(at) && at > 0;
   const left = known ? Math.min(1, Math.max(0, (at - now) / WINDOW_MS[key])) : 1;
-  // The week fills on a curve: slowly while the reset is days away, fast in the last hours
-  // (1 day left = 44 %, 6 h = 63 %, 1 h = 78 %). Linear made a row look nearly back with a day still to go.
+  // The week fills on a curve that speeds up toward the reset: half the week left = 39 %, 1 day left = 75 %,
+  // 6 h = 91 %, 1 h = 97 %.
   const progress = known ? (key === 'weekly' ? 1 - left ** WEEK_CURVE : 1 - left) : 0;
   const glow = { state: key === 'weekly' ? 'week' : 'five', progress, resetsAt: known ? at : 0 };
   // Not yet out: held by the reserve (low priority) or almost out (regular, 91-97 %).
