@@ -387,7 +387,7 @@ export function createTermView(app, { termName, terminal, onClose, onFocus = () 
       if (c.disposed || !c.respawning) return;
       let state = 'pending';
       try {
-        const res = await fetch(`/api/term/${encodeURIComponent(c.id)}/job`);
+        const res = await fetch(`/api/term/${encodeURIComponent(c.id)}/job?since=${startedAt}`);
         if (res.ok) state = (await res.json().catch(() => ({}))).state || 'pending';
       } catch { /* server restarting: keep waiting */ }
       if (c.disposed || !c.respawning) return;

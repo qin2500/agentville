@@ -741,8 +741,13 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
       // Is a background job back? Polled by a pane whose attach client ended when the job respawned.
       const tj = /^\/api\/term\/([^/]+)\/job$/.exec(url.pathname)
       if (tj && req.method === 'GET') {
-        const a = (await snapshot()).agents.find((x) => x.id === decodeURIComponent(tj[1]))
-        const state = !a ? 'gone' : a.live ? 'live' : a.lifecycle === 'stopped' ? 'stopped' : 'pending'
+        // `since`: when the pane's attach ended. A scan from before then (snapshot() may serve one up to
+        // STALE_MS old) still shows the old process, so it only ever says 'pending'.
+        const since = Number(url.searchParams.get('since')) || 0
+        const snap = await snapshot()
+        const a = snap.agents.find((x) => x.id === decodeURIComponent(tj[1]))
+        const fresh = !since || (snap.serverTime || 0) > since + 1500
+        const state = !fresh ? 'pending' : !a ? 'gone' : a.live ? 'live' : a.lifecycle === 'stopped' ? 'stopped' : 'pending'
         return send(res, 200, { state })
       }
       const tm = /^\/api\/term\/([^/]+)(\/popout)?$/.exec(url.pathname)
