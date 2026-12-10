@@ -17,7 +17,7 @@
  * STALE_MS is extrapolated at the local pace, not trusted as current. An account picked by hand is left
  * only when it is really out (OUT_AT % or a limit hit). If the 5-hour window alone is the problem and it
  * resets within WAIT_RESET_MS, it stays (agents can wait); for Claude that is 0, so it always switches. The target needs TARGET_MIN_ROOM % room in both
- * windows; among accounts whose week resets within SOON_WEEK_MS the soonest reset wins, otherwise the one
+ * windows (leaving the pool needs POOL_LEAVE_MIN_ROOM %, a company seat that much below COMPANY_OUT_AT); among accounts whose week resets within SOON_WEEK_MS the soonest reset wins, otherwise the one
  * with the most weekly room. When the active account is really out and no account has that much room, the
  * last resort is the best account that is not out itself (FALLBACK_MIN_ROOM % of the week and
  * FALLBACK_MIN_FIVE_ROOM % of the 5-hour window left), most weekly room first: a nearly-used account beats
@@ -117,6 +117,7 @@ export const PROJECT_WITHIN_MS = 5 * 60e3 // the 5-hour window is projected to f
 export const STALE_MS = 2 * 60e3 // a reading older than this is extrapolated, not trusted
 export const WAIT_RESET_MS = 0 // 0 = never wait for a 5-hour reset: switch right away (user, 2026-11-30). A provider may tune it up.
 export const TARGET_MIN_ROOM = 20 // % room needed in both windows on a target
+export const POOL_LEAVE_MIN_ROOM = 40 // % room needed in both windows to leave the pool (fewer pool round trips; each one is a full-fleet cache rebuild)
 // Last resort when the active account is really out and nothing has TARGET_MIN_ROOM: an account that isn't out.
 export const FALLBACK_MIN_ROOM = 3 // weekly % it must have left
 export const FALLBACK_MIN_FIVE_ROOM = 10 // 5-hour % it must have left (less would empty within the cooldown)
@@ -303,8 +304,8 @@ export function parkTarget({ active, saved, usage, company = new Set(), onWork =
 /**
  * The pool (a shared Claude profile other people use too) is only a gap filler. It is entered automatically only when
  * the active account is really out and nothing else can run: no personal account (low-priority ones counted with
- * their reserve) and no usable company seat. On the pool, the sampler leaves it as soon as a personal account has
- * TARGET_MIN_ROOM in both windows (else a usable company seat), ignoring the cooldown and a hand pick, so the shared
+ * their reserve) and no usable company seat. On the pool, the sampler leaves it once a personal account has
+ * POOL_LEAVE_MIN_ROOM in both windows (else a usable company seat with that much room below COMPANY_OUT_AT), ignoring the cooldown and a hand pick, so the shared
  * pool is never drained by us. A failed switch to the pool keeps it out for POOL_RETRY_MS (the fleet pauses instead).
  * Until 2026-12-03 the pool was never chosen automatically (pool switches broke sessions on 2026-11-18).
  */
@@ -312,7 +313,7 @@ export const AUTO_POOL = true
 /** A limit stop this soon after a process start is the respawn carrying the old stop forward (poolStop). */
 export const RESTART_SETTLE_MS = 60_000
 export const POOL_RETRY_MS = 30 * 60e3
-export const POOL_NOTE = 'pool: every account is out; it is left as soon as one has room'
+export const POOL_NOTE = 'pool: every account is out; it is left once one has plenty of room'
 export const OFF_POOL_NOTE = 'off the shared pool: an account has room again'
 export const NO_TARGET_WHY = 'every account is out and the pool is not available'
 
@@ -357,7 +358,7 @@ export function extrapolate(u, { ageMs = 0, perHour = 0, ratio = 0 } = {}) {
  * reason) and, when no personal account has room, `park: true`.
  */
 export function decide({ enabled, active, saved, activeUsage, usage, limitHit, busy, lastAutoAt, lastRebalanceAt = 0, poolAvailable, now, onWork = false, quarantine = new Set(), prefer = false, rebalance = false, projectedMs = null, manual = false, retryAt = 0, lowPriority = new Set(), reserves = new Map(), company = new Set(), activeCompany = null, extraRose = false, leave = '', tuning = {} }) {
-  const T = { SWITCH_AT, OUT_AT, SOON_WEEK_MS, WAIT_RESET_MS, TARGET_MIN_ROOM, ...tuning } // a provider's overrides; Claude passes none
+  const T = { SWITCH_AT, OUT_AT, SOON_WEEK_MS, WAIT_RESET_MS, TARGET_MIN_ROOM, POOL_LEAVE_MIN_ROOM, ...tuning } // a provider's overrides; Claude passes none
   usage = reserved(usage, lowPriority, company, reserves)
   activeUsage = reserveFor(activeUsage, active, lowPriority, company, reserves, activeCompany ?? company.has(active))
   // On a company seat (a saved company entry, or a live login the caller says counts as one: unsaved, or unidentified
@@ -367,6 +368,14 @@ export function decide({ enabled, active, saved, activeUsage, usage, limitHit, b
   const coUsable = (id) => !companyBlock(usage.get(id), now, { active: false })
   const personalRoom = (id) => id !== active && !company.has(id) && !(onWork && quarantine.has(id)) && canRun(usage.get(id))
   const ok = (u) => u && !u.error && u.fiveHour && u.weekly && (u.fiveHour.none || 100 - u.fiveHour.used >= T.TARGET_MIN_ROOM) && 100 - u.weekly.used >= T.TARGET_MIN_ROOM
+  // Leaving the pool needs more room (POOL_LEAVE_MIN_ROOM): every pool switch is a full-fleet prompt-cache rebuild.
+  const okPool = (u) => u && !u.error && u.fiveHour && u.weekly && (u.fiveHour.none || 100 - u.fiveHour.used >= T.POOL_LEAVE_MIN_ROOM) && 100 - u.weekly.used >= T.POOL_LEAVE_MIN_ROOM
+  // A company seat leaving the pool: usable (coUsable) and POOL_LEAVE_MIN_ROOM % under COMPANY_OUT_AT on every window.
+  const coPoolUsable = (id) => {
+    if (!coUsable(id)) return false
+    const used = companyUsed(usage.get(id))
+    return !!used && COMPANY_OUT_AT - used.all >= T.POOL_LEAVE_MIN_ROOM
+  }
   // Off the work Wi-Fi quarantine accounts rank first; on it they aren't candidates at all.
   // Then, among accounts whose week resets within SOON_WEEK_MS, the soonest weekly reset (use it before it
   // expires), then the 5-hour reset; any other account ranks after those, by most weekly room.
@@ -396,10 +405,10 @@ export function decide({ enabled, active, saved, activeUsage, usage, limitHit, b
     if (!enabled) return { action: 'none', why: 'off' }
     if (busy) return { action: 'none', why: 'a switch is running' }
     if (retryAt && now < retryAt) return { action: 'none', why: 'backoff' }
-    const cand = hold(saved.filter((id) => !company.has(id) && ok(usage.get(id)) && !(onWork && quarantine.has(id))), (id) => usage.get(id))
+    const cand = hold(saved.filter((id) => !company.has(id) && okPool(usage.get(id)) && !(onWork && quarantine.has(id))), (id) => usage.get(id))
     const best = cand.kept.sort(order)[0]
     if (best) return { action: 'switch', to: best, why: 'off_pool', note: lowNote(best, usage.get(best), cand.alone) || OFF_POOL_NOTE }
-    const co = saved.filter((id) => company.has(id) && !(onWork && quarantine.has(id)) && coUsable(id)).sort(fbOrder)[0]
+    const co = saved.filter((id) => company.has(id) && !(onWork && quarantine.has(id)) && coPoolUsable(id)).sort(fbOrder)[0]
     if (co) return { action: 'switch', to: co, why: 'off_pool', lastResort: true, note: LAST_RESORT_NOTE }
     return { action: 'none', why: 'on the pool: no account has room yet' }
   }
