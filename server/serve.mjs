@@ -738,6 +738,13 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
         const e = await plain.create({ kind: body?.kind, cwd: body?.cwd, projects: knownProjects((await snapshot()).agents) })
         return send(res, 200, { id: e.id, kind: e.kind, name: e.title, cwd: e.cwd })
       }
+      // Is a background job back? Polled by a pane whose attach client ended when the job respawned.
+      const tj = /^\/api\/term\/([^/]+)\/job$/.exec(url.pathname)
+      if (tj && req.method === 'GET') {
+        const a = (await snapshot()).agents.find((x) => x.id === decodeURIComponent(tj[1]))
+        const state = !a ? 'gone' : a.live ? 'live' : a.lifecycle === 'stopped' ? 'stopped' : 'pending'
+        return send(res, 200, { state })
+      }
       const tm = /^\/api\/term\/([^/]+)(\/popout)?$/.exec(url.pathname)
       if (tm && (req.method === 'POST' || (req.method === 'DELETE' && !tm[2]))) {
         let reattach = null, size = null

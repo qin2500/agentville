@@ -36,6 +36,7 @@
 // next, ⌘⌃-arrows move a divider, ⌘⌃= equalizes, ⌘⇧W closes the focused pane (Ctrl+Alt / Ctrl+Shift
 // elsewhere).
 import * as Mux from './mux-model.js';
+import { shouldAutoReattach, nextStep, POLL_MS } from './term-reattach.js';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { SearchAddon } from '@xterm/addon-search';
@@ -255,6 +256,7 @@ export function createTermView(app, { termName, terminal, onClose, onFocus = () 
     dropSocket(c);
     c.busy = true;
     showErr(c, '');
+    clearTimeout(c.respawnTimer); c.respawnTimer = 0; c.respawning = false;
     if (!auto) { c.exited = false; c.restarting = false; c.tries = 0; c.boot = null; setNotice(c, ''); }
     setStatus(c, auto ? reconnecting(c) : 'Connecting…');
     let res, body;
@@ -281,6 +283,7 @@ export function createTermView(app, { termName, terminal, onClose, onFocus = () 
       return;
     }
     c.boot = body.boot || c.boot;
+    c.kind = body.kind || c.kind;
     const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/term/ws?ticket=${encodeURIComponent(body.ticket)}`);
     ws.binaryType = 'arraybuffer';
     c.ws = ws;
@@ -327,6 +330,7 @@ export function createTermView(app, { termName, terminal, onClose, onFocus = () 
         if (m.why === 'shutdown') { c.restarting = true; return; } // the server going down, not the process
         c.exited = true; c.live = false;
         setNotice(c, '');
+        if (shouldAutoReattach({ kind: c.kind, code: m.code, signal: m.signal, why: m.why, restarts: c.restarts })) { respawnWait(c); return; }
         setStatus(c, m.why === 'popout' ? `Popped out to ${termName()}` : m.why === 'idle' ? 'Ended after 10 idle minutes'
           : `Process exited (${m.signal ? `signal ${m.signal}` : `code ${m.code}`})`, { again: 'Start again' });
         app.refresh?.();
@@ -360,6 +364,39 @@ export function createTermView(app, { termName, terminal, onClose, onFocus = () 
     c.ws = null;
     ws.onmessage = ws.onclose = null;
     try { ws.close(1000); } catch { /* closed */ }
+  }
+
+  /**
+   * A background job's attach client exited cleanly: the job was respawned. Poll until it is live
+   * again and start the pane the way "Start again" does; give up (back to "Start again") if it was
+   * stopped or removed, or is not back within 3 minutes.
+   */
+  function respawnWait(c) {
+    c.restarts = [...(c.restarts || []), Date.now()];
+    c.respawning = true;
+    waiting(c, false);
+    setStatus(c, 'Session restarting — reconnecting…');
+    const startedAt = Date.now();
+    const giveUp = () => {
+      c.respawning = false;
+      setStatus(c, 'Process exited (code 0)', { again: 'Start again' });
+      app.refresh?.();
+    };
+    const poll = async () => {
+      c.respawnTimer = 0;
+      if (c.disposed || !c.respawning) return;
+      let state = 'pending';
+      try {
+        const res = await fetch(`/api/term/${encodeURIComponent(c.id)}/job`);
+        if (res.ok) state = (await res.json().catch(() => ({}))).state || 'pending';
+      } catch { /* server restarting: keep waiting */ }
+      if (c.disposed || !c.respawning) return;
+      const step = nextStep({ state, startedAt });
+      if (step === 'start') { connect(c); return; }
+      if (step === 'giveup') { giveUp(); return; }
+      c.respawnTimer = setTimeout(poll, POLL_MS);
+    };
+    c.respawnTimer = setTimeout(poll, POLL_MS);
   }
 
   /** The session ended while the page was away: say why, and leave it to "Start again". */
@@ -407,6 +444,10 @@ export function createTermView(app, { termName, terminal, onClose, onFocus = () 
 
   /** A key while there is no socket: it is not sent (see the top); say so and reconnect now. */
   function dropped(c) {
+    if (c.respawning) {
+      setNotice(c, 'Session restarting — what you just typed was not sent. Typing works again in a moment.', { dropped: true });
+      return;
+    }
     if (c.exited) {
       setNotice(c, 'Not sent: this session has ended. Use Start again to run it again.', { dropped: true });
       return;
