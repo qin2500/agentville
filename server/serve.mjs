@@ -1389,13 +1389,21 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
     }
   })
   // Pool pressure (GET /api/pool-pressure): computed from cached readings; also written to <dataDir>/pool-pressure.json each time and once a minute.
+  const ppMemory = {}
   const poolPressureNow = async () => loadPoolPressure({
-    dataDir, agents: await snapshot().then((x) => x.agents).catch(() => []),
-    read: async () => ({
-      accounts: (await account.accounts.list()).accounts,
-      usage: (await account.accounts.usage()).accounts,
-      profile: await account.profile().catch(() => null),
-    }) })
+    dataDir, memory: ppMemory, agents: await agentsOf('claude').catch(() => null),
+    // Cached data only: neither the route nor the timer may fetch usage or touch the Keychain.
+    read: async () => {
+      const part = async (f) => { try { return await f() } catch { return undefined } }
+      const accounts = await part(() => account.accounts.load())
+      const cached = account.accounts.cachedUsage()
+      return {
+        accounts, usage: [...cached].map(([id, v]) => ({ ...v, id })),
+        profile: await part(() => account.profile()) ?? null,
+        blocked: await part(async () => Boolean((await sampler.info()).blocked)),
+        usagePause: await part(() => usagePause.info().state),
+      }
+    } })
   const poolPressureTimer = setInterval(() => { poolPressureNow().catch(() => {}) }, 60_000)
   poolPressureTimer.unref()
   server.on('close', () => clearInterval(poolPressureTimer))

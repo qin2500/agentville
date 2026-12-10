@@ -18,7 +18,7 @@ export const GATE_STOP_MS = 60 * 60e3
 export const FILE_NAME = 'pool-pressure.json'
 const MAX_LOG_BYTES = 4 * 1024 * 1024
 
-const num = (v) => { const n = Number(v); return Number.isFinite(n) ? n : null }
+const num = (v) => { if (v == null || v === '') return null; const n = Number(v); return Number.isFinite(n) ? n : null }
 
 /** Does `name` match one of the patterns (exact, or prefix when the pattern ends in '*')? */
 export function matchesGate(name, patterns) {
@@ -30,8 +30,8 @@ export function matchesGate(name, patterns) {
 function roomOf(u) {
   if (!u || u.error) return null
   const left = (w) => (!w ? null : w.none ? 100 : Number.isFinite(w.used) ? 100 - w.used : null)
-  const rooms = [left(u.fiveHour), left(u.weekly)].filter((x) => x != null)
-  return rooms.length ? Math.max(0, Math.min(...rooms)) : null
+  const rooms = [left(u.fiveHour), left(u.weekly)]
+  return rooms.some((x) => x == null) ? null : Math.max(0, Math.min(...rooms))
 }
 
 /**
@@ -39,7 +39,8 @@ function roomOf(u) {
  * `usage`: their readings (`id`, `fiveHour`, `weekly`, `receivedAt`/`checkedAt`, `error`); `profile`: 'pool', 'personal'
  * or null when unknown; `accountLog`: parsed account-log.jsonl entries; `agents`: the snapshot's agents; `gateRoles`: patterns.
  */
-export function poolPressure({ accounts, usage, profile, accountLog, agents, gateRoles, now = Date.now() } = {}) {
+export function poolPressure({ accounts, usage, profile, accountLog, agents, gateRoles, gateRolesOk = true, blocked = null, usagePause = null,
+  lastGateStopAt = null, lastBlockedAt = null, now = Date.now() } = {}) {
   const list = (Array.isArray(accounts) ? accounts : []).filter((a) => a && typeof a === 'object' && typeof a.id === 'string')
   const readings = new Map((Array.isArray(usage) ? usage : []).filter((u) => u && typeof u.id === 'string').map((u) => [u.id, u]))
   const company = companyOf(list), low = lowOf(list), reserves = reservesOf(list)
@@ -58,37 +59,56 @@ export function poolPressure({ accounts, usage, profile, accountLog, agents, gat
     if (!isLow) allLow = false
     if (room != null && (bestRoom == null || room > bestRoom)) { bestRoom = room; bestAge = Math.max(0, age) }
   }
-  const stale = bestRoom == null || profile !== 'pool' && profile !== 'personal'
+  const stale = bestRoom == null || !Array.isArray(agents) || (profile !== 'pool' && profile !== 'personal')
   if (bestRoom == null) allLow = false // nothing readable: that is `stale`, not "every account low"
 
-  let lastPoolFlipAt = null
+  let lastPoolFlipAt = null, lastPoolStopAt = null
   for (const e of Array.isArray(accountLog) ? accountLog : []) {
+    if (e && e.action === 'autoswitch_blocked' && (e.provider || 'claude') === 'claude' && e.account === 'pool') {
+      const at = num(e.at)
+      if (at != null && (lastPoolStopAt == null || at > lastPoolStopAt)) lastPoolStopAt = at
+    }
     if (!e || (e.provider || 'claude') !== 'claude' || e.action !== 'switch' || e.restored) continue
     if (e.from !== 'pool' && e.to !== 'pool') continue
     const at = num(e.at)
     if (at != null && (lastPoolFlipAt == null || at > lastPoolFlipAt)) lastPoolFlipAt = at
   }
 
-  let gateLimitStops60m = 0
+  let gateLimitStops60m = 0, gateSeen = num(lastGateStopAt)
   for (const a of Array.isArray(agents) ? agents : []) {
     if (!a || typeof a !== 'object' || !matchesGate(a.name, gateRoles)) continue
     const at = num(a.limitStopAt) || num(a.limitStop?.at) || 0
-    if (at > 0 && at <= now + 60e3 && now - at <= GATE_STOP_MS) gateLimitStops60m++
+    if (at > 0 && at <= now + 60e3) {
+      if (gateSeen == null || at > gateSeen) gateSeen = at
+      if (now - at <= GATE_STOP_MS) gateLimitStops60m++
+    }
   }
+  // A stop that left the agents (limit-resume continued it) still holds for 60 min after it was seen.
+  if (gateLimitStops60m === 0 && gateSeen != null && gateSeen <= now + 60e3 && now - gateSeen <= GATE_STOP_MS) gateLimitStops60m = 1
+  const blockedNow = blocked === true, blockedKnown = blocked === true || blocked === false
+  const blockedSeen = blockedNow ? now : num(lastBlockedAt)
+  const pauseKnown = typeof usagePause === 'string' && usagePause !== ''
+  const paused = !pauseKnown || usagePause !== 'running'
 
   const onPool = profile === 'pool'
   const recentFlip = lastPoolFlipAt != null && now - lastPoolFlipAt < FLIP_MS
+  const recentBlocked = !blockedNow && blockedSeen != null && now - blockedSeen <= GATE_STOP_MS
   const reasons = []
   if (onPool) reasons.push('on_pool')
   if (allLow) reasons.push('all_low')
   if (gateLimitStops60m > 0) reasons.push('gate_limit_stop')
   if (stale) reasons.push('stale')
+  if (!gateRolesOk) reasons.push('gate_roles_unreadable')
+  if (blockedNow || !blockedKnown) reasons.push('blocked')
+  if (paused) reasons.push('usage_paused')
+  if (recentBlocked) reasons.push('recent_blocked')
   if (bestRoom != null && bestRoom < MIN_ROOM) reasons.push('room_below_30')
   if (recentFlip) reasons.push('recent_flip')
-  const red = onPool || allLow || gateLimitStops60m > 0 || stale
+  const red = onPool || allLow || gateLimitStops60m > 0 || stale || !gateRolesOk || blockedNow || !blockedKnown || paused
   const level = red ? 'RED' : reasons.length ? 'AMBER' : 'GREEN'
-  return { generatedAt: now, level, reasons,
-    inputs: { onPool, bestRoom, bestRoomAgeMs: bestAge, lastPoolFlipAt, allLow, gateLimitStops60m, stale } }
+  return { generatedAt: now, level, state: level, reasons, R: bestRoom, profile: onPool ? 'pool' : profile === 'personal' ? 'personal' : null,
+    readingAgeS: bestAge == null ? null : Math.round(bestAge / 1000), blocked: blockedNow, usagePause: pauseKnown ? usagePause : null, lastPoolStopAt,
+    inputs: { onPool, bestRoom, bestRoomAgeMs: bestAge, lastPoolFlipAt, allLow, gateLimitStops60m, stale, lastGateStopAt: gateSeen, lastBlockedAt: blockedSeen } }
 }
 
 /** Parsed account-log.jsonl entries (the last 4 MB, bad lines skipped). Never throws. */
@@ -109,13 +129,16 @@ function readLog(file) {
   } catch { return [] }
 }
 
-/** The gate name patterns from <dataDir>/gate-roles.json; [] when the file is missing or not a list. */
-export function readGateRoles(dataDir) {
+/** `{ roles, ok }`: the gate name patterns from <dataDir>/gate-roles.json. Missing file = empty list, ok; unreadable = not ok. */
+export function readGateRolesChecked(dataDir) {
+  let text
+  try { text = fs.readFileSync(path.join(dataDir, 'gate-roles.json'), 'utf8') } catch (e) { return { roles: [], ok: e?.code === 'ENOENT' } }
   try {
-    const j = JSON.parse(fs.readFileSync(path.join(dataDir, 'gate-roles.json'), 'utf8'))
-    return Array.isArray(j) ? j.filter((p) => typeof p === 'string' && p) : []
-  } catch { return [] }
+    const j = JSON.parse(text)
+    return Array.isArray(j) ? { roles: j.filter((p) => typeof p === 'string' && p), ok: true } : { roles: [], ok: false }
+  } catch { return { roles: [], ok: false } }
 }
+export const readGateRoles = (dataDir) => readGateRolesChecked(dataDir).roles
 
 /** Write the body to <dataDir>/pool-pressure.json atomically (tmp + rename). Never throws. */
 export function writePoolPressure(dataDir, body) {
@@ -128,21 +151,34 @@ export function writePoolPressure(dataDir, body) {
   } catch { try { fs.rmSync(tmp, { force: true }) } catch { /* nothing to clean */ } }
 }
 
+const FALLBACK = (now) => ({ generatedAt: now, level: 'RED', state: 'RED', reasons: ['stale'], R: null, profile: null, readingAgeS: null, blocked: false, usagePause: null, lastPoolStopAt: null,
+  inputs: { onPool: false, bestRoom: null, bestRoomAgeMs: null, lastPoolFlipAt: null, allLow: false, gateLimitStops60m: 0, stale: true, lastGateStopAt: null, lastBlockedAt: null } })
+
 /**
- * The GET /api/pool-pressure body; also written to the data dir. `read`: async `{ accounts, usage, profile }` (any
- * failure there reads as unknown, so RED); `agents`: the cached snapshot's agents. Never throws.
+ * The GET /api/pool-pressure body; also written to the data dir. `read`: async `{ accounts, usage, profile, blocked, usagePause }`
+ * (cached data only; a failed part reads as unknown, so RED); `agents`: the agents, or null when they could not be read.
+ * `memory`: an object kept by the caller; it remembers the last gate stop and the last blocked time, seeded from the previous file.
+ * Never throws.
  */
-export async function loadPoolPressure({ dataDir, read, agents, now = Date.now() } = {}) {
+export async function loadPoolPressure({ dataDir, read, agents, memory = {}, now = Date.now() } = {}) {
   let src = {}
   try { src = (await read?.()) || {} } catch { src = {} }
+  if (!memory.seeded) {
+    memory.seeded = true
+    try {
+      const prev = JSON.parse(fs.readFileSync(path.join(dataDir, FILE_NAME), 'utf8'))
+      memory.lastGateStopAt = num(prev?.inputs?.lastGateStopAt); memory.lastBlockedAt = num(prev?.inputs?.lastBlockedAt)
+    } catch { /* first run */ }
+  }
   let body
   try {
+    const g = readGateRolesChecked(dataDir)
     body = poolPressure({ accounts: src.accounts, usage: src.usage, profile: src.profile ?? null, agents,
-      accountLog: readLog(path.join(dataDir, 'account-log.jsonl')), gateRoles: readGateRoles(dataDir), now })
-  } catch {
-    body = { generatedAt: now, level: 'RED', reasons: ['stale'],
-      inputs: { onPool: false, bestRoom: null, bestRoomAgeMs: null, lastPoolFlipAt: null, allLow: false, gateLimitStops60m: 0, stale: true } }
-  }
+      accountLog: readLog(path.join(dataDir, 'account-log.jsonl')), gateRoles: g.roles, gateRolesOk: g.ok,
+      blocked: typeof src.blocked === 'boolean' ? src.blocked : null, usagePause: src.usagePause ?? null,
+      lastGateStopAt: memory.lastGateStopAt ?? null, lastBlockedAt: memory.lastBlockedAt ?? null, now })
+    memory.lastGateStopAt = body.inputs.lastGateStopAt; memory.lastBlockedAt = body.inputs.lastBlockedAt
+  } catch { body = FALLBACK(now) }
   writePoolPressure(dataDir, body)
   return body
 }
