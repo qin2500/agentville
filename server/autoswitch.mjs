@@ -981,8 +981,9 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     let failed = false
     try {
       // An optional rebalance (the active account still has room) leaves busy jobs pending until their turn ends;
-      // every other automatic switch is out of usage, or as urgent, and restarts them as before.
-      const out = await account.switchTo({ to: d.to }, await agents(), { auto: true, why, reason: d.optional ? 'rebalance' : 'out' })
+      // Leaving the pool for an account with room is deferred the same way ('off_pool'). Every other automatic switch
+      // (including entering the pool, which means every account is out) is urgent and restarts them as before.
+      const out = await account.switchTo({ to: d.to }, await agents(), { auto: true, why, reason: d.optional ? 'rebalance' : d.why === 'off_pool' ? 'off_pool' : 'out' })
       failed = Boolean(out.restored) // rolled back: the account did not change
       if (!failed) { state.lastAutoAt = at; if (d.optional) state.lastRebalanceAt = at; if (info.model && d.why === 'limit') state.lastModelHopAt = at } // the cooldown starts with a switch that worked; retryAt governs failures
       const compacted = (out.compaction || []).filter((c) => c.status === 'compacted').length

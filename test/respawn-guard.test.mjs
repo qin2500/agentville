@@ -28,7 +28,7 @@ const POOL_ENV = { ANTHROPIC_BASE_URL: 'https://gw.example', ANTHROPIC_AUTH_TOKE
  * both jobs carrying pool flags, so an A -> B switch restarts them. `activity(short, now)` and `stopped(short, now)`
  * fake the job registry and the scheduler's stop record.
  */
-function setup({ pool = false, activity = () => 'idle', stopped = () => 0 } = {}) {
+function setup({ pool = false, activity = () => 'idle', stopped = () => 0, onProfile } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agentville-respawn-guard-'))
   const home = path.join(root, 'claude')
   fs.mkdirSync(path.join(home, 'sessions'), { recursive: true })
@@ -59,7 +59,7 @@ function setup({ pool = false, activity = () => 'idle', stopped = () => 0 } = {}
     dataDir, claudeHome: () => home, accounts, run, bin: async () => '/fake/claude', blocked: () => '', compactor: null,
     activity: async (short) => activity(short, clock.t), stopped: async (short) => stopped(short, clock.t),
     now: () => clock.t, sleep: async (ms) => { clock.t += ms; await new Promise(setImmediate) },
-    idleMs: () => IDLE_MS, everyMs: () => 3_000,
+    idleMs: () => IDLE_MS, everyMs: () => 3_000, ...(onProfile && { onProfile }),
   })
   const agents = JOBS.map((j) => ({ id: `agent-${j}`, jobId: j, live: true, harness: 'claude-code', kind: 'job' }))
   const log = () => fs.readFileSync(path.join(dataDir, 'account-log.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l))
@@ -263,4 +263,63 @@ test('jobStoppedAt: a failed or limit-parked record gives its time; working, a q
     assert.equal(await jobStoppedAt(home, 'aaaa0001'), 0)
     assert.equal(await jobStoppedAt(home, 'ffff0000'), 0)
   } finally { fs.rmSync(home, { recursive: true, force: true }) }
+})
+
+test('off_pool: leaving the pool restarts the idle job now and leaves the busy one pending until idle', async () => {
+  let busyUntil = 0
+  const t = setup({ pool: true, activity: (short, now) => (short === 'aaaa0001' && now < busyUntil ? 'busy' : 'idle') })
+  try {
+    busyUntil = t.clock.t + 45 * MIN
+    const out = await t.account.switchTo({ to: 'personal' }, t.agents, { auto: true, reason: 'off_pool', why: { reason: 'off_pool' } })
+    assert.deepEqual(statuses(out), [['aaaa0001', 'pending'], ['aaaa0002', 'respawned']])
+    assert.deepEqual(ids(t.calls), ['aaaa0002'])
+    const entry = t.log().at(-1)
+    assert.equal(entry.restarts, 'deferred')
+    assert.equal(entry.why.reason, 'off_pool')
+    t.clock.t += 20 * MIN
+    for (let i = 0; i < 20; i++) await new Promise(setImmediate)
+    assert.deepEqual(ids(t.calls), ['aaaa0002'], 'never given up on while busy')
+    await t.account.settled()
+    assert.deepEqual(ids(t.calls), ['aaaa0002', 'aaaa0001'])
+    assert.ok(t.calls[1].at >= busyUntil)
+  } finally { t.done() }
+})
+
+test('off_pool: the VPN hook runs once at the switch and does not wait for deferred jobs', async () => {
+  const hooks = []
+  let busy = true
+  const t = setup({ pool: true, activity: () => (busy ? 'busy' : 'idle'), onProfile: async (p) => { hooks.push([p, t.calls.length]); return null } })
+  try {
+    const out = await t.account.switchTo({ to: 'personal' }, t.agents, { auto: true, reason: 'off_pool' })
+    assert.deepEqual(hooks, [['personal', 0]], 'once, before any restart')
+    assert.deepEqual(statuses(out), [['aaaa0001', 'pending'], ['aaaa0002', 'pending']])
+    busy = false
+    await t.account.settled()
+    assert.deepEqual(hooks.length, 1)
+  } finally { t.done() }
+})
+
+test('entering the pool is still prompt: busy jobs wait the usual cap, then are left restart pending', async () => {
+  let busy = false
+  const t = setup({ pool: true, activity: () => (busy ? 'busy' : 'idle') })
+  try {
+    await t.account.switchTo({ to: 'personal' }, t.agents, { auto: true, reason: 'off_pool' })
+    t.clock.t += 11 * MIN // past the respawn guard
+    busy = true
+    const out = await t.account.switchTo({ to: 'pool' }, t.agents, { auto: true, reason: 'out' })
+    assert.equal(t.log().at(-1).restarts, undefined)
+    assert.ok(out.results.every((r) => r.status === 'waiting' || r.status === 'pending'))
+    assert.notEqual(out.results[0].detail, 'Busy: switch pending, restarts at its next turn boundary or when it stops')
+    busy = false
+    await t.account.settled()
+  } finally { t.done() }
+})
+
+test('a manual switch off the pool is still prompt (not deferred)', async () => {
+  const t = setup({ pool: true })
+  try {
+    const out = await t.account.switchTo({ to: 'personal' }, t.agents, { auto: true, reason: 'manual' })
+    assert.deepEqual(statuses(out), [['aaaa0001', 'respawned'], ['aaaa0002', 'respawned']])
+    assert.equal(t.log().at(-1).restarts, undefined)
+  } finally { t.done() }
 })

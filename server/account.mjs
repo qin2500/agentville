@@ -921,7 +921,9 @@ export function createAccount({
    * autoswitch, written to the audit log (`why`: reason, readings, limit-hit agent ids). `reason`: how promptly
    * jobs are restarted: 'out' (out of usage; autoswitch's default) and 'manual' (by hand; the default without `auto`)
    * wait up to the idle cap for a turn boundary; 'rebalance' (an optional switch: the old account still has room)
-   * restarts only idle or stopped jobs now and leaves busy ones pending until their turn ends, however long.
+   * and 'off_pool' (auto-switch leaving the shared pool for a personal or company account) restart only idle or
+   * stopped jobs now and leave busy ones pending until their turn ends, however long. The two differ only in the
+   * name logs and callers see. The VPN hook (`onProfile`) still runs once, at the switch, and never waits for them.
    */
   async function switchTo(body, agents, { auto = false, why, reason } = {}) {
     const blocked = isBlocked()
@@ -944,7 +946,7 @@ export function createAccount({
     busy = true
     generation++
     const meta = { auto: auto === true, ...(plainWhy(why) && { why: plainWhy(why) }) }
-    const defer = (reason ?? (auto ? 'out' : 'manual')) === 'rebalance'
+    const defer = ['rebalance', 'off_pool'].includes(reason ?? (auto ? 'out' : 'manual'))
     try {
       const settings = await readSettings()
       const from = profileOf(settings)
