@@ -363,6 +363,9 @@ export function decide({ enabled, active, saved, activeUsage, usage, limitHit, b
   activeUsage = reserveFor(activeUsage, active, lowPriority, company, reserves, activeCompany ?? company.has(active))
   // On a company seat (a saved company entry, or a live login the caller says counts as one: unsaved, or unidentified
   // after a company seat). A company candidate is usable only by companyBlock (fresh, extra usage off, margin).
+  // The toggle off means no automatic switch at all (owner, 2026-12-10): not off the pool, not off a company seat,
+  // not out of quarantine. Every switch is then by hand.
+  if (!enabled) return { action: 'none', why: 'off' }
   const onCompany = activeCompany ?? company.has(active)
   const banned = onWork && quarantine.has(active)
   const coUsable = (id) => !companyBlock(usage.get(id), now, { active: false })
@@ -402,7 +405,6 @@ export function decide({ enabled, active, saved, activeUsage, usage, limitHit, b
 
   // On the shared pool: leave it for any account with real room (personal first, then a usable company seat).
   if (active === 'pool') {
-    if (!enabled) return { action: 'none', why: 'off' }
     if (busy) return { action: 'none', why: 'a switch is running' }
     if (retryAt && now < retryAt) return { action: 'none', why: 'backoff' }
     const cand = hold(saved.filter((id) => !company.has(id) && okPool(usage.get(id)) && !(onWork && quarantine.has(id))), (id) => usage.get(id))
@@ -431,7 +433,6 @@ export function decide({ enabled, active, saved, activeUsage, usage, limitHit, b
     }
   }
   if (!saved.includes(active)) return { action: 'none', why: 'not a saved account' }
-  if (!enabled && !banned) return { action: 'none', why: 'off' }
   if (busy) return { action: 'none', why: 'a switch is running' }
   if (retryAt && now < retryAt) return { action: 'none', why: 'backoff' } // after a failed attempt, on every path
   // Really out: the only thing that moves us off an account picked by hand.
@@ -569,8 +570,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     await load()
     state.enabled = enabled
     await save()
-    // Turned off: nothing would move a company login when it runs out, so get off a company seat now.
-    if (!enabled) await park('auto-switch was turned off')
+    // Off means off (owner, 2026-12-10): no switch at all, not even off a company seat. Until then turning it off parked one.
     return { enabled }
   }
 

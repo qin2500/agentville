@@ -195,9 +195,10 @@ test('sampler: everything exhausted goes to the pool; the toggle and a running s
 test('decide: quarantine accounts — gone at once on the work Wi-Fi, preferred elsewhere', () => {
   const quarantine = new Set(['B', 'D'])
   const fine = { fiveHour: w(20), weekly: w(10) }
-  // On the work Wi-Fi a quarantine account leaves at once: not out, auto-switch off, in cooldown.
-  const banned = { ...base, active: 'B', activeUsage: fine, onWork: true, quarantine, enabled: false, lastAutoAt: NOW - 1000 }
+  // On the work Wi-Fi a quarantine account leaves at once: not out, in cooldown. Auto-switch off holds it (off means off).
+  const banned = { ...base, active: 'B', activeUsage: fine, onWork: true, quarantine, lastAutoAt: NOW - 1000 }
   assert.deepEqual(decide(banned), { action: 'switch', to: 'C', why: 'quarantine' })
+  assert.equal(decide({ ...banned, enabled: false }).why, 'off')
   assert.equal(decide({ ...banned, busy: true }).why, 'a switch is running')
   // Even when every regular account is used up: the one that frees up soonest.
   const spent = new Map([['A', { fiveHour: w(100, 2 * 3600e3), weekly: w(40) }], ['C', { fiveHour: w(100, 600e3), weekly: w(99) }], ['D', fine]])

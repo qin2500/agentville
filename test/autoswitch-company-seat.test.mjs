@@ -83,9 +83,10 @@ test('B1: an unusable active seat with no personal room is parked on the persona
   assert.deepEqual([r.to, r.park, r.note], ['A', undefined, OFF_COMPANY_NOTE])
 })
 
-test('B3: the company rule runs before the toggle, the backoff, the cooldown and "not a saved account"', () => {
+test('B3: the company rule runs before the backoff, the cooldown and "not a saved account", never before the toggle', () => {
   const usage = [['A', ROOMY], ['B', OUT]]
-  for (const extra of [{ enabled: false }, { retryAt: NOW + 10 * MIN }, { lastAutoAt: NOW - MIN }, { manual: true },
+  assert.equal(run(cu(10, 10, { extra: { enabled: true } }), usage, { enabled: false }).why, 'off', 'off means off, even on an unusable seat')
+  for (const extra of [{ retryAt: NOW + 10 * MIN }, { lastAutoAt: NOW - MIN }, { manual: true },
     { active: 'X', activeCompany: true }, { active: null, activeCompany: true }]) {
     const d = run(cu(10, 10, { extra: { enabled: true } }), usage, extra)
     assert.deepEqual([d.action, d.to, d.why], ['switch', 'A', 'company'], JSON.stringify(extra))
@@ -181,8 +182,10 @@ test('sampler B2: a held-over company reading (rate-limited, 40 min old) is out;
   } finally { s.done() }
 })
 
-test('sampler B3: the toggle off, a backoff and tooBig do not keep the login on an unusable seat', async () => {
-  for (const state of [{ enabled: false }, { enabled: true, retryAt: NOW + 10 * MIN, failures: 2 }, { enabled: true, tooBig: { at: NOW } }]) {
+test('sampler B3: a backoff and tooBig do not keep the login on an unusable seat; the toggle off does', async () => {
+  { const r = rig({ reading: cu(COMPANY_OUT_AT, 10), usage: new Map([['A', ROOMY], ['B', OUT]]), state: { enabled: false } })
+    try { assert.equal((await r.sampler.tick()).action, 'none') } finally { r.done() } }
+  for (const state of [{ enabled: true, retryAt: NOW + 10 * MIN, failures: 2 }, { enabled: true, tooBig: { at: NOW } }]) {
     const r = rig({ reading: cu(COMPANY_OUT_AT, 10), usage: new Map([['A', ROOMY], ['B', OUT]]), state })
     try {
       const d = await r.sampler.tick()
@@ -228,11 +231,11 @@ test('sampler B3: a failed leave parks instead, and still reports blocked', asyn
   } finally { s.done() }
 })
 
-test('sampler B3: turning auto-switch off on a company seat parks it at once, usable or not; on a personal one nothing moves', async () => {
+test('sampler: turning auto-switch off moves nothing, on a company seat or a personal one', async () => {
   const r = rig({ reading: cu(10, 10), usage: new Map([['A', OUT], ['B', ROOMY]]) })
   try {
     assert.deepEqual(await r.sampler.setEnabled(false), { enabled: false })
-    assert.deepEqual(r.calls.map((c) => c.body.to), ['B'])
+    assert.deepEqual(r.calls.map((c) => c.body.to), [])
     assert.equal((await r.sampler.info()).enabled, false)
   } finally { r.done() }
   const s = rig({ active: 'A', reading: ROOMY, usage: new Map([['B', ROOMY], ['C', cu(10, 10)]]) })

@@ -987,3 +987,7 @@ body:has(.app.reduce-motion) .zenpill { transition: none; }
 .acct-reserve .acct-rsv-in input { width: 64px; flex: none; }
 .acct-reserve .acct-rsv-q { display: flex; gap: var(--space-1); }
 .acct-reserve .acct-rsv-hint { flex-basis: 100%; margin: 0; font-size: 12px; color: var(--text-muted); }
+
+/* Auto-switch toggle in the accounts window header */
+.acct-auto { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; margin-right: 8px; font-size: 12px; cursor: pointer; white-space: nowrap; }
+.acct-auto input { margin: 0; accent-color: var(--building, #3fb950); }

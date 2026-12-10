@@ -194,7 +194,7 @@ test('quarantine, the network ban and prefer', () => {
   // The ban wins over everything: off a quarantine account on the work Wi-Fi to a low-priority regular one.
   const ban = { ...withUsage([['B', u(w(10), w(10, DAY))]]), saved: ['A', 'B'], active: 'A', activeUsage: u(w(10), w(10, DAY)), onWork: true, quarantine: new Set(['A']), lowPriority: new Set(['B']), lastAutoAt: NOW - MIN }
   assert.deepEqual([decide(ban).action, decide(ban).to, decide(ban).why], ['switch', 'B', 'quarantine'])
-  assert.equal(decide({ ...ban, enabled: false }).to, 'B', 'toggle notwithstanding')
+  assert.equal(decide({ ...ban, enabled: false }).why, 'off', 'off means off, even for the ban')
   // On the work Wi-Fi a quarantine + low-priority account is never a candidate, however urgent.
   const work = withUsage([['B', u(w(97), w(50, 5 * DAY))], ['L', u(w(0), w(10, 20 * H))]], { onWork: true, quarantine: Q })
   assert.equal(decide(work).action, 'none')

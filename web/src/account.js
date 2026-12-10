@@ -275,7 +275,7 @@ export function createAccount(app, { open: openAgent, termName }) {
         <button class="ghost sm acct-ovf" type="button" ${k('toggle-more')} aria-expanded="${A.footMore}" aria-label="More account settings" title="More settings">⋯</button></div>
       ${A.footMore ? `<div class="acct-ovf-panel">${pause || '<p class="acct-note">No more settings available.</p>'}</div>` : ''}`;
     return `<div class="acctmenu">
-      <div class="acct-head"><h4 id="acct-menu-h">Accounts</h4><button class="linkbtn" type="button" ${k('refresh')} ${A.usageBusy ? 'disabled aria-busy="true"' : ''} aria-label="Refresh usage">${A.usageBusy ? 'Checking…' : '↻ Refresh'}</button></div>
+      <div class="acct-head"><h4 id="acct-menu-h">Accounts</h4>${autoToggleHTML()}<button class="linkbtn" type="button" ${k('refresh')} ${A.usageBusy ? 'disabled aria-busy="true"' : ''} aria-label="Refresh usage">${A.usageBusy ? 'Checking…' : '↻ Refresh'}</button></div>
       ${L?.network ? networkHTML(L.network, busy) : ''}
       ${vpnHTML(A.vpn, busy)}
       ${L?.network?.current.work && accountOf(cur)?.quarantine ? `<p class="acct-warn" role="alert"><b>${esc(nameOf(cur))} is a quarantine account and you're on the work Wi-Fi.</b> No regular account has room to switch to. Switch to one as soon as it frees up, or add one.</p>` : ''}
@@ -287,6 +287,12 @@ export function createAccount(app, { open: openAgent, termName }) {
       ${add}${gemAdding ? gemAdd : ''}
       ${foot}
       <p class="err" role="alert" ${A.menuErr ? '' : 'hidden'}>${esc(A.menuErr)}</p></div>`;
+  }
+  // Auto-switch on/off (server/autoswitch.mjs setEnabled). Off: no automatic switch at all, every switch is by hand.
+  function autoToggleHTML() {
+    const a = A.list?.autoSwitch;
+    if (!a) return '';
+    return `<label class="acct-auto" title="${a.enabled ? 'Agentville switches accounts (and the pool) by itself when one runs out.' : 'Off: Agentville never switches accounts by itself. You switch by hand.'}"><input type="checkbox" role="switch" data-acct-auto ${a.enabled ? 'checked' : ''} ${A.working === 'auto' ? 'disabled' : ''}>Auto-switch</label>`;
   }
   // Which network this is, and the one-time "this is the work Wi-Fi" mark (server/network.mjs).
   function networkHTML(n, busy) {
@@ -387,6 +393,11 @@ export function createAccount(app, { open: openAgent, termName }) {
     // Any account the list now shows without usage (e.g. the login just saved by "Add account") gets checked.
     if (A.list?.accounts.some(x => !A.usage.has(x.id))) await loadUsage(false);
   }
+  pop.addEventListener('change', e => {
+    if (!e.target.matches('[data-acct-auto]')) return;
+    const on = e.target.checked;
+    act('auto', () => send('POST', '/api/autoswitch', { enabled: on }), on ? 'Auto-switch on' : 'Auto-switch off: switches are by hand');
+  });
   pop.addEventListener('input', e => {
     if (e.target.id === 'acct-add-label') A.addLabel = e.target.value;
     if (e.target.id === 'acct-rename' && A.edit) A.edit.value = e.target.value;
