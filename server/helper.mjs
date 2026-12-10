@@ -9,7 +9,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { existsSync } from 'node:fs'
 import { spawn as nodeSpawn } from 'node:child_process'
-import { POOL_KEYS } from './account.mjs'
+import { POOL_KEYS, isPoolEnvKey } from './account.mjs'
 
 const DAILY_CAP = 300
 const MAX_OUT = 1_000_000
@@ -26,7 +26,7 @@ function claudeBinary() {
 async function buildEnv(settingsFile, src = process.env) {
   const env = {}
   for (const [k, v] of Object.entries(src)) {
-    if (STRIP.has(k) || k.startsWith('CLAUDE_CODE_') || k.startsWith('ANTHROPIC_') || POOL_KEYS.includes(k)) continue
+    if (STRIP.has(k) || k.startsWith('CLAUDE_CODE_') || k.startsWith('ANTHROPIC_') || isPoolEnvKey(k, v)) continue
     env[k] = v
   }
   try {

@@ -36,12 +36,22 @@ import { uuidOf } from './account-seat.mjs'
 import * as autoswitchRules from './autoswitch.mjs'
 import { createSwitchCompact } from './switch-compact.mjs'
 
-/** Settings env keys that make up the pool profile. */
+/**
+ * Settings env keys that make up the pool profile. Use isPoolEnvKey(key, value) for a real env
+ * entry: CLAUDE_CODE_SUBAGENT_MODEL counts only when its value is pool-specific (contains '/',
+ * like 'cc/...'); a plain alias such as 'sonnet' is a fleet-wide setting and stays put.
+ */
 export const POOL_KEYS = [
   'ANTHROPIC_BASE_URL', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY', 'ANTHROPIC_MODEL',
   'ANTHROPIC_DEFAULT_FABLE_MODEL', 'ANTHROPIC_DEFAULT_HAIKU_MODEL', 'ANTHROPIC_DEFAULT_OPUS_MODEL', 'ANTHROPIC_DEFAULT_SONNET_MODEL',
   'CLAUDE_CODE_SUBAGENT_MODEL', 'CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY', 'CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT',
 ]
+/** Is this env entry part of the pool profile? Same as POOL_KEYS, except a plain subagent model. */
+export function isPoolEnvKey(key, value) {
+  if (!POOL_KEYS.includes(key)) return false
+  if (key === 'CLAUDE_CODE_SUBAGENT_MODEL') return typeof value === 'string' && value.includes('/')
+  return true
+}
 // Claude hot-reloads settings with Object.assign: deleting a key leaves its old value in
 // running sessions. Replace routing/auth explicitly, without choosing any session model.
 export const PERSONAL_ROUTING_ENV = Object.freeze({
@@ -517,16 +527,16 @@ export function createAccount({
     else if (!preserveModelChoice && Array.isArray(saved.respawnFlags)) state.respawnFlags = saved.respawnFlags
     const was = saved.providerEnv && typeof saved.providerEnv === 'object' ? saved.providerEnv : {}
     const cur = state.providerEnv && typeof state.providerEnv === 'object' ? state.providerEnv : null
-    if (cur || POOL_KEYS.some((k) => Object.hasOwn(was, k))) {
+    if (cur || POOL_KEYS.some((k) => Object.hasOwn(was, k) && isPoolEnvKey(k, was[k]))) {
       // The saved key order first (so an untouched round trip is byte-identical), then keys added since.
       const now = cur || {}
-      const pool = (k) => POOL_KEYS.includes(k)
+      const pool = (k, v) => isPoolEnvKey(k, v)
       const env = {}
       for (const k of Object.keys(was)) {
-        if (pool(k)) env[k] = was[k]
+        if (pool(k, was[k])) env[k] = was[k]
         else if (Object.hasOwn(now, k)) env[k] = now[k]
       }
-      for (const [k, v] of Object.entries(now)) if (!pool(k) && !Object.hasOwn(env, k)) env[k] = v
+      for (const [k, v] of Object.entries(now)) if (!pool(k, v) && !Object.hasOwn(env, k)) env[k] = v
       state.providerEnv = env
     }
     const out = serializeLike(text, state)
@@ -556,7 +566,7 @@ export function createAccount({
     const settings = await readSettings() // re-read just before writing
     const env = settings.json.env || {}
     const stash = { savedAt: Date.now(), envOrder: Object.keys(env), env: {}, jobs: {} }
-    for (const k of POOL_KEYS) if (Object.hasOwn(env, k)) { stash.env[k] = env[k]; delete env[k] }
+    for (const k of POOL_KEYS) if (Object.hasOwn(env, k) && isPoolEnvKey(k, env[k])) { stash.env[k] = env[k]; delete env[k] }
     Object.assign(env, PERSONAL_ROUTING_ENV)
     for (const j of jobs) {
       const fresh = JSON.parse(await fsp.readFile(j.file, 'utf8'))
@@ -571,7 +581,7 @@ export function createAccount({
 
   const hasPool = (s) => {
     const flags = Array.isArray(s.respawnFlags) ? s.respawnFlags : []
-    return JSON.stringify(stripPoolModel(flags)) !== JSON.stringify(flags) || POOL_KEYS.some((k) => Object.hasOwn(s.providerEnv || {}, k))
+    return JSON.stringify(stripPoolModel(flags)) !== JSON.stringify(flags) || POOL_KEYS.some((k) => Object.hasOwn(s.providerEnv || {}, k) && isPoolEnvKey(k, s.providerEnv[k]))
   }
 
   /** Remove the pool model flag and pool env from each job's saved settings. -> the jobs that changed. */
@@ -583,7 +593,7 @@ export function createAccount({
       if (!hasPool(state)) continue
       if (Array.isArray(state.respawnFlags)) state.respawnFlags = stripPoolModel(state.respawnFlags)
       if (state.providerEnv && typeof state.providerEnv === 'object') {
-        for (const k of POOL_KEYS) delete state.providerEnv[k]
+        for (const k of POOL_KEYS) if (isPoolEnvKey(k, state.providerEnv[k])) delete state.providerEnv[k]
       }
       await touch(`jobs/${j.short}.json`)
       await writeAtomic(j.file, serializeLike(text, state))
