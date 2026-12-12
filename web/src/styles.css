@@ -518,10 +518,12 @@ li:hover > .openbtn, li:focus-within > .openbtn, .tw:hover > .openbtn, .tw:focus
 .acct-rows { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--space-1); }
 .pop ul.acct-rows { gap: 1px; }
 .acct-row { position: relative; display: grid; gap: 3px; padding: 6px 8px; border: 1px solid transparent; border-radius: var(--radius); }
-.acct-row[data-glow] { background-image: linear-gradient(90deg, color-mix(in srgb, var(--glow-c) 13%, transparent) 0, color-mix(in srgb, var(--glow-c) 8%, transparent) calc(var(--glow-p) - 12%), transparent calc(var(--glow-p) + 10%)); border-color: color-mix(in srgb, var(--glow-c) 14%, transparent); }
+.acct-row[data-glow] { background-image: linear-gradient(90deg, color-mix(in srgb, var(--glow-c0, var(--glow-c)) 13%, transparent) 0, color-mix(in srgb, var(--glow-c) 8%, transparent) calc(var(--glow-p) - 12%), transparent calc(var(--glow-p) + 10%)); border-color: color-mix(in srgb, var(--glow-c) 14%, transparent); }
 /* Hover and selection set background-color only, so the tint layer (background-image) stays put. */
 .acct-row[data-glow="five"] { --glow-c: var(--glow-five); }
-.acct-row[data-glow="week"] { --glow-c: var(--glow-week); }
+/* The week bar starts crimson and its leading edge turns blue (the "available" colour) as it fills; mixing in oklch
+   takes the short way round the hue wheel, through purple. --glow-p is the curved fill from reset-glow.js. */
+.acct-row[data-glow="week"] { --glow-c0: var(--glow-week); --glow-c: color-mix(in oklch, var(--glow-week), var(--glow-ready) var(--glow-p, 0%)); }
 .acct-row[data-glow="ready"], .acct-row[data-glow="active"] { background-image: linear-gradient(color-mix(in srgb, var(--glow-c) 8%, transparent), color-mix(in srgb, var(--glow-c) 8%, transparent)); border-color: color-mix(in srgb, var(--glow-c) 14%, transparent); }
 .acct-row[data-glow="ready"] { --glow-c: var(--glow-ready); }
 .acct-row[data-glow="active"], .acct-row.on[data-glow="active"] { --glow-c: var(--building); background-image: linear-gradient(color-mix(in srgb, var(--glow-c) 13%, transparent), color-mix(in srgb, var(--glow-c) 13%, transparent)); border-color: color-mix(in srgb, var(--glow-c) 30%, transparent); }
