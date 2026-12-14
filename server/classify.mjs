@@ -266,6 +266,9 @@ export function build(facts, overrides = {}, now = Date.now(), prep = null, note
       reopened: typeof a.reopened === 'string' && a.reopened ? a.reopened : null,
       // A launch that failed before it ran: no session exists, so there is nothing to open.
       neverStarted: a.neverStarted === true,
+      // An older copy of a relaunched job: the id of the current one (copies.mjs), else null. The current one: how many older copies.
+      replacedBy: typeof a.replacedBy === 'string' ? a.replacedBy : null,
+      olderCopies: Array.isArray(a.olderCopies) ? a.olderCopies.length : 0,
       hidden: o.hidden === true,
       important: o.important === true,
       overrides: Object.keys(o).length ? o : null,

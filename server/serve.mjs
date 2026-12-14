@@ -3,6 +3,7 @@
  * Env: AGENTVILLE_PORT (5275), AGENTVILLE_DATA_DIR, AGENTVILLE_CLAUDE_HOME, AGENTVILLE_CODEX_HOME.
  */
 import { logSafely } from './fsutil.mjs'
+import { reconcileCopies } from './copies.mjs'
 import http from 'node:http'
 import fs from 'node:fs'
 import fsp from 'node:fs/promises'
@@ -421,7 +422,9 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
     // Quiet for over QUIET_REMOVE_DAYS (not live, not Important): gone from every view, before any work.
     const { kept: facts, removed } = dropQuiet(scanned, overrides, now)
     quietIds = removed
-    const agents = build(facts, overrides, now, pending, {
+    // Same-name copies of a relaunched job: one current, older ones hidden, the user's marks carried over.
+    const marks = reconcileCopies(facts, overrides)
+    const agents = build(facts, marks, now, pending, {
       startedBy: (id) => launches.startedBy(id),
       handoff: handoffs ? (id) => handoffs.annotate(id) : undefined,
     })
@@ -477,7 +480,7 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
     if (sources.claude) {
       await restore.record(agents, now).catch(logSafely)
       const liveIds = new Set(agents.filter((a) => a.live).map((a) => a.id))
-      fleet.restore = await restore.summary({ important: (id) => overrides[id]?.important === true, live: (id) => liveIds.has(id), removed: (id) => removed.has(id), now }).catch(() => null)
+      fleet.restore = await restore.summary({ important: (id) => marks[id]?.important === true, live: (id) => liveIds.has(id), removed: (id) => removed.has(id), now }).catch(() => null)
     } else fleet.restore = null
     // Which terminal "Open" would use (nothing is opened here); null hides the button.
     const open = { terminal: (await detectTerminal())?.name ?? null }

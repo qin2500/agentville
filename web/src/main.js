@@ -212,8 +212,14 @@ app.openPlain = (kind, cwd) => plainTerm.open(kind, cwd); // the new-agent sheet
 app.openTerminal = id => {
   // An agent that runs inside a plain terminal opens that pane (never a second terminal for it).
   id = plainTerm.paneOf(id) || id;
-  const a = S.byId.get(id) || plainTerm.stub(id);
+  let a = S.byId.get(id) || plainTerm.stub(id);
   if (!a) return;
+  // An older copy of a relaunched job: opening it would restart the old one. Offer the current copy instead.
+  const cur = a.replacedBy && S.byId.get(a.replacedBy);
+  if (cur && !a.live) {
+    if (!window.confirm(`This "${a.name}" is an older copy. A newer "${cur.name}" replaced it, and opening this one would restart the old copy.\n\nOK opens the current one. Cancel keeps this old copy closed (use "Copy attach command" if you really need it).`)) return;
+    id = cur.id; a = cur;
+  }
   const aid = plainTerm.isPlain(id) ? plainTerm.agentOf(id)?.id || null : id;
   closePops();
   if (!S.term) {

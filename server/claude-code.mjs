@@ -651,6 +651,8 @@ export async function scan(now = Date.now()) {
       harness: 'claude-code',
       kind: 'job',
       jobId: j.short,
+      // Server-private: when the job was launched (copies.mjs picks the current one of same-name copies).
+      createdAt: Date.parse(j.createdAt) || 0,
       // Its permission mode from the saved respawn flags ('' = default). Never the flag values themselves.
       permissionMode: modeOf(j.respawnFlags),
       name: j.name || '',
