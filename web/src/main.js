@@ -12,6 +12,7 @@ import { createPlainTerm } from './plain-term.js';
 import { loadModels } from './models.js';
 import { createUpdate } from './update.js';
 import { mountProvidersSettings } from './providers-settings.js';
+import { mountVpnSettings } from './vpn-settings.js';
 import { createLaunch } from './launch.js';
 import { createBroadcast } from './broadcast.js';
 import { createDock } from './dock.js';
@@ -678,8 +679,9 @@ function fillPop(name) {
       <label><input type="checkbox" data-set="helper" ${S.data?.helper?.enabled ? 'checked' : ''}>Helper (Haiku)</label>
       <p class="helper">Uses a small Haiku model, through your Claude login, for small background jobs. Off by default.</p>
       <p class="helper" id="helper-status" role="status"></p>
-      ${classicToggleHtml(store)}<div id="prov-settings"></div></div>${update.menuHTML()}`;
+      ${classicToggleHtml(store)}<div id="prov-settings"></div><div id="vpn-settings" hidden></div></div>${update.menuHTML()}`;
     mountProvidersSettings(el.querySelector('#prov-settings'));
+    mountVpnSettings(el.querySelector('#vpn-settings'));
     loadHelper();
     return;
   }
