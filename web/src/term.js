@@ -741,7 +741,7 @@ export function createTermView(app, { termName, terminal, onClose, onFocus = () 
   /** Show the layout with `focusId` focused: start what is new, redraw what was hidden, hide what left. */
   function place(focusId) {
     const ids = Mux.leaves(layout);
-    const placed = ids.map(id => ensure(agentOf(id) || { id, name: live.get(id)?.name || names.get(id) || id }));
+    const placed = ids.map(id => ensure(agentOf(id) || plain?.stub(id) || { id, name: live.get(id)?.name || names.get(id) || id }));
     for (const c of [...live.values()]) if (!ids.includes(c.id) && !c.pane.hidden) hide(c);
     renderLayout();
     focusPane(live.get(focusId) || live.get(ids[0]));
