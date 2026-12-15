@@ -556,7 +556,7 @@ export function createTermView(app, { termName, terminal, onClose, onFocus = () 
     pane.setAttribute('role', 'group');
     const bar = document.createElement('div');
     bar.className = 'tpbar';
-    bar.innerHTML = `<span class="tpname"></span><span class="tpstat"></span><button class="iconbtn tpobserve" type="button" data-tact="pobserve" hidden title="Open an observer beside this pane" aria-label="Observe">👁</button><button class="iconbtn tpclose" type="button" data-tact="pclose" title="Close this pane (${MAC ? '⌘⇧W' : 'Ctrl+Shift+W'}). The session keeps running for 10 minutes.">×</button>`;
+    bar.innerHTML = `<span class="tpname"></span><span class="tpstat"></span><button class="iconbtn tpobserve" type="button" data-tact="pobserve" hidden title="Open an observer beside this pane" aria-label="Observe"><svg viewBox="0 0 14 14" width="12" height="12" aria-hidden="true"><rect x="1.5" y="2.5" width="11" height="9" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.3"/><line x1="8.5" y1="2.5" x2="8.5" y2="11.5" stroke="currentColor" stroke-width="1.3"/></svg></button><button class="iconbtn tpclose" type="button" data-tact="pclose" title="Close this pane (${MAC ? '⌘⇧W' : 'Ctrl+Shift+W'}). The session keeps running for 10 minutes.">×</button>`;
     const host = document.createElement('div');
     host.className = 'termhost';
     const wait = document.createElement('div');
