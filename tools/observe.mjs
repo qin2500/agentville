@@ -8,7 +8,8 @@ const [cmd, ...rest] = process.argv.slice(2)
 const secret = process.env.AGENTVILLE_OBSERVER, port = process.env.AGENTVILLE_PORT
 if (!secret || !port) { console.log('Not inside an Agentville observer session.'); process.exit(1) }
 const base = `http://127.0.0.1:${port}/api/observer`
-const headers = { authorization: `Bearer ${secret}`, 'content-type': 'application/json' }
+// The server takes a non-browser POST only with its own origin (local-request.mjs), as tools/agentville.mjs sends.
+const headers = { authorization: `Bearer ${secret}`, 'content-type': 'application/json', origin: `http://127.0.0.1:${port}` }
 
 async function call(path, init) {
   let r
