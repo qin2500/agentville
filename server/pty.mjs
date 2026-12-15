@@ -102,7 +102,7 @@ export function createTerminals({ idleMs = IDLE_MS, endWaitMs = END_WAIT_MS, scr
    * Spawn `argv` in `cwd` for this agent, or return the PTY it already has.
    * `kind`: 'attach' (a bg job's attach client) or 'resume' (the conversation's own process).
    */
-  function open(agentId, { argv, cwd, kind, name, size }) {
+  function open(agentId, { argv, cwd, kind, name, size, env }) {
     const { pty, error } = loadPty()
     if (!pty) throw Object.assign(new Error(error), { status: 501 })
     let s = get(agentId)
@@ -120,7 +120,7 @@ export function createTerminals({ idleMs = IDLE_MS, endWaitMs = END_WAIT_MS, scr
       const start = validSize(size?.cols, size?.rows) || { cols: 100, rows: 30 }
       let proc
       try {
-        proc = pty.spawn(argv[0], argv.slice(1), { name: 'xterm-256color', cols: start.cols, rows: start.rows, cwd, env: ptyEnv() })
+        proc = pty.spawn(argv[0], argv.slice(1), { name: 'xterm-256color', cols: start.cols, rows: start.rows, cwd, env: { ...ptyEnv(), ...(env || {}) } })
       } catch {
         // Not the error text: it can carry the argv (a session id).
         throw Object.assign(new Error('Could not start the terminal process'), { status: 502 })

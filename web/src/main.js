@@ -196,7 +196,7 @@ const termView = createTermView(app, {
     village.setSelected(S.selected, { pan: false });
     render();
   },
-  termBlock: id => panel.termBlock(id),
+  termBlock: id => (plainTerm.isPlain(id) ? null : panel.termBlock(id)),
   plain: plainTerm,
 });
 // The layout moves in 150 ms (styles.css); the terminal is fitted once it has settled, never to a
@@ -209,7 +209,20 @@ function animateLayout() {
   clearTimeout(tvTimer);
   tvTimer = setTimeout(() => { tvAnim = false; $('main').classList.remove('tv-anim'); termView.fit(); }, 170);
 }
-app.openPlain = (kind, cwd) => plainTerm.open(kind, cwd); // the new-agent sheet's "Terminal here" / "Claude here"
+app.openPlain = (kind, cwd) => plainTerm.open(kind, cwd);
+// An observer (server/observers.mjs) opens to the right of the agent it watches.
+app.openObserver = async targetId => {
+  if (!targetId) return;
+  try {
+    const res = await fetch('/api/observer', { method: 'POST', headers: { 'content-type': 'application/json', 'X-Agentville-UI': '1' }, body: JSON.stringify({ id: targetId }) });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(body.error || `Server returned ${res.status}`);
+    plainTerm.register(body.id, body.name);
+    if (!termView.split(body.id, targetId, 'right')) app.openTerminal(body.id);
+  } catch (e) {
+    app.toast(`Couldn't open an observer: ${e instanceof TypeError ? "the Agentville server isn't reachable." : e.message}`);
+  }
+}; // the new-agent sheet's "Terminal here" / "Claude here"
 app.openTerminal = id => {
   // An agent that runs inside a plain terminal opens that pane (never a second terminal for it).
   id = plainTerm.paneOf(id) || id;

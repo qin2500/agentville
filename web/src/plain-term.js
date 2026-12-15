@@ -33,6 +33,9 @@ export function createPlainTerm(app) {
 
   return {
     isPlain,
+    /** An observer pane the server just made: known by name before the next list arrives. */
+    register(id, name) { known.set(id, { id, name, observer: true }); },
+    isObserver: id => isPlain(id) && (known.get(id)?.observer || entry(id)?.kind === 'observer'),
     stub,
     open,
     /** The plain pane an agent runs in, or null. */

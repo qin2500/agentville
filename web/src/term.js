@@ -78,6 +78,7 @@ export function createTermView(app, { termName, terminal, onClose, onFocus = () 
       <span class="spacer"></span>
       <button class="ghost" type="button" data-tact="popout"></button>
       <button class="ghost" type="button" data-tact="stop" title="End the process running in this terminal">Stop</button>
+      <button class="ghost tobserve" type="button" data-tact="observe" hidden title="Open an observer beside this terminal: a temporary Claude that reads this agent's conversation and answers your questions without interrupting it. It can message the agent if needed; the agent can't message it.">Observe</button>
       <button class="ghost tclose" type="button" data-tact="close" title="Close (Shift+Esc). The session keeps running for 10 minutes.">Close</button>
     </header>
     <p class="helper term-err" role="alert" hidden></p>
@@ -174,9 +175,14 @@ export function createTermView(app, { termName, terminal, onClose, onFocus = () 
     c.bar.querySelector('.tpname').textContent = name;
     c.bar.querySelector('.tpstat').textContent = st;
     c.bar.querySelector('.tpclose').setAttribute('aria-label', `Close the ${name} pane`);
+    const ob = c.bar.querySelector('.tpobserve');
+    ob.hidden = !observable(c.id);
+    ob.setAttribute('aria-label', `Open an observer for ${name}`);
     c.pane.setAttribute('aria-label', `Terminal: ${name}`);
   }
   const panes = () => Mux.count(layout);
+  /** An observer can watch a Claude Code job or session (never a plain terminal or another observer). */
+  const observable = id => { const a = !plain?.isPlain(id) && agentOf(id); return !!a && a.harness === 'claude-code' && (a.kind === 'job' || a.kind === 'session'); };
   /** Header from the latest data: role glyph, name, bucket badge (called on every render). */
   function header() {
     if (!cur) return;
@@ -190,8 +196,9 @@ export function createTermView(app, { termName, terminal, onClose, onFocus = () 
     stage.querySelector('.tglyph').innerHTML = a ? icon(a.role in ROLE_NAME ? a.role : 'solo', 'px role') : '';
     stage.querySelector('.tname').textContent = name;
     stage.querySelector('.tbadge').innerHTML = a ? `<span class="pill b-${isError(a) ? 'error' : a.bucket}">${icon(bucketIcon(a))}${isError(a) ? 'Error' : BUCKET_NAME[a.bucket]}</span>` : '';
+    stage.querySelector('[data-tact="observe"]').hidden = !observable(cur.id);
     const pop = stage.querySelector('[data-tact="popout"]');
-    pop.hidden = !terminal();
+    pop.hidden = !terminal() || !!plain?.isObserver(cur.id);
     if (pop.getAttribute('aria-busy') !== 'true') pop.textContent = popLabel();
     pop.title = whole() ? `Open these ${panes()} terminals in one ${termName()} window with the same splits` : '';
   }
@@ -549,7 +556,7 @@ export function createTermView(app, { termName, terminal, onClose, onFocus = () 
     pane.setAttribute('role', 'group');
     const bar = document.createElement('div');
     bar.className = 'tpbar';
-    bar.innerHTML = `<span class="tpname"></span><span class="tpstat"></span><button class="iconbtn tpclose" type="button" data-tact="pclose" title="Close this pane (${MAC ? '⌘⇧W' : 'Ctrl+Shift+W'}). The session keeps running for 10 minutes.">×</button>`;
+    bar.innerHTML = `<span class="tpname"></span><span class="tpstat"></span><button class="iconbtn tpobserve" type="button" data-tact="pobserve" hidden title="Open an observer beside this pane" aria-label="Observe">👁</button><button class="iconbtn tpclose" type="button" data-tact="pclose" title="Close this pane (${MAC ? '⌘⇧W' : 'Ctrl+Shift+W'}). The session keeps running for 10 minutes.">×</button>`;
     const host = document.createElement('div');
     host.className = 'termhost';
     const wait = document.createElement('div');
@@ -1079,6 +1086,8 @@ export function createTermView(app, { termName, terminal, onClose, onFocus = () 
     if (!b) return;
     const act = b.dataset.tact;
     if (act === 'pclose') return closePane(live.get(b.closest('.tpane')?.dataset.id));
+    if (act === 'pobserve') return app.openObserver?.(b.closest('.tpane')?.dataset.id);
+    if (act === 'observe') return cur && app.openObserver?.(cur.id);
     const c = cur;
     if (act === 'close') return close();
     if (!c) return;

@@ -20,6 +20,7 @@ import { createLoops } from './loops.mjs'
 import { createHelper } from './helper.mjs'
 import { ACTIONS, createFleetStore, currentPending, preview, continuable } from './fleet.mjs'
 import { awaitReceipts, deliver, dryRun, inboxProblem, sendingBlocked, wrap } from './inbox.mjs'
+import { createObservers, observerPrompt, observerMessage, recentContext, searchContext, TOOL as OBSERVER_TOOL } from './observers.mjs'
 import { actionsBlocked, display, forkPlan, knownProjects, MODELS, EFFORTS, MODES, PROMPT_MAX, NAME_MAX, run as runPlan, startPlan, stopPlan } from './actions.mjs'
 import { createChanges } from './changes.mjs'
 import { createInstructionSizes } from './instructions.mjs'
@@ -136,6 +137,7 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
   const terms = createTerminals({ idleMs: termIdleMs, endWaitMs: termEndWaitMs })
   const termActs = []
   // Plain terminals (plain-term.mjs): a shell or an interactive CLI with no agent; the kind and folder are the page's only say.
+  const observers = createObservers({ dataDir })
   const plain = createPlainTerms({ findBin: (name) => findExecutable(name, name === 'codex' ? CODEX_DIRS : CLAUDE_DIRS) })
   // A person opens a handful of terminals a minute. The shared e2e server opens many more, so a test
   // run (and only a test run) may raise the cap with AGENTVILLE_TERM_PER_MINUTE.
@@ -420,6 +422,9 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
     const pending = currentPending(fleetData, now)
     const overrides = await store.load()
     // Quiet for over QUIET_REMOVE_DAYS (not live, not Important): gone from every view, before any work.
+    // Observer sessions (observers.mjs) are never agents: nobody may list or message them.
+    await observers.load()
+    for (let i = scanned.length - 1; i >= 0; i--) if (observers.isObserver(scanned[i].id)) scanned.splice(i, 1)
     const { kept: facts, removed } = dropQuiet(scanned, overrides, now)
     quietIds = removed
     // Same-name copies of a relaunched job: one current, older ones hidden, the user's marks carried over.
@@ -452,7 +457,7 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
     privateFacts = new Map(facts.map((f) => [f.id, { limitStop: f.limitStop && f.limitStopAt ? f.limitStop : null, handoffId: f.handoffId || null,
       runId: f.runId || null, sessionId: f.sessionId || null, transcriptFile: f.transcriptFile || null, liveSince: f.liveSince || 0 }]))
     const keptIds = new Set(facts.map((f) => f.id))
-    titles = results.flatMap((r) => (r.status === 'fulfilled' && r.value.titles) || [])
+    titles = results.flatMap((r) => (r.status === 'fulfilled' && r.value.titles) || []).filter((t) => !observers.isObserver(t.id))
       .filter((t) => keptIds.has(t.id) || (!removed.has(t.id) && now - (t.at || 0) <= QUIET_REMOVE_MS))
     const byId = new Map(agents.map((a) => [a.id, a]))
     const self = selfId()
@@ -741,6 +746,76 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
         const e = await plain.create({ kind: body?.kind, cwd: body?.cwd, projects: knownProjects((await snapshot()).agents) })
         return send(res, 200, { id: e.id, kind: e.kind, name: e.title, cwd: e.cwd })
       }
+      // ---- observer sessions (observers.mjs) ----
+      if (url.pathname === '/api/observer' && req.method === 'POST') {
+        if (!/^application\/json\b/.test(req.headers['content-type'] || '')) return send(res, 415, { error: 'Expected application/json' })
+        if (req.headers['x-agentville-ui'] !== '1') return send(res, 403, { error: 'Only the Agentville page can open an observer' })
+        const body = await readBody(req)
+        const now = Date.now()
+        while (termActs.length && now - termActs[0] > 60_000) termActs.shift()
+        if (termActs.length >= termPerMinute) return send(res, 429, { error: 'Too many terminal requests; wait a minute' })
+        termActs.push(now)
+        if (!terms.available()) return send(res, 501, { error: 'Built-in terminal unavailable (node-pty did not load). Run npm install.' })
+        const target = (await snapshot()).agents.find((a) => a.id === body?.id)
+        if (!target) return send(res, 404, { error: 'No such agent' })
+        if (target.harness !== 'claude-code' || !['job', 'session'].includes(target.kind)) return send(res, 409, { error: 'Only Claude Code agents can be observed' })
+        if (!transcriptOf.get(target.id)) return send(res, 409, { error: "This agent has no conversation to read yet" })
+        const bin = await findExecutable('claude', CLAUDE_DIRS)
+        if (!bin) return send(res, 409, { error: 'Claude CLI not found' })
+        const port = String(server.address()?.port || '')
+        const o = await observers.open(target.id)
+        const title = `Observer · ${target.name || 'agent'}`
+        const tool = /\s/.test(OBSERVER_TOOL) ? `"${OBSERVER_TOOL}"` : OBSERVER_TOOL
+        const argv = [bin, '--session-id', o.sid, '-n', title, '--model', 'sonnet', '--strict-mcp-config',
+          '--allowedTools', `Bash(node ${tool}:*)`, 'Read', 'Grep', 'Glob',
+          '--disallowedTools', 'Edit', 'Write', 'NotebookEdit', 'Agent', 'Task',
+          '--append-system-prompt', observerPrompt({ name: target.name || 'agent', tool })]
+        const dir = target.cwd && fs.existsSync(target.cwd) ? target.cwd : os.homedir()
+        const e = plain.observer({ argv, cwd: dir, title, env: { AGENTVILLE_OBSERVER: o.secret, AGENTVILLE_PORT: port } })
+        o.claim(e.id)
+        cached = null
+        return send(res, 200, { id: e.id, name: title, target: target.id })
+      }
+      if (url.pathname === '/api/observer/context' || url.pathname === '/api/observer/send') {
+        const ob = observers.bySecret(/^Bearer (\S+)$/.exec(req.headers.authorization || '')?.[1])
+        if (!ob) return send(res, 401, { error: 'Not an observer session (or it has ended)' })
+        const a = (await snapshot()).agents.find((x) => x.id === ob.targetId)
+        const name = a?.name || 'the agent'
+        if (url.pathname === '/api/observer/context' && req.method === 'GET') {
+          const file = transcriptOf.get(ob.targetId)
+          if (!file) return send(res, 404, { error: `${name}'s conversation isn't available right now` })
+          const q = url.searchParams.get('search')
+          const text = q ? await searchContext(file, q) : await recentContext(file, url.searchParams.get('chars'))
+          return send(res, 200, { name, state: a ? (a.live ? a.bucket : 'not running') : 'gone', text })
+        }
+        if (url.pathname === '/api/observer/send' && req.method === 'POST') {
+          if (!/^application\/json\b/.test(req.headers['content-type'] || '')) return send(res, 415, { error: 'Expected application/json' })
+          const body = await readBody(req)
+          const text = typeof body?.text === 'string' ? body.text.trim() : ''
+          if (!text) return send(res, 400, { error: "The message can't be empty." })
+          if (text.length > 4000) return send(res, 400, { error: 'The message can be at most 4000 characters.' })
+          if (/cross-session-message/i.test(text)) return send(res, 400, { error: 'The message may not contain a cross-session-message tag.' })
+          const blocked = sendingBlocked()
+          if (blocked) return send(res, 501, { error: blocked })
+          limit(messages, 10, 'messages')
+          const inbox = inboxes.get(ob.targetId)
+          let out
+          if (!a?.live || !inbox) out = { status: 'failed', detail: `${name} isn't running, so it can't be messaged` }
+          else if (inboxProblem(inbox)) out = { status: 'failed', detail: inboxProblem(inbox) }
+          else if (dryRun()) out = { status: 'skipped', detail: 'Dry run' }
+          else {
+            const r = await deliver(inbox, observerMessage(text))
+            if (!r.ok) out = { status: 'failed', detail: r.detail }
+            else {
+              const seen = await awaitReceipts([{ id: ob.targetId, msgId: r.msgId, file: transcriptOf.get(ob.targetId) }])
+              out = seen.has(ob.targetId) ? { status: 'delivered' } : { status: 'sent-unconfirmed', detail: 'Not confirmed within 10 s' }
+            }
+          }
+          await logFleet({ at: Date.now(), action: 'observer-message', results: [{ id: ob.targetId, ...out }] })
+          return send(res, 200, { ...out, name })
+        }
+        return send(res, 405, { error: 'Method not allowed' })
+      }
       // Is a background job back? Polled by a pane whose attach client ended when the job respawned.
       const tj = /^\/api\/term\/([^/]+)\/job$/.exec(url.pathname)
       if (tj && req.method === 'GET') {
@@ -768,7 +843,7 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
         if (req.method === 'DELETE') {
           const was = !!terms.get(id)
           const ended = await terms.end(id, 'stop')
-          if (ended) plain.forget(id)
+          if (ended) { plain.forget(id); observers.forget(id) }
           cached = null
           return ended ? send(res, 200, { stopped: was }) : send(res, 504, { error: "The terminal's process did not exit" })
         }
@@ -777,6 +852,7 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
         while (termActs.length && now - termActs[0] > 60_000) termActs.shift()
         if (termActs.length >= termPerMinute) return send(res, 429, { error: 'Too many terminal requests; wait a minute' })
         termActs.push(now)
+        if (tm[2] && plain.get(id)?.kind === 'observer') return send(res, 409, { error: 'An observer stays in the built-in terminal' })
         if (tm[2]) return send(res, ...await popout(id))
         if (!terms.available()) return send(res, 501, { error: 'Built-in terminal unavailable (node-pty did not load). Run npm install.' })
         // A reconnect never restarts a session that ended (exit, stop, idle) while the page was away.
@@ -787,7 +863,7 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
         // An agent already in our PTY is re-attached; otherwise openCommand decides (and refuses).
         const own = plain.get(id) // a plain terminal: its command was fixed when it was created
         const { argv, cwd } = running || own || await openCommand(agent)
-        const out = terms.open(id, { argv, cwd, kind: own ? 'shell' : argv[1] === 'attach' ? 'attach' : 'resume', name: own?.title || agent?.name || running?.name || id, size })
+        const out = terms.open(id, { argv, cwd, kind: own ? 'shell' : argv[1] === 'attach' ? 'attach' : 'resume', name: own?.title || agent?.name || running?.name || id, size, env: own?.env })
         cached = null
         return send(res, 200, out)
       }
