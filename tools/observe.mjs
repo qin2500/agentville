@@ -29,7 +29,9 @@ if (cmd === 'context') {
   const text = rest.join(' ').trim()
   if (!text) { console.log('Nothing to send.'); process.exit(1) }
   const b = await call('/send', { method: 'POST', body: JSON.stringify({ text }) })
-  console.log(b.status === 'delivered' ? `Delivered to ${b.name}.` : `Not confirmed: ${b.detail || b.status}`)
+  console.log(b.status === 'delivered' ? `Delivered to ${b.name}.`
+    : b.status === 'sent-unconfirmed' ? `Sent to ${b.name}. It is busy, so it will see the note when its current step ends.`
+    : `Not sent: ${b.detail || b.status}`)
 } else {
   console.log('usage: observe.mjs context [chars] | search "<words>" | send "<message>"')
   process.exit(2)
