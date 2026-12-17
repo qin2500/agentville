@@ -3,7 +3,8 @@
  *
  * The gateway is one special Claude session running with its own HOME (`gateway.home`), so its
  * transcripts and `sessions/<pid>.json` files stay separate from the owner's `~/.claude`.
- * - Config lives at `<dataDir>/gateway.json` (`{ home, name, workdir }`, `workdir` inside `home`).
+ * - Config lives at `<dataDir>/gateway.json` (`{ home, name, workdir, tool? }`, `workdir` inside `home`;
+ *   `tool`: the gateway's own copy of tools/gateway.mjs, used in the messages it receives).
  * - The shared secret lives at `<home>/.agentville-gateway` (mode 0600, one line, >= 32 chars) and
  *   is created on load when missing.
  * - Relay refs (`g-<8 base36 chars>`) pair questions and replies across restarts in
@@ -36,7 +37,9 @@ function parseConfig(raw) {
   const workdir = path.resolve(raw.workdir)
   const rel = path.relative(home, workdir)
   if (rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) return null
-  return { home, name, workdir }
+  // Optional: the gateway's own copy of tools/gateway.mjs (a folder it can always read), shown in its messages.
+  const tool = typeof raw.tool === 'string' && path.isAbsolute(raw.tool) && !/\0/.test(raw.tool) ? path.resolve(raw.tool) : null
+  return { home, name, workdir, ...(tool && { tool }) }
 }
 
 async function writeAtomic(file, content, mode) {

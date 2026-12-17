@@ -828,6 +828,7 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
         }
         if (!cfg) return send(res, 404, { error: 'No gateway is set up' })
         const tool = /\s/.test(GATEWAY_TOOL) ? `"${GATEWAY_TOOL}"` : GATEWAY_TOOL
+        const gwTool = cfg.tool ? (/\s/.test(cfg.tool) ? `"${cfg.tool}"` : cfg.tool) : tool // what the gateway itself runs
         const snap = await snapshot()
         // Delivers `text` to an inbox; `file` is the recipient's transcript (the receipt is read there).
         const relay = async (inbox, text, file, who) => {
@@ -912,7 +913,7 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
             const to = typeof body?.to === 'string' ? body.to.trim().slice(0, 200) : ''
             if (!to) return send(res, 400, { error: 'Say who the message is for.' })
             const ref = await gateway.refs.open({ dir: 'out', agentId: caller.id, agentName, peer: to })
-            const out = await relay(target.inbox, toGatewayOutbound({ ref, agentName, to, text, tool }), target.file, cfg.name)
+            const out = await relay(target.inbox, toGatewayOutbound({ ref, agentName, to, text, tool: gwTool }), target.file, cfg.name)
             await logFleet({ at: Date.now(), action: 'gateway-send', ref, results: [{ id: caller.id, ...out }] })
             return send(res, 200, { ref, ...out })
           }

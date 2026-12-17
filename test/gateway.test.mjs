@@ -199,3 +199,12 @@ test('agents requires a gateway secret', async t => {
 test('unknown commands exit with usage status', async t => {
   await assert.rejects(run(t, 'bad-command'), { code: 2 })
 })
+
+test('an optional absolute tool path in the config is kept; a relative one is dropped', async () => {
+  const { createGateway } = await import('../server/gateway.mjs')
+  for (const [tool, want] of [['/opt/gw/gateway.mjs', '/opt/gw/gateway.mjs'], ['rel/gateway.mjs', undefined]]) {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gw-tool-')), home = fs.mkdtempSync(path.join(os.tmpdir(), 'gw-home-'))
+    fs.writeFileSync(path.join(dataDir, 'gateway.json'), JSON.stringify({ home, name: 'G', workdir: home, tool }))
+    assert.equal((await createGateway({ dataDir }).load()).tool, want)
+  }
+})
