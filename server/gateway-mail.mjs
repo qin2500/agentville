@@ -14,6 +14,7 @@ import path from 'node:path'
 import { readLinesMatching } from './fsutil.mjs'
 
 const TTL = 30 * 86400000
+const HISTORY = 'history' // the tag of messages that came from the network's history, not the transcript
 const MAX_MESSAGES = 1000
 const MAX_BODY = 20000
 const entities = { quot: '"', amp: '&', lt: '<', gt: '>', '#39': "'" }
@@ -97,7 +98,7 @@ export function createMailbox({ dataDir, now = Date.now }) {
     if (!configured.length) return 0
     const positions = { ...offsets }
     const seen = new Set(messages.map((m) => `${m.tag}\0${m.exchangeId}`))
-    const added = []
+    const added = [], upgrades = []
     function visit(line) {
       let record
       try { record = JSON.parse(line) } catch { return }
@@ -110,6 +111,9 @@ export function createMailbox({ dataDir, now = Date.now }) {
           const pair = `${tag}\0${id}`
           if (seen.has(pair)) continue
           seen.add(pair)
+          // Already known from the network's history (ingest): that copy has no reply permission; this one may.
+          const known = kindOf(tag) === 'message' && messages.find((m) => m.exchangeId === id && m.tag === HISTORY)
+          if (known) { if (replyToken && !known.replyToken) upgrades.push([known.key, tag, replyToken]); continue }
           const { from = '', subject = '', tier = '' } = attrs
           added.push({ key: uid('m-'), tag, kind: kindOf(tag), exchangeId: id, from, subject, tier,
             body: body.slice(0, MAX_BODY), replyToken, receivedAt: now(), readBy: [] })
@@ -128,7 +132,9 @@ export function createMailbox({ dataDir, now = Date.now }) {
         if (positions[file] !== saved) changed = true
       } catch (err) { if (err.code !== 'ENOENT') throw err }
     }
-    if (changed || added.length) storeMail(added.reverse().concat(messages).slice(0, MAX_MESSAGES), positions)
+    let base = messages
+    if (upgrades.length) base = base.map((m) => { const u = upgrades.find(([k]) => k === m.key); return u ? { ...m, tag: u[1], replyToken: u[2] } : m })
+    if (changed || added.length || upgrades.length) storeMail(added.reverse().concat(base).slice(0, MAX_MESSAGES), positions)
     return added.length
   }
 
@@ -179,6 +185,28 @@ export function createMailbox({ dataDir, now = Date.now }) {
       return { ...summary(m), body: m.body, exchangeId: m.exchangeId, canReply }
     },
     replyInfo(key) { prune(); const m = messages.find((x) => x.key === key); return m?.replyToken ? { exchangeId: m.exchangeId, replyToken: m.replyToken } : null },
+    /**
+     * Messages the network's own history lists (a message can reach the gateway without leaving a block
+     * in its transcript, e.g. when it was handed over by a hook at startup). Skips ids already known.
+     * @param {{ id: string, from?: string, subject?: string, tier?: string, body?: string }[]} items
+     */
+    ingest(items) {
+      const run = queue.then(() => {
+        prune()
+        const known = new Set(messages.map((m) => m.exchangeId))
+        const added = []
+        for (const it of items) {
+          if (!it || typeof it.id !== 'string' || !it.id || known.has(it.id)) continue
+          known.add(it.id)
+          added.push({ key: uid('m-'), tag: HISTORY, kind: 'message', exchangeId: it.id, from: String(it.from || ''), subject: String(it.subject || ''),
+            tier: String(it.tier || ''), body: String(it.body || '').slice(0, MAX_BODY), replyToken: null, receivedAt: now(), readBy: [] })
+        }
+        if (added.length) storeMail(added.reverse().concat(messages).slice(0, MAX_MESSAGES))
+        return added.length
+      })
+      queue = run.catch(() => {})
+      return run
+    },
     /** For the gateway's "unread" count: messages no agent has opened yet. */
     unread() { return messages.filter((m) => !m.readBy.length).length },
     outbox,

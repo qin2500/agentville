@@ -143,6 +143,12 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
   const observers = createObservers({ dataDir })
   const gateway = createGateway({ dataDir })
   const mailbox = createMailbox({ dataDir })
+  let gatewayHistoryAt = 0
+  // The gateway's conversation id (its newest transcript), also when it is not running.
+  const gatewaySession = (cfg) => {
+    const convDir = path.join(cfg.home, '.claude', 'projects', cfg.workdir.replace(/[^a-zA-Z0-9]/g, '-'))
+    try { return fs.readdirSync(convDir).filter((f) => f.endsWith('.jsonl')).map((f) => ({ f, m: fs.statSync(path.join(convDir, f)).mtimeMs })).sort((a, b) => b.m - a.m)[0]?.f.slice(0, -6) || null } catch { return null }
+  }
   const gatewaySends = [] // gateway relay sends in the last minute
   const plain = createPlainTerms({ findBin: (name) => findExecutable(name, name === 'codex' ? CODEX_DIRS : CLAUDE_DIRS) })
   // A person opens a handful of terminals a minute. The shared e2e server opens many more, so a test
@@ -835,6 +841,20 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
           let files = []
           try { files = fs.readdirSync(convDir).filter((f) => f.endsWith('.jsonl')).map((f) => path.join(convDir, f)) } catch { /* none yet */ }
           await mailbox.sync(files)
+          // Also the network's own list of recent messages (read-only), at most every 30 s: a message can reach
+          // the gateway without a block in its transcript.
+          if (cfg.sender?.historyTool && Date.now() - gatewayHistoryAt > 30000) {
+            gatewayHistoryAt = Date.now()
+            const sid = gatewaySession(cfg)
+            const r = sid ? await callTool({ command: cfg.sender.command, args: cfg.sender.args, cwd: cfg.workdir,
+              env: { ...cfg.sender.env, CLAUDE_CODE_SESSION_ID: sid }, tool: cfg.sender.historyTool, input: {}, timeoutMs: 20000 }) : null
+            let list = []
+            if (r?.ok && !r.isError) { try { list = (r.structured || JSON.parse(r.text)).exchanges || [] } catch { /* not JSON */ } }
+            const self = cfg.sender.self
+            await mailbox.ingest(list.filter((e) => e && e.toEngineerHandle === self && e.fromEngineerHandle !== self)
+              .map((e) => ({ id: e.id, from: e.fromSessionHandle ? `${e.fromEngineerHandle} (${e.fromSessionHandle})` : e.fromEngineerHandle,
+                subject: e.subject, tier: e.tier, body: e.body })))
+          }
         }
         if (verb === 'status' && req.method === 'GET') {
           if (!cfg) return send(res, 200, { configured: false })
@@ -872,10 +892,7 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
           let out = { status: 'rejected' }
           if (decision === 'approved') {
             const gi = await gateway.liveInbox()
-            const sid = gi?.sessionId || (() => { // the gateway's conversation id, also when it is not running
-              const convDir = path.join(cfg.home, '.claude', 'projects', cfg.workdir.replace(/[^a-zA-Z0-9]/g, '-'))
-              try { return fs.readdirSync(convDir).filter((f) => f.endsWith('.jsonl')).map((f) => ({ f, m: fs.statSync(path.join(convDir, f)).mtimeMs })).sort((a, b) => b.m - a.m)[0]?.f.slice(0, -6) } catch { return null }
-            })()
+            const sid = gi?.sessionId || gatewaySession(cfg)
             let input = null, why = ''
             if (!cfg.sender) why = 'No sender is set up'
             else if (!sid) why = `${cfg.name} has no conversation yet`

@@ -108,3 +108,27 @@ test('callTool gives up on a server that never answers', async () => {
   const r = await callTool({ command: process.execPath, args: [f, 'hang'], tool: 't', input: {}, timeoutMs: 500 })
   assert.equal(r.ok, false)
 })
+
+test('ingest adds history messages once; the transcript copy of the same id adds its reply permission instead of a duplicate', async () => {
+  const dir = tmp(), file = path.join(dir, 't.jsonl')
+  const mb = createMailbox({ dataDir: dir }); mb.configure({ tags: TAGS })
+  assert.equal(await mb.ingest([{ id: 'ex_1', from: 'sam', subject: 'CI branch?', tier: 'read_only_query', body: 'Which branch?' }]), 1)
+  assert.equal(await mb.ingest([{ id: 'ex_1', body: 'again' }, { id: '' }, null]), 0)
+  const [m] = mb.list({ agentId: 'a' })
+  assert.equal(mb.get(m.key, { agentId: 'a' }).canReply, false)
+  fs.writeFileSync(file, record(block()))
+  assert.equal(await mb.sync([file]), 0)
+  assert.equal(mb.list({ agentId: 'a' }).length, 1)
+  assert.equal(mb.get(m.key, { agentId: 'a' }).canReply, true)
+  assert.equal(mb.replyInfo(m.key).replyToken, 'rt_secret')
+  assert.equal(await mb.ingest([{ id: 'ex_1' }]), 0)
+})
+
+test('a message first seen in the transcript is not added again from history', async () => {
+  const dir = tmp(), file = path.join(dir, 't.jsonl')
+  const mb = createMailbox({ dataDir: dir }); mb.configure({ tags: TAGS })
+  fs.writeFileSync(file, record(block()))
+  await mb.sync([file])
+  assert.equal(await mb.ingest([{ id: 'ex_1', body: 'x' }]), 0)
+  assert.equal(mb.list({ agentId: 'a' }).length, 1)
+})

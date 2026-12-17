@@ -206,3 +206,11 @@ test('an optional absolute claude launcher in the config is kept', async () => {
   fs.writeFileSync(path.join(dataDir, 'gateway.json'), JSON.stringify({ home, name: 'G', workdir: home, claude: '/opt/gw/claude' }))
   assert.equal((await createGateway({ dataDir }).load()).claude, '/opt/gw/claude')
 })
+
+test('an optional history tool and owner handle in the sender config are kept together', async () => {
+  for (const [extra, want] of [[{ historyTool: 'h', self: 'me' }, 'h'], [{ historyTool: 'h' }, undefined]]) {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gw-hist-')), home = fs.mkdtempSync(path.join(os.tmpdir(), 'gw-home-'))
+    fs.writeFileSync(path.join(dataDir, 'gateway.json'), JSON.stringify({ home, name: 'G', workdir: home, sender: { command: '/bin/echo', askTool: 'a', replyTool: 'r', ...extra } }))
+    assert.equal((await createGateway({ dataDir }).load()).sender.historyTool, want)
+  }
+})

@@ -50,7 +50,9 @@ function parseConfig(raw) {
     && typeof sd.askTool === 'string' && typeof sd.replyTool === 'string'
     ? { command: sd.command, args: Array.isArray(sd.args) ? sd.args.filter((a) => typeof a === 'string') : [],
         env: Object.fromEntries(Object.entries(sd.env && typeof sd.env === 'object' ? sd.env : {}).filter(([, v]) => typeof v === 'string')),
-        askTool: sd.askTool, replyTool: sd.replyTool }
+        askTool: sd.askTool, replyTool: sd.replyTool,
+        // Optional: a read-only tool that lists the gateway's recent exchanges, and the owner's handle on the network.
+        ...(typeof sd.historyTool === 'string' && typeof sd.self === 'string' && { historyTool: sd.historyTool, self: sd.self }) }
     : null
   return { home, name, workdir, ...(tool && { tool }), ...(claude && { claude }), ...(inboundTags.length && { inboundTags }), ...(sender && { sender }) }
 }
