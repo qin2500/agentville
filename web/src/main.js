@@ -14,6 +14,7 @@ import { createUpdate } from './update.js';
 import { mountProvidersSettings } from './providers-settings.js';
 import { mountVpnSettings } from './vpn-settings.js';
 import { mountGatewaySettings } from './gateway-settings.js';
+import { createGatewayPopup } from './gateway-popup.js';
 import { createLaunch } from './launch.js';
 import { createBroadcast } from './broadcast.js';
 import { createDock } from './dock.js';
@@ -332,6 +333,7 @@ function ingest(data) {
   if (S.selected && !S.byId.has(S.selected)) { S.selected = null; writeHash(); }
   notifyPrompts(prevStalled != null);
   notifyChanges();
+  try { gatewayPopup().update(data.gateway || null, data.gateway?.agents || []); } catch (e) { console.warn('gateway pop-up', e); }
   const stalled = visibleCount(data, 'stalled');
   if (prevStalled != null && stalled !== prevStalled) {
     $('live').textContent = `Stalled: ${stalled}`;
@@ -652,6 +654,12 @@ function closePops({ restoreFocus = false } = {}) {
   if (restoreFocus) popBtn[openPop].focus();
   openPop = null;
   return true;
+}
+// Gateway messages and approvals pop up over the page (gateway-popup.js); created on first use, once the UI exists.
+let gwPopup = null;
+function gatewayPopup() {
+  return gwPopup ||= createGatewayPopup({ toast: (text, action) => toast(text, action),
+    openSettings: () => { if (openPop !== 'settings') togglePop('settings'); setTimeout(() => document.getElementById('gateway-settings')?.scrollIntoView({ block: 'nearest' }), 50); } });
 }
 function togglePop(name) {
   if (openPop === name) return closePops({ restoreFocus: true });

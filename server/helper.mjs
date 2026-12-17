@@ -76,8 +76,9 @@ export function createHelper({ dir, spawnImpl = nodeSpawn, now = Date.now, claud
     return status()
   }
 
-  async function exec(prompt, { system, timeoutMs = 60000 } = {}) {
-    if (!(await load())) throw fail('disabled', 'Helper is off')
+  // `force`: a job the owner turned on elsewhere (gateway routing) runs even when the Helper toggle is off.
+  async function exec(prompt, { system, timeoutMs = 60000, force = false } = {}) {
+    if (!force && !(await load())) throw fail('disabled', 'Helper is off')
     rollover()
     if (counter.n >= DAILY_CAP) throw fail('cap', 'Helper daily cap reached')
     counter.n++

@@ -4,7 +4,7 @@ import { esc } from './ui.js';
 
 const KIND = { ask: 'New message', reply: 'Reply' };
 
-export function gatewaySettingsHTML(g, items = [], { busy = '', err = '' } = {}) {
+export function gatewaySettingsHTML(g, items = [], { busy = '', err = '', routes = null } = {}) {
   if (!g || !g.configured) return '';
   const errLine = err ? `<p class="acct-warn" role="alert">${esc(err)}</p>` : '';
   const state = g.live ? 'running' : 'not running';
@@ -20,24 +20,40 @@ export function gatewaySettingsHTML(g, items = [], { busy = '', err = '' } = {})
     .map(o => `<li>${esc(o.id)} · ${esc(o.kind === 'ask' ? `to ${o.to}` : `reply ${o.key}`)} · ${esc(o.status)}</li>`).join('');
   return `<h4>Gateway</h4><div class="acct-net gw">${errLine}<span>${esc(g.name)} · ${state} · ${g.unread || 0} unread · receives only</span>${open}
     ${pending.length ? `<p>${pending.length} waiting for your approval. Nothing is sent until you approve it.</p>${rows}` : ''}
-    ${recent ? `<ul class="gw-recent">${recent}</ul>` : ''}</div>`;
+    ${recent ? `<ul class="gw-recent">${recent}</ul>` : ''}${routes ? routesHTML(routes, busy) : ''}</div>`;
+}
+
+/** Routes: which agent handles what, and how long the owner has before the judge decides. */
+function routesHTML({ routes = [], agents = [], autoMinutes = 5 }, busy) {
+  const list = routes.map(r => `<li>${esc(r.agentName)}: ${esc(r.about)} <button class="linkbtn" type="button" data-gw="route-del" data-id="${esc(r.id)}" ${busy ? 'disabled' : ''}>Remove</button></li>`).join('');
+  const opts = agents.map(a => `<option value="${esc(a.id)}" data-name="${esc(a.name)}">${esc(a.name)}${a.project ? ` · ${esc(a.project)}` : ''}${a.live ? '' : ' (stopped)'}</option>`).join('');
+  return `<div class="gw-routes"><p><b>Routing</b>: a small AI with no tools reads each new message and picks the agent whose description fits best. You get a pop-up to send it, change the agent, add a note, or reject it.</p>
+    ${list ? `<ul>${list}</ul>` : '<p>No routes yet: messages still pop up, and you choose the agent.</p>'}
+    <div class="gw-route-add"><select data-gw-field="agent"><option value="">Agent…</option>${opts}</select>
+      <input data-gw-field="about" maxlength="300" placeholder="What it handles, e.g. billing and invoices">
+      <button class="linkbtn" type="button" data-gw="route-add" ${busy ? 'disabled' : ''}>Add</button></div>
+    <label>If you don't answer within <input data-gw-field="auto" type="number" min="0" max="1440" value="${Number(autoMinutes) || 0}" style="width:4em"> minutes, the judge decides (0 = never).
+      <button class="linkbtn" type="button" data-gw="auto-save" ${busy ? 'disabled' : ''}>Save</button></label></div>`;
 }
 
 /** Fill `el` (hidden when no gateway is set up) and wire it. `openPane(id, name)` shows the gateway's terminal. */
 export async function mountGatewaySettings(el, openPane, fetchFn = (...a) => fetch(...a)) {
   if (!el) return;
-  let g = null, items = [], busy = '', err = '';
+  let g = null, items = [], busy = '', err = '', routes = null;
   const ui = { 'content-type': 'application/json', 'X-Agentville-UI': '1' };
-  const draw = () => { const html = gatewaySettingsHTML(g, items, { busy, err }); el.hidden = !html; el.innerHTML = html; };
+  const draw = () => { const html = gatewaySettingsHTML(g, items, { busy, err, routes }); el.hidden = !html; el.innerHTML = html; };
   const refresh = async () => {
     try {
       const r = await fetchFn('/api/gateway/status', { cache: 'no-store' }); g = r.ok ? await r.json() : null;
-      if (g?.configured) { const o = await fetchFn('/api/gateway/outbox', { cache: 'no-store', headers: ui }); items = o.ok ? (await o.json()).items || [] : []; }
+      if (g?.configured) {
+        const o = await fetchFn('/api/gateway/outbox', { cache: 'no-store', headers: ui }); items = o.ok ? (await o.json()).items || [] : [];
+        const rr = await fetchFn('/api/gateway/routes', { cache: 'no-store' }); routes = rr.ok ? { ...(await rr.json()), autoMinutes: g.autoMinutes ?? routes?.autoMinutes ?? 5 } : null;
+      }
     } catch { g = null; }
     draw();
   };
   await refresh();
-  const timer = setInterval(() => { if (!el.isConnected) clearInterval(timer); else if (!el.closest('[hidden]') && !busy) refresh(); }, 5000);
+  const timer = setInterval(() => { if (!el.isConnected) clearInterval(timer); else if (!el.closest('[hidden]') && !busy && !el.contains(document.activeElement)) refresh(); }, 5000); // never while typing
   el.addEventListener('click', async (ev) => {
     const b = ev.target.closest('[data-gw]');
     if (!b || busy) return;
@@ -48,6 +64,23 @@ export async function mountGatewaySettings(el, openPane, fetchFn = (...a) => fet
         const body = await r.json().catch(() => ({}));
         if (!r.ok) throw new Error(body.error || `Server returned ${r.status}`);
         openPane(body.id, body.name);
+      } else if (b.dataset.gw === 'route-add' || b.dataset.gw === 'route-del') {
+        const sel = el.querySelector('[data-gw-field="agent"]'), about = el.querySelector('[data-gw-field="about"]')?.value.trim() || '';
+        let next = (routes?.routes || []).map(({ id, agentId, agentName, about }) => ({ id, agentId, agentName, about }));
+        if (b.dataset.gw === 'route-del') next = next.filter(r => r.id !== b.dataset.id);
+        else {
+          const opt = sel?.selectedOptions?.[0];
+          if (!opt?.value || !about) throw new Error('Choose an agent and say what it handles.');
+          next.push({ agentId: opt.value, agentName: opt.dataset.name, about });
+        }
+        const r = await fetchFn('/api/gateway/routes', { method: 'POST', headers: ui, body: JSON.stringify({ routes: next }) });
+        const body = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error(body.error || `Server returned ${r.status}`);
+      } else if (b.dataset.gw === 'auto-save') {
+        const n = Number(el.querySelector('[data-gw-field="auto"]')?.value);
+        const r = await fetchFn('/api/gateway/route/settings', { method: 'POST', headers: ui, body: JSON.stringify({ autoMinutes: n }) });
+        const body = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error(body.error || `Server returned ${r.status}`);
       } else {
         const r = await fetchFn('/api/gateway/outbox/decide', { method: 'POST', headers: ui, body: JSON.stringify({ id: b.dataset.id, decision: b.dataset.gw }) });
         const body = await r.json().catch(() => ({}));
