@@ -930,7 +930,7 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
           if (req.headers['x-agentville-ui'] !== '1') return send(res, 403, { error: 'Only the Agentville page can open the gateway' })
           limit(termActs, termPerMinute, 'terminal requests')
           if (!terms.available()) return send(res, 501, { error: 'Built-in terminal unavailable (node-pty did not load). Run npm install.' })
-          const bin = await findExecutable('claude', CLAUDE_DIRS)
+          const bin = cfg.claude && fs.existsSync(cfg.claude) ? cfg.claude : await findExecutable('claude', CLAUDE_DIRS)
           if (!bin) return send(res, 409, { error: 'Claude CLI not found' })
           const gi = await gateway.liveInbox()
           if (gi) return send(res, 409, { error: `${cfg.name} is already running` })

@@ -208,3 +208,9 @@ test('an optional absolute tool path in the config is kept; a relative one is dr
     assert.equal((await createGateway({ dataDir }).load()).tool, want)
   }
 })
+
+test('an optional absolute claude launcher in the config is kept', async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gw-cl-')), home = fs.mkdtempSync(path.join(os.tmpdir(), 'gw-home-'))
+  fs.writeFileSync(path.join(dataDir, 'gateway.json'), JSON.stringify({ home, name: 'G', workdir: home, claude: '/opt/gw/claude' }))
+  assert.equal((await createGateway({ dataDir }).load()).claude, '/opt/gw/claude')
+})
