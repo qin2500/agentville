@@ -1,16 +1,16 @@
 import './support/ensure-mods-index.mjs';
-// City variety: lotVariants (mods/agentville.fantasy/variety.js), its use by the fantasy mod's engine hook, and the
+// City variety: lotVariants (node_modules/@sideshiftapp/village/worlds/agentville.fantasy/variety.js), its use by the fantasy mod's engine hook, and the
 // variety metric (tools/engine/variety-metric.mjs). Written from the spec, not from the implementation.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
-const { lotVariants } = await import('../mods/agentville.fantasy/variety.js');
+const { lotVariants } = await import('../node_modules/@sideshiftapp/village/worlds/agentville.fantasy/variety.js');
 const { planSettlement } = await import('../web/src/city-plan.js');
-const { buildWorld } = await import('../web/src/engine/world/build.js');
-const { viewFromFixture } = await import('../web/src/engine/snapshot.js');
-const { toWorldInput } = await import('../web/src/engine/mod/input.js');
-const { default: fantasy } = await import('../mods/agentville.fantasy/index.js');
+const { buildWorld } = await import('../node_modules/@sideshiftapp/village/engine/world/build.js');
+const { viewFromFixture } = await import('../node_modules/@sideshiftapp/village/contract/snapshot.js');
+const { toWorldInput } = await import('../node_modules/@sideshiftapp/village/engine/mod/input.js');
+const { default: fantasy } = await import('../node_modules/@sideshiftapp/village/worlds/agentville.fantasy/index.js');
 
 const hGap = (a, b) => Math.max(a.x, b.x) - Math.min(a.x + a.w, b.x + b.w);
 const vGap = (a, b) => Math.max(a.y, b.y) - Math.min(a.y + a.h, b.y + b.h);
@@ -126,7 +126,7 @@ test('fantasy mod exposes hooks.lotVariants', () => {
 
 const read = rel => JSON.parse(fs.readFileSync(fileURLToPath(new URL(rel, import.meta.url)), 'utf8'));
 function build(name, mod) {
-  const fx = read(`../e2e/fixtures/engine/${name}.json`);
+  const fx = read(`../node_modules/@sideshiftapp/village/fixtures/engine/${name}.json`);
   const { input, serverId } = toWorldInput(viewFromFixture(fx, { now: fx.now }), { seed: 7, salt: '0', features: fantasy.features });
   return buildWorld(input, { v: 1, seed: 7, blocks: {}, lots: {} }, { mod, now: fx.now, seed: 7, serverId });
 }
@@ -159,7 +159,7 @@ for (const name of ['busy', 'six-styles']) {
 
 // ---- metric -------------------------------------------------------------------------------------------------------
 test('variety metric on busy, tiers 2 and 3', { timeout: 300000 }, async () => {
-  const { measureVariety } = await import('../tools/engine/variety-metric.mjs');
+  const { measureVariety } = await import('../node_modules/@sideshiftapp/village/tools/engine/variety-metric.mjs');
   const r = await measureVariety({ fixture: 'busy', seed: 7, tiers: [2, 3] });
   console.log('variety overall', JSON.stringify(r.overall));
   assert.ok(r.overall.buildings > 0 && r.overall.adjPairs > 0);

@@ -16,8 +16,8 @@ globalThis.matchMedia ??= () => ({ matches: false, addEventListener() {}, addLis
 globalThis.location ??= { search: '', href: 'http://x/' };
 globalThis.window ??= globalThis;
 const classic = await import('../web/src/dock-art.js').catch(() => null);
-const { shipClass, representPr } = await import('../mods/agentville.fantasy/represent-pr.js');
-const { dockPrs } = await import('../web/src/engine-host/dock-input.js');
+const { shipClass, representPr } = await import('../node_modules/@sideshiftapp/village/worlds/agentville.fantasy/represent-pr.js');
+const { dockPrs } = await import('../node_modules/@sideshiftapp/village/contract/dock.js');
 
 const url = n => `https://github.com/acme/app/pull/${n}`;
 const node = (n, size) => ({ state: 'OPEN', isDraft: false, reviewDecision: null, commits: { nodes: [] }, ...(size ? { additions: size[0], deletions: size[1], changedFiles: size[2] } : {}) });

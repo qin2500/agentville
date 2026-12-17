@@ -1,15 +1,15 @@
 import './support/ensure-mods-index.mjs';
-// agentville.fantasy rule hooks (mods/agentville.fantasy/rules.js) reproduce classic world.js plan() over WorldInput,
+// agentville.fantasy rule hooks (node_modules/@sideshiftapp/village/worlds/agentville.fantasy/rules.js) reproduce classic world.js plan() over WorldInput,
 // and persistence is per mod (village-mods.md §3.4, §6.1.3, §6.1.6). Pure, node only, fake store.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-const { default: fantasyDefault } = await import('../mods/agentville.fantasy/index.js');
-const { RULES, HOOKS, ACCENT, RESTING_HOMES, PR_LIVE_CAP, PR_DONE_CAP, tierWithHysteresis } = await import('../mods/agentville.fantasy/rules.js');
+const { default: fantasyDefault } = await import('../node_modules/@sideshiftapp/village/worlds/agentville.fantasy/index.js');
+const { RULES, HOOKS, ACCENT, RESTING_HOMES, PR_LIVE_CAP, PR_DONE_CAP, tierWithHysteresis } = await import('../node_modules/@sideshiftapp/village/worlds/agentville.fantasy/rules.js');
 const { tierFor, capacityFor, planSettlement } = await import('../web/src/city-plan.js');
 const { styleFor: poolStyle } = await import('../web/src/styles-pool.js');
-const { hash, streamFor } = await import('../web/src/engine/core/rng.js');
-const { planSettlements, placeBlocks } = await import('../web/src/engine/world/sites.js');
-const { SEED_KEY, loadWorld, saveWorld, worldKey, modKey, emptyWorld } = await import('../web/src/engine/world/persist.js');
+const { hash, streamFor } = await import('../node_modules/@sideshiftapp/village/engine/core/rng.js');
+const { planSettlements, placeBlocks } = await import('../node_modules/@sideshiftapp/village/engine/world/sites.js');
+const { SEED_KEY, loadWorld, saveWorld, worldKey, modKey, emptyWorld } = await import('../node_modules/@sideshiftapp/village/engine/world/persist.js');
 const KEY = 'va.engine2.world', DEMO_KEY = 'va.engine2.world.demo';   // fantasy's PersistDecl key / demoKey
 
 const NOW = 1_800_000_000_000;
@@ -124,7 +124,7 @@ test('style: styles-pool per key (+ street/folk/banner axes); forcedStyle, else 
 
 test('rules.js is pure: no clock, no global RNG, no DOM or storage, no engine internals', async () => {
   const { readFileSync } = await import('node:fs');
-  const src = readFileSync(new URL('../mods/agentville.fantasy/rules.js', import.meta.url), 'utf8');
+  const src = readFileSync(new URL('../node_modules/@sideshiftapp/village/worlds/agentville.fantasy/rules.js', import.meta.url), 'utf8');
   for (const bad of ['Math.random', 'Date.now', 'new Date', 'performance.', 'localStorage', 'document.', 'window.']) {
     assert.ok(!src.includes(bad), `rules.js: ${bad}`);
   }

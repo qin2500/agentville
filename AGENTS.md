@@ -37,6 +37,7 @@ Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (data flow, bucket rules) and
 | `web/src/city-plan.js`, `styles-pool.js` | Pure planner that grows a project into a hamlet, village, town or city on a tile plot, and the curated pool of per-project architecture, street and folk styles. |
 | `web/src/ground-art.js`, `props-art.js`, `ambient.js` | Code-drawn ground tiles, procedural props, and ambient life (strollers, vendors, birds, sails). |
 | `web/src/city-demo.js` | `?citydemo=1`: a showcase town of made-up projects, one per growth tier. |
+| `web/src/village-engine.js`, `village-worlds.js` | The village engine (the default view) from the shared package `@sideshiftapp/village` ([SideShiftApp/village](https://github.com/SideShiftApp/village)): maps the app state, page elements, Settings and the PR panel onto `createVillage(host, options)`, and adds `mods/<id>/` worlds to the package registry. `web/src/engine/` holds only deprecated re-export stubs. |
 | `web/src/dock.js`, `dock-art.js`, `dock-walk.js`, `agentsheet.js` | Dock scene, code-drawn art, villagers walking crates to the pier, sprites. |
 | `web/src/bubbles.js` | Button that shows or hides the labels and status bubbles on the village canvas. |
 | `web/src/tasks-model.js`, `loops-model.js` | Pure display models for the Team view Tasks list and the "For you" strip. |
@@ -145,14 +146,16 @@ runs headless by default; keep it that way. Desktop tests set `AGENTVILLE_HEADLE
 
 ## Worlds and mods
 
-The village is a mod: each world lives in `mods/<world-id>/`, owned by its author, on top of the shared engine
-(`web/src/engine/**`). Mods may use only the public mod API (`#agentville/mod`): no reaching into engine internals or
+The village is a mod: each world lives in `mods/<world-id>/`, owned by its author, on top of the shared engine in the
+package `@sideshiftapp/village` ([SideShiftApp/village](https://github.com/SideShiftApp/village)). The bundled worlds
+(`agentville.base`, `agentville.fantasy`) and the engine fixtures ship with that package; change them there. Mods may use
+only the public mod API (`#agentville/mod`, mapped to the package's mod barrel): no reaching into engine internals or
 into another mod. A world is previewed with `?engine=2&world=<id>`.
 
 - To make or change a world, follow [docs/agents/mod-playbook.md](docs/agents/mod-playbook.md) step by step.
 - Reference: [docs/make-your-own-world.md](docs/make-your-own-world.md) and [docs/mod-boundary.md](docs/mod-boundary.md).
 - A world PR touches only `mods/<id>/**` and one line at the end of `.github/CODEOWNERS`.
-- Coordinate with the other owner before large changes to the engine, to the current village files
+- Coordinate with the other owner before large changes to the engine (in the package), to the current village files
   (`web/src/world.js`, `iso.js`, `village.js`, `city-plan.js`, `styles-pool.js`, `dock.js`, `dock-art.js`,
   `dock-walk.js`, `agentsheet.js`) and to the account, bypass and autoswitch server modules
   (`server/account.mjs`, `accounts.mjs`, `autoswitch.mjs`, `permmode.mjs`).

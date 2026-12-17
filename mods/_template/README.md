@@ -1,6 +1,6 @@
 # Your world
 
-This folder is yours. Everything under `mods/<id>/` belongs to you; the engine under `web/src/engine/**` is shared.
+This folder is yours. Everything under `mods/<id>/` belongs to you; the engine (the package `@sideshiftapp/village`) is shared.
 
 - `index.js` is the whole mod: an id, a name, optional data (`rules`, `terrain`, `objects`, ...) and hooks.
 - Import engine helpers only from `#agentville/mod`. Never import engine internals or another mod.

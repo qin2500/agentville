@@ -9,7 +9,7 @@
   "bugs": { "url": "https://github.com/qin2500/agentville/issues" },
   "engines": { "node": ">=22.13" },
   "bin": { "agentville": "server/cli.mjs" },
-  "imports": { "#agentville/mod": "./web/src/engine/mod/public.js" },
+  "imports": { "#agentville/mod": "@sideshiftapp/village/mod" },
   "files": ["server", "skills", "web/dist", "LICENSE", "NOTICE", "README.md"],
   "scripts": {
     "setup": "bash ./setup.sh",
@@ -34,6 +34,7 @@
   "devDependencies": {
     "@axe-core/playwright": "^4.14.0",
     "@playwright/test": "^1.64.1",
+    "@sideshiftapp/village": "github:SideShiftApp/village#b62c02974db65e7dfe364cbf7776a2d513b8853b",
     "@xterm/addon-fit": "^0.11.0",
     "@xterm/addon-search": "^0.16.0",
     "@xterm/addon-unicode11": "^0.9.0",

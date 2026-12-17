@@ -2,7 +2,7 @@
 // Engine v2 perf harness (M7 P3): measures the design budgets (docs/village-engine-v2.md §2.5, §3.1) on the 1,000-agent
 // stress fixture loaded WITH its nested growth history (design decision), plus the 400-agent busy row.
 //
-//   node tools/perf/engine-perf.mjs [--fixture stress] [--layout e2e/fixtures/engine/stress-nested.layout.json]
+//   node tools/perf/engine-perf.mjs [--fixture stress] [--layout node_modules/@sideshiftapp/village/fixtures/engine/stress-nested.layout.json]
 //        [--busy busy] [--runs 3] [--port 5403] [--window 10] [--out /tmp/enginev2/m7-perf.json] [--no-profile] [--map-settle 30000]
 //
 // Browser rows run in a hidden headless Chromium (never a visible window, never focus) at 1440x900, against the art-pass
@@ -28,7 +28,7 @@ const args = process.argv.slice(2);
 const opt = (k, d) => { const i = args.indexOf(`--${k}`); return i < 0 ? d : args[i + 1]; };
 const flag = k => args.includes(`--${k}`);
 const FIXTURE = opt('fixture', 'stress'), BUSY = opt('busy', 'busy');
-const LAYOUT = path.resolve(ROOT, opt('layout', 'e2e/fixtures/engine/stress-nested.layout.json'));
+const LAYOUT = path.resolve(ROOT, opt('layout', 'node_modules/@sideshiftapp/village/fixtures/engine/stress-nested.layout.json'));
 const RUNS = Math.max(1, +opt('runs', 3)), PORT = +opt('port', 5403), WINDOW_S = +opt('window', 10);
 const OUT = path.resolve(opt('out', '/tmp/enginev2/m7-perf.json'));
 const PROFILE = !flag('no-profile');
@@ -71,13 +71,13 @@ const simLine = s => (s ? `${s.meanMs} ms/frame (p95 ${s.p95Ms}), ${Math.round((
 
 // ---------- node rows: road graph, path requests (pure, same world the page builds) ----------
 async function nodeRows(layout) {
-  const { buildWorld } = await import('../../web/src/engine/world/build.js');
-  const { viewFromFixture } = await import('../../web/src/engine/snapshot.js');
-  const { toWorldInput } = await import('../../web/src/engine/mod/input.js');
-  const { buildRoadGraph } = await import('../../web/src/engine/nav/roadgraph.js');
-  const { createNav } = await import('../../web/src/engine/nav/index.js');
-  const { default: fantasy } = await import('../../mods/agentville.fantasy/index.js');
-  const fx = JSON.parse(fs.readFileSync(path.join(ROOT, `e2e/fixtures/engine/${FIXTURE}.json`), 'utf8'));
+  const { buildWorld } = await import('../../node_modules/@sideshiftapp/village/engine/world/build.js');
+  const { viewFromFixture } = await import('../../node_modules/@sideshiftapp/village/contract/snapshot.js');
+  const { toWorldInput } = await import('../../node_modules/@sideshiftapp/village/engine/mod/input.js');
+  const { buildRoadGraph } = await import('../../node_modules/@sideshiftapp/village/engine/nav/roadgraph.js');
+  const { createNav } = await import('../../node_modules/@sideshiftapp/village/engine/nav/index.js');
+  const { default: fantasy } = await import('../../node_modules/@sideshiftapp/village/worlds/agentville.fantasy/index.js');
+  const fx = JSON.parse(fs.readFileSync(path.join(ROOT, `node_modules/@sideshiftapp/village/fixtures/engine/${FIXTURE}.json`), 'utf8'));
   const persisted = JSON.parse(JSON.stringify(layout.persisted));
   const before = JSON.stringify(persisted.blocks);
   const { input, serverId } = toWorldInput(viewFromFixture(fx, { now: fx.now }), { seed: layout.seed, salt: layout.salt, features: fantasy.features });

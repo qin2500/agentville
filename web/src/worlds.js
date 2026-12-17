@@ -13,8 +13,8 @@ export function pickWorld(param, stored, ids = [DEFAULT_WORLD]) {
 let cached = null;
 /** The bundled worlds, [{ id, name }]. Cached; resolves to the default world alone if the registry cannot load. */
 export function loadWorlds() {
-  cached ||= import('./engine/mod/registry.js')
-    .then(r => r.listMods().map(m => ({ id: m.id, name: m.name || m.id })))
+  cached ||= import('./village-worlds.js')
+    .then(r => r.listWorlds().map(m => ({ id: m.id, name: m.name || m.id })))
     .catch(() => [{ id: DEFAULT_WORLD, name: DEFAULT_WORLD }]);
   return cached;
 }
@@ -70,8 +70,8 @@ export function classicToggleHtml(store) {
         <label>Most homes in one city <input type="number" min="0" max="500" step="1" data-set="citycap" value="${cityCapValue(store)}" style="width:4.5em"></label>
         <p class="helper">Past this, the homes of agents nobody has touched for 14 days retire from the village, oldest first, a few at a time; the lot becomes a garden until someone new moves in. Live, waiting, Important and PR-carrying agents always keep theirs. Your sessions are never touched. 0 = no limit. New village only.</p></details>`;
 }
-/** City cap setting (engine/world/prune.js reads it every poll): unset = the default; 0 = no cap. */
-// kept in step with engine/world/prune.js CITY_CAP_KEY / DEFAULT_CITY_CAP (classic never imports the engine; a test checks)
+/** City cap setting (the package engine/world/prune.js reads it every poll): unset = the default; 0 = no cap. */
+// kept in step with @sideshiftapp/village engine/world/prune.js CITY_CAP_KEY / DEFAULT_CITY_CAP (classic never imports the engine; a test checks)
 export const CITY_CAP_KEY = 'va.cityCap', CITY_CAP_DEFAULT = 40;
 export function cityCapValue(store) {
   const n = Math.floor(Number(store.get(CITY_CAP_KEY, CITY_CAP_DEFAULT)));

@@ -23,7 +23,7 @@ const opt = (k, d) => { const i = args.indexOf(`--${k}`); return i < 0 ? d : arg
 const flag = k => args.includes(`--${k}`);
 const ROOT = path.resolve(opt('root', HERE));
 const FIXTURE = opt('fixture', 'stress');
-const LAYOUT = FIXTURE === 'stress' ? path.resolve(HERE, opt('layout', 'e2e/fixtures/engine/stress-nested.layout.json')) : null;
+const LAYOUT = FIXTURE === 'stress' ? path.resolve(HERE, opt('layout', 'node_modules/@sideshiftapp/village/fixtures/engine/stress-nested.layout.json')) : null;
 const RUNS = Math.max(1, +opt('runs', 3)), PORT = +opt('port', 5493), TIMEOUT_S = +opt('timeout', 400);
 const OUT = path.resolve(opt('out', `/tmp/enginev2/map-fill-${FIXTURE}.json`));
 const PROFILE = flag('profile');

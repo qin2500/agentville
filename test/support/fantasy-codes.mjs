@@ -1,8 +1,8 @@
 // TEST ONLY: the fantasy world's code names, which the engine no longer carries (MOD-READY C1 removed grid.js TERRAIN,
 // GROUND_EXT and LOT_SQUARE / LOT_DOCK). Terrain codes come from the fantasy mod's own terrain classes; the ground and
 // lot names are the fantasy words for the engine's generic LAYOUT_GROUND / LOT codes.
-import { LAYOUT_GROUND, LOT } from '../../web/src/engine/core/grid.js';
-import { CLASSES } from '../../mods/agentville.fantasy/terrain.js';
+import { LAYOUT_GROUND, LOT } from '../../node_modules/@sideshiftapp/village/engine/core/grid.js';
+import { CLASSES } from '../../node_modules/@sideshiftapp/village/worlds/agentville.fantasy/terrain.js';
 
 const code = name => {
   const c = CLASSES.find(k => k.name === name);

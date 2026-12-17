@@ -5,9 +5,10 @@ import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs';
 import modsIndex from '../vite-mods-index.mjs';
+import villagePackage from '../vite-village.mjs';
 
-// GET /__fixtures/engine/<name>.json serves e2e/fixtures/engine/<name>.json (engine dev page: ?fixture=<name>).
-const FIX_DIR = fileURLToPath(new URL('../../e2e/fixtures/engine/', import.meta.url));
+// GET /__fixtures/engine/<name>.json serves node_modules/@sideshiftapp/village/fixtures/engine/<name>.json (engine dev page: ?fixture=<name>).
+const FIX_DIR = fileURLToPath(new URL('../../node_modules/@sideshiftapp/village/fixtures/engine/', import.meta.url));
 const fixtures = {
   name: 'engine-fixtures',
   configureServer(server) {
@@ -23,7 +24,7 @@ const fixtures = {
 };
 
 export default {
-  plugins: [modsIndex(), fixtures],
+  plugins: [modsIndex(), villagePackage(), fixtures],
   root: fileURLToPath(new URL('../../web/', import.meta.url)),
   cacheDir: path.join(os.tmpdir(), 'artpass-vite-cache'),
   server: { host: '127.0.0.1', port: Number(process.env.ARTPASS_PORT || 5391), strictPort: true },

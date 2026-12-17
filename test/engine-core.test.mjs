@@ -2,14 +2,14 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import { toScreen, toTile, makeProjection, col, diag, TILE_W, TILE_H } from '../web/src/engine/core/coords.js'
-import { hash, rng, rand } from '../web/src/engine/core/rng.js'
-import { WorldGrid, LAYOUT_GROUND, EDGE, ROAD, COST_BLOCKED, makeCostFn } from '../web/src/engine/core/grid.js'
+import { toScreen, toTile, makeProjection, col, diag, TILE_W, TILE_H } from '../node_modules/@sideshiftapp/village/engine/core/coords.js'
+import { hash, rng, rand } from '../node_modules/@sideshiftapp/village/engine/core/rng.js'
+import { WorldGrid, LAYOUT_GROUND, EDGE, ROAD, COST_BLOCKED, makeCostFn } from '../node_modules/@sideshiftapp/village/engine/core/grid.js'
 import { TERRAIN, GROUND_EXT } from './support/fantasy-codes.mjs'
-import { ObjectStore, footprintTiles, edgeRunTiles, validateObject, WALK } from '../web/src/engine/core/objects.js'
+import { ObjectStore, footprintTiles, edgeRunTiles, validateObject, WALK } from '../node_modules/@sideshiftapp/village/engine/core/objects.js'
 import { GROUND } from '../web/src/city-plan.js'
-import { TERRAIN_TABLE } from '../mods/agentville.fantasy/terrain.js'
-import { computeCover, COVER_MIN } from '../web/src/engine/world/cover.js'
+import { TERRAIN_TABLE } from '../node_modules/@sideshiftapp/village/worlds/agentville.fantasy/terrain.js'
+import { computeCover, COVER_MIN } from '../node_modules/@sideshiftapp/village/engine/world/cover.js'
 
 const costFn = makeCostFn(TERRAIN_TABLE)
 const obj = (o) => ({ id: 'o', kind: 'prop', model: 'm', tx: 0, ty: 0, w: 1, h: 1, z: 0, walk: 'block', styleKey: '', variant: 0, ...o })
@@ -68,7 +68,7 @@ test('makeProjection: scale 1 is the module functions, 0.8 scales everything', (
 test('hash is byte-identical to classic world.js hash', () => {
   const src = readFileSync(new URL('../web/src/world.js', import.meta.url), 'utf8')
   const line = src.split('\n').find(l => l.startsWith('export const hash ='))
-  const mine = readFileSync(new URL('../web/src/engine/core/rng.js', import.meta.url), 'utf8').split('\n').find(l => l.startsWith('export const hash ='))
+  const mine = readFileSync(new URL('../node_modules/@sideshiftapp/village/engine/core/rng.js', import.meta.url), 'utf8').split('\n').find(l => l.startsWith('export const hash ='))
   assert.equal(mine, line)
   assert.equal(hash(''), 2166136261)
   assert.equal(hash('a'), 0xe40c292c)
@@ -96,7 +96,7 @@ test('rand: stateless, key-sensitive, in [0, 1)', () => {
 
 test('engine core modules never use Math.random', () => {
   for (const f of ['core/coords.js', 'core/rng.js', 'core/grid.js', 'core/objects.js', 'world/cover.js']) {
-    const src = readFileSync(new URL(`../web/src/engine/${f}`, import.meta.url), 'utf8')
+    const src = readFileSync(new URL(`../node_modules/@sideshiftapp/village/engine/${f}`, import.meta.url), 'utf8')
     assert.ok(!/Math\.random\s*\(/.test(src), f)
   }
 })

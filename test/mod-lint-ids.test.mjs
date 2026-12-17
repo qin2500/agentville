@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkModImports, MOD_ID_RE } from '../tools/mod-lint.mjs';
-import { MOD_ID_RE as REGISTRY_RE } from '../web/src/engine/mod/registry.js';
+import { MOD_ID_RE as REGISTRY_RE } from '../node_modules/@sideshiftapp/village/engine/mod/registry.js';
 
 function fixture(id, body) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'modlint-ids-'));

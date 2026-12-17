@@ -2,8 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 globalThis.matchMedia ??= () => ({ matches: false, addEventListener() {} });
 const ui = await import('../web/src/ui.js');
-const { badgeKind, layoutBadges } = await import('../web/src/engine/overlay/badges.js');
-const { copyAgentFields, AGENT_FIELDS } = await import('../web/src/engine/snapshot.js');
+const { badgeKind, layoutBadges } = await import('../node_modules/@sideshiftapp/village/render/overlay/badges.js');
+const { copyAgentFields, AGENT_FIELDS } = await import('../node_modules/@sideshiftapp/village/contract/snapshot.js');
 
 const notice = { message: 'Build done\nall green', title: '', at: 1700000000000, count: 2 };
 const stalled = { id: 'claude-code:aaa', bucket: 'stalled', severity: 'error', notice: null };
