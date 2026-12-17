@@ -170,6 +170,16 @@ export function createPlainTerms({
     return entry
   }
 
+  /** The gateway agent's pane (server/gateway.mjs): claude under the gateway's own HOME, built by the server. */
+  function gateway({ argv, cwd: dir, title, env }) {
+    if (!Array.isArray(argv) || !path.isAbsolute(argv[0] || '') || !isDir(dir)) throw refuse(409, "The gateway's folder isn't available")
+    const id = `${PLAIN_PREFIX}${crypto.randomBytes(12).toString('base64url')}`
+    const entry = { id, kind: 'gateway', argv, cwd: dir, title, env, at: Date.now() }
+    entries.set(id, entry)
+    while (entries.size > MAX_ENTRIES) entries.delete(entries.keys().next().value)
+    return entry
+  }
+
   const get = (id) => (typeof id === 'string' ? entries.get(id) || null : null)
   const forget = (id) => entries.delete(id)
 
@@ -212,5 +222,5 @@ export function createPlainTerms({
     return out
   }
 
-  return { create, observer, get, forget, status, entries }
+  return { create, observer, gateway, get, forget, status, entries }
 }
