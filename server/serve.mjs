@@ -21,7 +21,9 @@ import { createHelper } from './helper.mjs'
 import { ACTIONS, createFleetStore, currentPending, preview, continuable } from './fleet.mjs'
 import { awaitReceipts, deliver, dryRun, inboxProblem, sendingBlocked, wrap } from './inbox.mjs'
 import { createObservers, observerPrompt, observerMessage, recentContext, searchContext, TOOL as OBSERVER_TOOL } from './observers.mjs'
-import { createGateway, toLocalAgent, toGatewayOutbound, toGatewayAnswer, toLocalReply, MAX_TEXT as GATEWAY_MAX_TEXT, TOOL as GATEWAY_TOOL } from './gateway.mjs'
+import { createGateway, TOOL as GATEWAY_TOOL } from './gateway.mjs'
+import { createMailbox } from './gateway-mail.mjs'
+import { callTool } from './gateway-send.mjs'
 import { actionsBlocked, display, forkPlan, knownProjects, MODELS, EFFORTS, MODES, PROMPT_MAX, NAME_MAX, run as runPlan, startPlan, stopPlan } from './actions.mjs'
 import { createChanges } from './changes.mjs'
 import { createInstructionSizes } from './instructions.mjs'
@@ -140,6 +142,7 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
   // Plain terminals (plain-term.mjs): a shell or an interactive CLI with no agent; the kind and folder are the page's only say.
   const observers = createObservers({ dataDir })
   const gateway = createGateway({ dataDir })
+  const mailbox = createMailbox({ dataDir })
   const gatewaySends = [] // gateway relay sends in the last minute
   const plain = createPlainTerms({ findBin: (name) => findExecutable(name, name === 'codex' ? CODEX_DIRS : CLAUDE_DIRS) })
   // A person opens a handful of terminals a minute. The shared e2e server opens many more, so a test
@@ -819,121 +822,39 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
         }
         return send(res, 405, { error: 'Method not allowed' })
       }
-      // ---- gateway relay (gateway.mjs): one agent with its own HOME talks to the outside for every local agent ----
+      // ---- gateway mailbox (gateway.mjs + gateway-mail.mjs) ----
+      // The gateway agent has no tools: it only receives. Agentville reads its messages into a mailbox
+      // that local agents read, and sends what they ask only after the owner approves it here.
       if (url.pathname.startsWith('/api/gateway/')) {
         const cfg = await gateway.load()
         const verb = url.pathname.slice('/api/gateway/'.length)
+        const syncMail = async () => {
+          if (!cfg) return
+          mailbox.configure({ tags: cfg.inboundTags || [] })
+          const convDir = path.join(cfg.home, '.claude', 'projects', cfg.workdir.replace(/[^a-zA-Z0-9]/g, '-'))
+          let files = []
+          try { files = fs.readdirSync(convDir).filter((f) => f.endsWith('.jsonl')).map((f) => path.join(convDir, f)) } catch { /* none yet */ }
+          await mailbox.sync(files)
+        }
         if (verb === 'status' && req.method === 'GET') {
-          return send(res, 200, cfg ? { configured: true, name: cfg.name, live: Boolean(await gateway.liveInbox()) } : { configured: false })
+          if (!cfg) return send(res, 200, { configured: false })
+          await syncMail()
+          return send(res, 200, { configured: true, name: cfg.name, live: Boolean(await gateway.liveInbox()), unread: mailbox.unread(),
+            pending: mailbox.outbox.list().filter((o) => o.status === 'pending').length, canSend: Boolean(cfg.sender) })
         }
         if (!cfg) return send(res, 404, { error: 'No gateway is set up' })
-        const tool = /\s/.test(GATEWAY_TOOL) ? `"${GATEWAY_TOOL}"` : GATEWAY_TOOL
-        const gwTool = cfg.tool ? (/\s/.test(cfg.tool) ? `"${cfg.tool}"` : cfg.tool) : tool // what the gateway itself runs
-        const snap = await snapshot()
-        // Delivers `text` to an inbox; `file` is the recipient's transcript (the receipt is read there).
-        const relay = async (inbox, text, file, who) => {
-          const blocked = sendingBlocked()
-          if (blocked) return { status: 'failed', detail: blocked }
-          if (!inbox) return { status: 'failed', detail: `${who} isn't running, so it can't be messaged` }
-          const problem = inboxProblem(inbox)
-          if (problem) return { status: 'failed', detail: problem }
-          if (dryRun()) return { status: 'skipped', detail: 'Dry run' }
-          const r = await deliver(inbox, text)
-          if (!r.ok) return { status: 'failed', detail: r.detail }
-          const seen = await awaitReceipts([{ id: 'r', msgId: r.msgId, file }])
-          return seen.has('r') ? { status: 'delivered' } : { status: 'sent-unconfirmed', detail: 'Not confirmed within 10 s' }
-        }
-        const gatewayTarget = async () => {
-          const gi = await gateway.liveInbox()
-          if (!gi) return null
-          const projects = path.join(cfg.home, '.claude', 'projects')
-          let file = null
-          try { for (const d of fs.readdirSync(projects)) { const f = path.join(projects, d, `${gi.sessionId}.jsonl`); if (fs.existsSync(f)) { file = f; break } } } catch { /* none yet */ }
-          return { inbox: { sock: gi.sock, proto: gi.proto }, file }
-        }
-        const readText = (body) => {
-          const text = typeof body?.text === 'string' ? body.text.trim() : ''
-          if (!text) throw Object.assign(new Error("The message can't be empty."), { status: 400 })
-          if (text.length > GATEWAY_MAX_TEXT) throw Object.assign(new Error(`The message can be at most ${GATEWAY_MAX_TEXT} characters.`), { status: 400 })
-          if (/cross-session-message/i.test(text)) throw Object.assign(new Error('The message may not contain a cross-session-message tag.'), { status: 400 })
-          return text
-        }
         if (req.method !== 'GET' && req.method !== 'POST') return send(res, 405, { error: 'Method not allowed' })
         if (req.method === 'POST' && !/^application\/json\b/.test(req.headers['content-type'] || '')) return send(res, 415, { error: 'Expected application/json' })
         const body = req.method === 'POST' ? await readBody(req) : null
-        const byId = new Map(snap.agents.map((a) => [a.id, a]))
-        // Gateway-only: the secret in its HOME.
-        if (['agents', 'ask', 'return'].includes(verb)) {
-          if (!gateway.isGateway(/^Bearer (\S+)$/.exec(req.headers.authorization || '')?.[1])) return send(res, 401, { error: 'Only the gateway can do that.' })
-          if (verb === 'agents' && req.method === 'GET') {
-            const agents = snap.agents
-              .filter((a) => a.harness === 'claude-code' && ['job', 'session'].includes(a.kind) && !a.replacedBy && a.live) // only a running agent can take a message
-              .map((a) => ({ id: a.id, name: a.name || a.id, project: a.project || '', state: a.live ? a.bucket : 'not running', live: Boolean(a.live), summary: String(a.title || a.reason || '').replace(/\s+/g, ' ').slice(0, 160) }))
-            return send(res, 200, { agents })
-          }
-          if (req.method !== 'POST') return send(res, 405, { error: 'Method not allowed' })
-          const text = readText(body)
-          limit(gatewaySends, 20, 'gateway messages')
-          if (verb === 'ask') {
-            const a = byId.get(body?.agentId)
-            if (!a || a.harness !== 'claude-code') return send(res, 404, { error: 'No such local agent' })
-            const from = typeof body?.from === 'string' && body.from.trim() ? body.from.trim().slice(0, 120) : 'someone outside'
-            const ref = await gateway.refs.open({ dir: 'in', agentId: a.id, agentName: a.name || a.id, peer: from })
-            const out = await relay(a.live ? inboxes.get(a.id) : null, toLocalAgent({ ref, gatewayName: cfg.name, from, text, tool }), transcriptOf.get(a.id), a.name || 'That agent')
-            await logFleet({ at: Date.now(), action: 'gateway-ask', ref, results: [{ id: a.id, ...out }] })
-            return send(res, 200, { ref, ...out })
-          }
-          if (verb === 'return') {
-            const rec = gateway.refs.get(body?.ref)
-            if (!rec || rec.dir !== 'out') return send(res, 404, { error: 'No open request with that ref' })
-            if (rec.answeredAt) return send(res, 409, { error: 'That request already has its reply' })
-            const a = byId.get(rec.agentId)
-            const out = await relay(a?.live ? inboxes.get(rec.agentId) : null, toLocalReply({ ref: rec.ref, gatewayName: cfg.name, from: rec.peer, text }), transcriptOf.get(rec.agentId), rec.agentName)
-            if (out.status !== 'failed') await gateway.refs.answer(rec.ref)
-            await logFleet({ at: Date.now(), action: 'gateway-return', ref: rec.ref, results: [{ id: rec.agentId, ...out }] })
-            return send(res, 200, out)
-          }
-          return send(res, 404, { error: 'Not found' })
-        }
-        // Local agents: the caller is a live agent named by its session id.
-        if (['send', 'answer'].includes(verb)) {
-          if (req.method !== 'POST') return send(res, 405, { error: 'Method not allowed' })
-          if (typeof req.headers.origin !== 'string') return send(res, 403, { error: 'Origin required' })
-          const session = typeof body?.session === 'string' ? body.session : ''
-          const callerId = session && (resolveSession(session, snap.agents, (x) => forks.get(x)?.sid || null)
-            || snap.agents.find((a) => privateFacts.get(a.id)?.runId === session || privateFacts.get(a.id)?.sessionId === session)?.id)
-          const caller = callerId && byId.get(callerId)
-          if (!caller?.live) return send(res, 403, { error: 'Run this inside a running Agentville agent.' })
-          const text = readText(body)
-          const target = await gatewayTarget()
-          if (!target) return send(res, 503, { error: `${cfg.name} is not running` })
-          limit(gatewaySends, 20, 'gateway messages')
-          const agentName = caller.name || caller.id
-          if (verb === 'send') {
-            const to = typeof body?.to === 'string' ? body.to.trim().slice(0, 200) : ''
-            if (!to) return send(res, 400, { error: 'Say who the message is for.' })
-            const ref = await gateway.refs.open({ dir: 'out', agentId: caller.id, agentName, peer: to })
-            const out = await relay(target.inbox, toGatewayOutbound({ ref, agentName, to, text, tool: gwTool }), target.file, cfg.name)
-            await logFleet({ at: Date.now(), action: 'gateway-send', ref, results: [{ id: caller.id, ...out }] })
-            return send(res, 200, { ref, ...out })
-          }
-          const rec = gateway.refs.get(body?.ref)
-          if (!rec || rec.dir !== 'in' || rec.agentId !== caller.id) return send(res, 404, { error: 'No question with that ref is waiting for you' })
-          if (rec.answeredAt) return send(res, 409, { error: 'You already answered that one' })
-          const out = await relay(target.inbox, toGatewayAnswer({ ref: rec.ref, agentName, text }), target.file, cfg.name)
-          if (out.status !== 'failed') await gateway.refs.answer(rec.ref)
-          await logFleet({ at: Date.now(), action: 'gateway-answer', ref: rec.ref, results: [{ id: caller.id, ...out }] })
-          return send(res, 200, out)
-        }
-        // The Settings button: open (or resume) the gateway in the built-in terminal, under its own HOME.
+        const ui = req.headers['x-agentville-ui'] === '1'
+        // The owner's page: open the gateway's terminal, see every request, approve or reject one.
         if (verb === 'terminal' && req.method === 'POST') {
-          if (req.headers['x-agentville-ui'] !== '1') return send(res, 403, { error: 'Only the Agentville page can open the gateway' })
+          if (!ui) return send(res, 403, { error: 'Only the Agentville page can open the gateway' })
           limit(termActs, termPerMinute, 'terminal requests')
           if (!terms.available()) return send(res, 501, { error: 'Built-in terminal unavailable (node-pty did not load). Run npm install.' })
           const bin = cfg.claude && fs.existsSync(cfg.claude) ? cfg.claude : await findExecutable('claude', CLAUDE_DIRS)
           if (!bin) return send(res, 409, { error: 'Claude CLI not found' })
-          const gi = await gateway.liveInbox()
-          if (gi) return send(res, 409, { error: `${cfg.name} is already running` })
+          if (await gateway.liveInbox()) return send(res, 409, { error: `${cfg.name} is already running` })
           // Always the same conversation (the outside knows the gateway by it): resume the newest one in its folder.
           const convDir = path.join(cfg.home, '.claude', 'projects', cfg.workdir.replace(/[^a-zA-Z0-9]/g, '-'))
           let newest = null
@@ -941,6 +862,85 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
           const argv = [bin, '-n', cfg.name, ...(newest ? ['--resume', newest.id] : [])]
           const e = plain.gateway({ argv, cwd: cfg.workdir, title: cfg.name, env: { HOME: cfg.home, AGENTVILLE_PORT: String(server.address()?.port || '') } })
           return send(res, 200, { id: e.id, name: cfg.name })
+        }
+        if (verb === 'outbox/decide' && req.method === 'POST') {
+          if (!ui) return send(res, 403, { error: 'Only the owner can approve a message, in the Agentville page' })
+          const decision = body?.decision === 'approve' ? 'approved' : body?.decision === 'reject' ? 'rejected' : null
+          if (!decision) return send(res, 400, { error: 'decision must be approve or reject' })
+          const rec = await mailbox.outbox.decide(String(body?.id || ''), decision)
+          if (!rec) return send(res, 409, { error: 'That request is not waiting for a decision' })
+          let out = { status: 'rejected' }
+          if (decision === 'approved') {
+            const gi = await gateway.liveInbox()
+            const sid = gi?.sessionId || (() => { // the gateway's conversation id, also when it is not running
+              const convDir = path.join(cfg.home, '.claude', 'projects', cfg.workdir.replace(/[^a-zA-Z0-9]/g, '-'))
+              try { return fs.readdirSync(convDir).filter((f) => f.endsWith('.jsonl')).map((f) => ({ f, m: fs.statSync(path.join(convDir, f)).mtimeMs })).sort((a, b) => b.m - a.m)[0]?.f.slice(0, -6) } catch { return null }
+            })()
+            let input = null, why = ''
+            if (!cfg.sender) why = 'No sender is set up'
+            else if (!sid) why = `${cfg.name} has no conversation yet`
+            else if (rec.kind === 'ask') {
+              input = { target: rec.to, tier: rec.tier === 'fyi' ? 'fyi' : 'read_only_query', subject: (rec.subject || rec.body).replace(/\s+/g, ' ').slice(0, 140), body: rec.body.slice(0, 4000), confirmed: true }
+            } else {
+              const info = mailbox.replyInfo(rec.key)
+              if (!info) why = 'That message has no reply permission'
+              else input = { exchange_id: info.exchangeId, reply_token: info.replyToken, status: 'answered', body: rec.body.slice(0, 4000) }
+            }
+            const r = input ? await callTool({ command: cfg.sender.command, args: cfg.sender.args, cwd: cfg.workdir,
+              env: { ...cfg.sender.env, CLAUDE_CODE_SESSION_ID: sid }, tool: rec.kind === 'ask' ? cfg.sender.askTool : cfg.sender.replyTool, input }) : null
+            const ok = r?.ok && !r.isError
+            const detail = (ok ? r.text : why || r?.error || r?.text || 'failed').replace(/\s+/g, ' ').slice(0, 300)
+            const exchangeId = ok ? /\b(ex[_-][\w-]{4,}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b/.exec(r.text)?.[1] : undefined
+            await mailbox.outbox.mark(rec.id, ok ? 'sent' : 'failed', { detail, ...(exchangeId && { exchangeId }) })
+            out = { status: ok ? 'sent' : 'failed', detail }
+          }
+          await logFleet({ at: Date.now(), action: `gateway-${out.status}`, results: [{ id: rec.agentId, ref: rec.id }] })
+          // Tell the agent that asked (best effort; the outbox shows it either way).
+          const a = (await snapshot()).agents.find((x) => x.id === rec.agentId)
+          const inbox = a?.live && inboxes.get(rec.agentId)
+          if (inbox && !inboxProblem(inbox) && !sendingBlocked() && !dryRun()) {
+            const what = out.status === 'sent' ? 'was approved and sent' : out.status === 'rejected' ? 'was rejected by the owner' : `could not be sent (${out.detail})`
+            await deliver(inbox, `[Gateway] Your request ${rec.id} (${rec.kind === 'ask' ? `to ${rec.to}` : `reply to ${rec.key}`}) ${what}. Replies arrive in the mailbox: node ${GATEWAY_TOOL} inbox`).catch(() => {})
+          }
+          return send(res, 200, out)
+        }
+        if (verb === 'outbox' && req.method === 'GET' && ui && !url.searchParams.get('session')) {
+          return send(res, 200, { items: mailbox.outbox.list() })
+        }
+        // Local agents: the caller is a live agent named by its session id.
+        const snap = await snapshot()
+        const session = String((req.method === 'GET' ? url.searchParams.get('session') : body?.session) || '')
+        const callerId = session && (resolveSession(session, snap.agents, (x) => forks.get(x)?.sid || null)
+          || snap.agents.find((a) => privateFacts.get(a.id)?.runId === session || privateFacts.get(a.id)?.sessionId === session)?.id)
+        const caller = callerId && snap.agents.find((a) => a.id === callerId)
+        if (!caller?.live) return send(res, 403, { error: 'Run this inside a running Agentville agent.' })
+        await syncMail()
+        if (verb === 'inbox' && req.method === 'GET') return send(res, 200, { messages: mailbox.list({ agentId: caller.id }) })
+        if (verb === 'read' && req.method === 'GET') {
+          const m = mailbox.get(String(url.searchParams.get('key') || ''), { agentId: caller.id })
+          return m ? send(res, 200, m) : send(res, 404, { error: 'No message with that key' })
+        }
+        if (verb === 'outbox' && req.method === 'GET') return send(res, 200, { items: mailbox.outbox.list({ agentId: caller.id }).map(({ body: _b, ...o }) => o) })
+        if (verb === 'outbox' && req.method === 'POST') {
+          if (typeof req.headers.origin !== 'string') return send(res, 403, { error: 'Origin required' })
+          const text = typeof body?.body === 'string' ? body.body.trim() : ''
+          if (!text) return send(res, 400, { error: "The message can't be empty." })
+          if (text.length > 4000) return send(res, 400, { error: 'The message can be at most 4000 characters.' })
+          limit(gatewaySends, 20, 'gateway requests')
+          const kind = body?.kind === 'reply' ? 'reply' : body?.kind === 'ask' ? 'ask' : null
+          if (!kind) return send(res, 400, { error: 'kind must be ask or reply' })
+          let to = '', key = ''
+          if (kind === 'ask') {
+            to = typeof body?.to === 'string' ? body.to.trim().slice(0, 200) : ''
+            if (!to) return send(res, 400, { error: 'Say who the message is for.' })
+          } else {
+            key = String(body?.key || '')
+            if (!mailbox.get(key)?.canReply) return send(res, 404, { error: 'That message can not be replied to (unknown, already answered, or no reply allowed).' })
+          }
+          const subject = typeof body?.subject === 'string' ? body.subject.trim().slice(0, 140) : ''
+          const { id } = await mailbox.outbox.add({ kind, agentId: caller.id, agentName: caller.name || caller.id, to, key, subject, body: text, tier: body?.tier === 'fyi' ? 'fyi' : 'read_only_query' })
+          await logFleet({ at: Date.now(), action: 'gateway-request', results: [{ id: caller.id, ref: id }] })
+          return send(res, 200, { id, status: 'pending' })
         }
         return send(res, 404, { error: 'Not found' })
       }

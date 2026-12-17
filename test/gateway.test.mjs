@@ -188,14 +188,6 @@ function run(t, command) {
   })
 }
 
-test('agents requires a gateway secret', async t => {
-  await assert.rejects(run(t, 'agents'), err => {
-    assert.equal(err.code, 1)
-    assert.ok((err.stdout + err.stderr).includes('Only the gateway can do that.'))
-    return true
-  })
-})
-
 test('unknown commands exit with usage status', async t => {
   await assert.rejects(run(t, 'bad-command'), { code: 2 })
 })

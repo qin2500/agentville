@@ -42,7 +42,17 @@ function parseConfig(raw) {
   const tool = typeof raw.tool === 'string' && path.isAbsolute(raw.tool) && !/\0/.test(raw.tool) ? path.resolve(raw.tool) : null
   // Optional: a launcher for the gateway's Claude (e.g. one that supplies its login without the keychain).
   const claude = typeof raw.claude === 'string' && path.isAbsolute(raw.claude) && !/\0/.test(raw.claude) ? path.resolve(raw.claude) : null
-  return { home, name, workdir, ...(tool && { tool }), ...(claude && { claude }) }
+  // Optional (gateway v2, gateway-mail.mjs): the tags of message blocks in the gateway's transcript, and the
+  // MCP stdio command Agentville runs to send an owner-approved message as the gateway.
+  const inboundTags = Array.isArray(raw.inboundTags) ? raw.inboundTags.filter((t) => typeof t === 'string' && /^[\w-]{1,64}$/.test(t)) : []
+  const sd = raw.sender
+  const sender = sd && typeof sd === 'object' && typeof sd.command === 'string' && path.isAbsolute(sd.command)
+    && typeof sd.askTool === 'string' && typeof sd.replyTool === 'string'
+    ? { command: sd.command, args: Array.isArray(sd.args) ? sd.args.filter((a) => typeof a === 'string') : [],
+        env: Object.fromEntries(Object.entries(sd.env && typeof sd.env === 'object' ? sd.env : {}).filter(([, v]) => typeof v === 'string')),
+        askTool: sd.askTool, replyTool: sd.replyTool }
+    : null
+  return { home, name, workdir, ...(tool && { tool }), ...(claude && { claude }), ...(inboundTags.length && { inboundTags }), ...(sender && { sender }) }
 }
 
 async function writeAtomic(file, content, mode) {
