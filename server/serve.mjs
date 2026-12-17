@@ -867,7 +867,7 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
           if (!gateway.isGateway(/^Bearer (\S+)$/.exec(req.headers.authorization || '')?.[1])) return send(res, 401, { error: 'Only the gateway can do that.' })
           if (verb === 'agents' && req.method === 'GET') {
             const agents = snap.agents
-              .filter((a) => a.harness === 'claude-code' && ['job', 'session'].includes(a.kind) && !a.replacedBy && (a.live || a.bucket === 'resting'))
+              .filter((a) => a.harness === 'claude-code' && ['job', 'session'].includes(a.kind) && !a.replacedBy && a.live) // only a running agent can take a message
               .map((a) => ({ id: a.id, name: a.name || a.id, project: a.project || '', state: a.live ? a.bucket : 'not running', live: Boolean(a.live), summary: String(a.title || a.reason || '').replace(/\s+/g, ' ').slice(0, 160) }))
             return send(res, 200, { agents })
           }
