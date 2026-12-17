@@ -21,6 +21,7 @@ import { createHelper } from './helper.mjs'
 import { ACTIONS, createFleetStore, currentPending, preview, continuable } from './fleet.mjs'
 import { awaitReceipts, deliver, dryRun, inboxProblem, sendingBlocked, wrap } from './inbox.mjs'
 import { createObservers, observerPrompt, observerMessage, recentContext, searchContext, TOOL as OBSERVER_TOOL } from './observers.mjs'
+import { createGateway, toLocalAgent, toGatewayOutbound, toGatewayAnswer, toLocalReply, MAX_TEXT as GATEWAY_MAX_TEXT, TOOL as GATEWAY_TOOL } from './gateway.mjs'
 import { actionsBlocked, display, forkPlan, knownProjects, MODELS, EFFORTS, MODES, PROMPT_MAX, NAME_MAX, run as runPlan, startPlan, stopPlan } from './actions.mjs'
 import { createChanges } from './changes.mjs'
 import { createInstructionSizes } from './instructions.mjs'
@@ -138,6 +139,8 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
   const termActs = []
   // Plain terminals (plain-term.mjs): a shell or an interactive CLI with no agent; the kind and folder are the page's only say.
   const observers = createObservers({ dataDir })
+  const gateway = createGateway({ dataDir })
+  const gatewaySends = [] // gateway relay sends in the last minute
   const plain = createPlainTerms({ findBin: (name) => findExecutable(name, name === 'codex' ? CODEX_DIRS : CLAUDE_DIRS) })
   // A person opens a handful of terminals a minute. The shared e2e server opens many more, so a test
   // run (and only a test run) may raise the cap with AGENTVILLE_TERM_PER_MINUTE.
@@ -816,6 +819,130 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
         }
         return send(res, 405, { error: 'Method not allowed' })
       }
+      // ---- gateway relay (gateway.mjs): one agent with its own HOME talks to the outside for every local agent ----
+      if (url.pathname.startsWith('/api/gateway/')) {
+        const cfg = await gateway.load()
+        const verb = url.pathname.slice('/api/gateway/'.length)
+        if (verb === 'status' && req.method === 'GET') {
+          return send(res, 200, cfg ? { configured: true, name: cfg.name, live: Boolean(await gateway.liveInbox()) } : { configured: false })
+        }
+        if (!cfg) return send(res, 404, { error: 'No gateway is set up' })
+        const tool = /\s/.test(GATEWAY_TOOL) ? `"${GATEWAY_TOOL}"` : GATEWAY_TOOL
+        const snap = await snapshot()
+        // Delivers `text` to an inbox; `file` is the recipient's transcript (the receipt is read there).
+        const relay = async (inbox, text, file, who) => {
+          const blocked = sendingBlocked()
+          if (blocked) return { status: 'failed', detail: blocked }
+          if (!inbox) return { status: 'failed', detail: `${who} isn't running, so it can't be messaged` }
+          const problem = inboxProblem(inbox)
+          if (problem) return { status: 'failed', detail: problem }
+          if (dryRun()) return { status: 'skipped', detail: 'Dry run' }
+          const r = await deliver(inbox, text)
+          if (!r.ok) return { status: 'failed', detail: r.detail }
+          const seen = await awaitReceipts([{ id: 'r', msgId: r.msgId, file }])
+          return seen.has('r') ? { status: 'delivered' } : { status: 'sent-unconfirmed', detail: 'Not confirmed within 10 s' }
+        }
+        const gatewayTarget = async () => {
+          const gi = await gateway.liveInbox()
+          if (!gi) return null
+          const projects = path.join(cfg.home, '.claude', 'projects')
+          let file = null
+          try { for (const d of fs.readdirSync(projects)) { const f = path.join(projects, d, `${gi.sessionId}.jsonl`); if (fs.existsSync(f)) { file = f; break } } } catch { /* none yet */ }
+          return { inbox: { sock: gi.sock, proto: gi.proto }, file }
+        }
+        const readText = (body) => {
+          const text = typeof body?.text === 'string' ? body.text.trim() : ''
+          if (!text) throw Object.assign(new Error("The message can't be empty."), { status: 400 })
+          if (text.length > GATEWAY_MAX_TEXT) throw Object.assign(new Error(`The message can be at most ${GATEWAY_MAX_TEXT} characters.`), { status: 400 })
+          if (/cross-session-message/i.test(text)) throw Object.assign(new Error('The message may not contain a cross-session-message tag.'), { status: 400 })
+          return text
+        }
+        if (req.method !== 'GET' && req.method !== 'POST') return send(res, 405, { error: 'Method not allowed' })
+        if (req.method === 'POST' && !/^application\/json\b/.test(req.headers['content-type'] || '')) return send(res, 415, { error: 'Expected application/json' })
+        const body = req.method === 'POST' ? await readBody(req) : null
+        const byId = new Map(snap.agents.map((a) => [a.id, a]))
+        // Gateway-only: the secret in its HOME.
+        if (['agents', 'ask', 'return'].includes(verb)) {
+          if (!gateway.isGateway(/^Bearer (\S+)$/.exec(req.headers.authorization || '')?.[1])) return send(res, 401, { error: 'Only the gateway can do that.' })
+          if (verb === 'agents' && req.method === 'GET') {
+            const agents = snap.agents
+              .filter((a) => a.harness === 'claude-code' && ['job', 'session'].includes(a.kind) && !a.replacedBy && (a.live || a.bucket === 'resting'))
+              .map((a) => ({ id: a.id, name: a.name || a.id, project: a.project || '', state: a.live ? a.bucket : 'not running', live: Boolean(a.live), summary: String(a.title || a.reason || '').replace(/\s+/g, ' ').slice(0, 160) }))
+            return send(res, 200, { agents })
+          }
+          if (req.method !== 'POST') return send(res, 405, { error: 'Method not allowed' })
+          const text = readText(body)
+          limit(gatewaySends, 20, 'gateway messages')
+          if (verb === 'ask') {
+            const a = byId.get(body?.agentId)
+            if (!a || a.harness !== 'claude-code') return send(res, 404, { error: 'No such local agent' })
+            const from = typeof body?.from === 'string' && body.from.trim() ? body.from.trim().slice(0, 120) : 'someone outside'
+            const ref = await gateway.refs.open({ dir: 'in', agentId: a.id, agentName: a.name || a.id, peer: from })
+            const out = await relay(a.live ? inboxes.get(a.id) : null, toLocalAgent({ ref, gatewayName: cfg.name, from, text, tool }), transcriptOf.get(a.id), a.name || 'That agent')
+            await logFleet({ at: Date.now(), action: 'gateway-ask', ref, results: [{ id: a.id, ...out }] })
+            return send(res, 200, { ref, ...out })
+          }
+          if (verb === 'return') {
+            const rec = gateway.refs.get(body?.ref)
+            if (!rec || rec.dir !== 'out') return send(res, 404, { error: 'No open request with that ref' })
+            if (rec.answeredAt) return send(res, 409, { error: 'That request already has its reply' })
+            const a = byId.get(rec.agentId)
+            const out = await relay(a?.live ? inboxes.get(rec.agentId) : null, toLocalReply({ ref: rec.ref, gatewayName: cfg.name, from: rec.peer, text }), transcriptOf.get(rec.agentId), rec.agentName)
+            if (out.status !== 'failed') await gateway.refs.answer(rec.ref)
+            await logFleet({ at: Date.now(), action: 'gateway-return', ref: rec.ref, results: [{ id: rec.agentId, ...out }] })
+            return send(res, 200, out)
+          }
+          return send(res, 404, { error: 'Not found' })
+        }
+        // Local agents: the caller is a live agent named by its session id.
+        if (['send', 'answer'].includes(verb)) {
+          if (req.method !== 'POST') return send(res, 405, { error: 'Method not allowed' })
+          if (typeof req.headers.origin !== 'string') return send(res, 403, { error: 'Origin required' })
+          const session = typeof body?.session === 'string' ? body.session : ''
+          const callerId = session && (resolveSession(session, snap.agents, (x) => forks.get(x)?.sid || null)
+            || snap.agents.find((a) => privateFacts.get(a.id)?.runId === session || privateFacts.get(a.id)?.sessionId === session)?.id)
+          const caller = callerId && byId.get(callerId)
+          if (!caller?.live) return send(res, 403, { error: 'Run this inside a running Agentville agent.' })
+          const text = readText(body)
+          const target = await gatewayTarget()
+          if (!target) return send(res, 503, { error: `${cfg.name} is not running` })
+          limit(gatewaySends, 20, 'gateway messages')
+          const agentName = caller.name || caller.id
+          if (verb === 'send') {
+            const to = typeof body?.to === 'string' ? body.to.trim().slice(0, 200) : ''
+            if (!to) return send(res, 400, { error: 'Say who the message is for.' })
+            const ref = await gateway.refs.open({ dir: 'out', agentId: caller.id, agentName, peer: to })
+            const out = await relay(target.inbox, toGatewayOutbound({ ref, agentName, to, text, tool }), target.file, cfg.name)
+            await logFleet({ at: Date.now(), action: 'gateway-send', ref, results: [{ id: caller.id, ...out }] })
+            return send(res, 200, { ref, ...out })
+          }
+          const rec = gateway.refs.get(body?.ref)
+          if (!rec || rec.dir !== 'in' || rec.agentId !== caller.id) return send(res, 404, { error: 'No question with that ref is waiting for you' })
+          if (rec.answeredAt) return send(res, 409, { error: 'You already answered that one' })
+          const out = await relay(target.inbox, toGatewayAnswer({ ref: rec.ref, agentName, text }), target.file, cfg.name)
+          if (out.status !== 'failed') await gateway.refs.answer(rec.ref)
+          await logFleet({ at: Date.now(), action: 'gateway-answer', ref: rec.ref, results: [{ id: caller.id, ...out }] })
+          return send(res, 200, out)
+        }
+        // The Settings button: open (or resume) the gateway in the built-in terminal, under its own HOME.
+        if (verb === 'terminal' && req.method === 'POST') {
+          if (req.headers['x-agentville-ui'] !== '1') return send(res, 403, { error: 'Only the Agentville page can open the gateway' })
+          limit(termActs, termPerMinute, 'terminal requests')
+          if (!terms.available()) return send(res, 501, { error: 'Built-in terminal unavailable (node-pty did not load). Run npm install.' })
+          const bin = await findExecutable('claude', CLAUDE_DIRS)
+          if (!bin) return send(res, 409, { error: 'Claude CLI not found' })
+          const gi = await gateway.liveInbox()
+          if (gi) return send(res, 409, { error: `${cfg.name} is already running` })
+          // Always the same conversation (the outside knows the gateway by it): resume the newest one in its folder.
+          const convDir = path.join(cfg.home, '.claude', 'projects', cfg.workdir.replace(/[^a-zA-Z0-9]/g, '-'))
+          let newest = null
+          try { for (const f of fs.readdirSync(convDir)) if (f.endsWith('.jsonl')) { const m = fs.statSync(path.join(convDir, f)).mtimeMs; if (!newest || m > newest.m) newest = { id: f.slice(0, -6), m } } } catch { /* first run */ }
+          const argv = [bin, '-n', cfg.name, ...(newest ? ['--resume', newest.id] : [])]
+          const e = plain.gateway({ argv, cwd: cfg.workdir, title: cfg.name, env: { HOME: cfg.home, AGENTVILLE_PORT: String(server.address()?.port || '') } })
+          return send(res, 200, { id: e.id, name: cfg.name })
+        }
+        return send(res, 404, { error: 'Not found' })
+      }
       // Is a background job back? Polled by a pane whose attach client ended when the job respawned.
       const tj = /^\/api\/term\/([^/]+)\/job$/.exec(url.pathname)
       if (tj && req.method === 'GET') {
@@ -852,7 +979,7 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
         while (termActs.length && now - termActs[0] > 60_000) termActs.shift()
         if (termActs.length >= termPerMinute) return send(res, 429, { error: 'Too many terminal requests; wait a minute' })
         termActs.push(now)
-        if (tm[2] && plain.get(id)?.kind === 'observer') return send(res, 409, { error: 'An observer stays in the built-in terminal' })
+        if (tm[2] && ['observer', 'gateway'].includes(plain.get(id)?.kind)) return send(res, 409, { error: 'This terminal stays in Agentville (it runs with its own settings)' })
         if (tm[2]) return send(res, ...await popout(id))
         if (!terms.available()) return send(res, 501, { error: 'Built-in terminal unavailable (node-pty did not load). Run npm install.' })
         // A reconnect never restarts a session that ended (exit, stop, idle) while the page was away.
