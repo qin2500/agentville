@@ -11,10 +11,12 @@ export function pickWorld(param, stored, ids = [DEFAULT_WORLD]) {
 }
 
 let cached = null;
+// Package worlds Settings does not offer yet (still reachable with ?world=<id>).
+export const UNLISTED_WORLDS = new Set(['agentville.dusk']);
 /** The bundled worlds, [{ id, name }]. Cached; resolves to the default world alone if the registry cannot load. */
 export function loadWorlds() {
   cached ||= import('./village-worlds.js')
-    .then(r => r.listWorlds().map(m => ({ id: m.id, name: m.name || m.id })))
+    .then(r => r.listWorlds().filter(m => !UNLISTED_WORLDS.has(m.id)).map(m => ({ id: m.id, name: m.name || m.id })))
     .catch(() => [{ id: DEFAULT_WORLD, name: DEFAULT_WORLD }]);
   return cached;
 }

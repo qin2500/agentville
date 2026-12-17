@@ -25,7 +25,8 @@ test('loadWorlds lists the bundled worlds and caches the promise', async () => {
   const a = loadWorlds();
   assert.equal(a, loadWorlds());
   const worlds = await a;
-  assert.deepEqual(worlds.map(w => w.id), listMods().map(m => m.id));
+  assert.deepEqual(worlds.map(w => w.id), listMods().map(m => m.id).filter(id => id !== 'agentville.dusk'));
+  assert.deepEqual(worlds.map(w => w.id), ['agentville.base', 'agentville.fantasy'], 'Settings offers the same worlds as before the package');
   assert.ok(worlds.some(w => w.id === DEFAULT_WORLD));
   assert.ok(worlds.every(w => typeof w.name === 'string' && w.name));
 });
