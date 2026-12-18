@@ -3,6 +3,7 @@
 // when the call is carried out; and every outgoing message waiting for the owner's approval.
 // Plus a top-bar "Messages" button and a desktop notification per new item.
 import { esc } from './ui.js';
+import { pickerOptions } from './gateway-picker.js';
 
 function installStyle() {
   if (document.getElementById('gw-popup-style')) return;
@@ -129,6 +130,14 @@ export function createGatewayPopup({ fetchFn = (...a) => fetch(...a), toast, ope
     if (incoming) {
       card.tick = () => { clock.textContent = countdown(card.deadline, item.decision); };
       select.onchange = () => {
+        // "Show all agents…" / "Show fewer" expand or shrink this card's list, keeping the agent chosen before.
+        if (select.value === '__all' || select.value === '__few') {
+          card.all = select.value === '__all';
+          card.options = null;
+          card.refresh?.();
+          return select.focus();
+        }
+        card.prev = select.value;
         send.disabled = !select.value;
         to.textContent = select.value ? `Going to ${select.selectedOptions[0]?.dataset.name || ''}` : 'No agent chosen yet';
       };
@@ -174,8 +183,6 @@ export function createGatewayPopup({ fetchFn = (...a) => fetch(...a), toast, ope
     btn.hidden = !gateway;
     if (gateway?.name) panel.querySelector('.gw-name').textContent = gateway.name;
     const current = new Set();
-    const options = '<option value="">Choose an agent…</option>' + agents.map(a =>
-      `<option value="${esc(a.id)}" data-name="${esc(a.name)}">${esc(a.name)}${a.project ? ` · ${esc(a.project)}` : ''}${a.live ? '' : ' (stopped)'}</option>`).join('');
     let changed = false;
     for (const incoming of [true, false]) {
       for (const item of (incoming ? gateway?.awaiting : gateway?.outbox) || []) {
@@ -195,15 +202,19 @@ export function createGatewayPopup({ fetchFn = (...a) => fetch(...a), toast, ope
         const card = cards.get(id);
         card.deadline = item.deadline;
         card.tick();
-        if (card.options !== options) {
+        card.refresh = () => {
           const select = card.el.querySelector('select');
-          const value = card.options == null ? item.agentId : select.value;
+          const value = card.prev === undefined ? item.agentId : card.prev;
+          const options = pickerOptions(agents, { all: !!card.all, keep: [item.agentId, value] });
+          if (card.options === options) return;
           select.innerHTML = options;
           select.value = value ?? '';
-          if (select.selectedIndex < 0) select.selectedIndex = 0;
+          if (select.selectedIndex < 0 || select.value.startsWith('__')) select.value = '';
           card.options = options;
+          card.prev = select.value;
           select.onchange();
-        }
+        };
+        card.refresh();
       }
     }
     for (const [id, card] of cards) if (!current.has(id)) { card.el.remove(); cards.delete(id); }

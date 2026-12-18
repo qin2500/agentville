@@ -26,6 +26,7 @@ import { createMailbox } from './gateway-mail.mjs'
 import { callTool } from './gateway-send.mjs'
 import { createRouter, decide } from './gateway-route.mjs'
 import { createDnsHeal } from './dns-heal.mjs'
+import { createOwnerTalk } from './owner-talk.mjs'
 import { execFile } from 'node:child_process'
 import { actionsBlocked, display, forkPlan, knownProjects, MODELS, EFFORTS, MODES, PROMPT_MAX, NAME_MAX, run as runPlan, startPlan, stopPlan } from './actions.mjs'
 import { createChanges } from './changes.mjs'
@@ -180,6 +181,15 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
   // the chosen agent gets it (its background job is restarted first if it stopped). Only messages received after
   // routing first ran; never the backlog. One message at a time.
   const router = createRouter({ dataDir })
+  // How often the owner types to each agent (owner-talk.mjs): keeps agent pickers short.
+  const ownerTalk = createOwnerTalk()
+  let talkBusy = false
+  async function scanOwnerTalk() {
+    if (talkBusy) return
+    talkBusy = true
+    try { await ownerTalk.update((await snapshot()).agents.filter(isLead).map((a) => [a.id, transcriptOf.get(a.id)])) }
+    catch (e) { logSafely(e) } finally { talkBusy = false }
+  }
   const dnsHeal = createDnsHeal({ log: ({ ran, fixed }) => logFleet({ at: Date.now(), action: `dns-heal-${!ran ? 'not-allowed' : fixed ? 'fixed' : 'still-failing'}`, results: [] }).catch(() => {}) })
   const routeStartFile = path.join(dataDir, 'gateway-route-start.json')
   let routeStart = null
@@ -308,7 +318,8 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
         routedTo: ['routed', 'auto-routed'].includes(st?.status) ? st.agentName : null, reason: st?.reason || st?.detail || null }
     })
     return { configured: true, name: cfg.name, unread: mailbox.unread(), pending: outbox.length, autoMinutes: autoMinutes(), awaiting, outbox, recent,
-      agents: agents.filter(isLead).map((a) => ({ id: a.id, name: a.name, project: a.project || '', live: Boolean(a.live) })) }
+      // Only agents a message can reach: running, or a background job Agentville can restart (a closed chat can't take one).
+      agents: agents.filter((a) => isLead(a) && (a.live || a.jobId)).map((a) => { const t = ownerTalk.of(a.id); return { id: a.id, name: a.name, project: a.project || '', live: Boolean(a.live), important: Boolean(a.important), talk: t.count, talkAt: t.lastAt } }) }
   }
 
   const plain = createPlainTerms({ findBin: (name) => findExecutable(name, name === 'codex' ? CODEX_DIRS : CLAUDE_DIRS) })
@@ -1027,7 +1038,8 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
         }
         if (verb === 'routes' && req.method === 'GET') {
           const snap = await snapshot()
-          return send(res, 200, { routes: router.routes(), agents: snap.agents.filter(isLead).map((a) => ({ id: a.id, name: a.name, project: a.project || '', live: Boolean(a.live) })) })
+          return send(res, 200, { routes: router.routes(), agents: snap.agents.filter((a) => isLead(a) && (a.live || a.jobId))
+            .map((a) => { const t = ownerTalk.of(a.id); return { id: a.id, name: a.name, project: a.project || '', live: Boolean(a.live), important: Boolean(a.important), talk: t.count, talkAt: t.lastAt } }) })
         }
         if (verb === 'routes' && req.method === 'POST') {
           if (!ui) return send(res, 403, { error: 'Only the owner can change routes, in the Agentville page' })
@@ -1882,6 +1894,11 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
     const dnsEvery = setInterval(() => { dnsHeal.check().catch(logSafely) }, 60_000)
     dnsEvery.unref()
     server.on('close', () => clearInterval(dnsEvery))
+    // Owner-talk counts (owner-talk.mjs): first scan after startup, then once a minute (only what is new in each file).
+    const talkFirst = setTimeout(scanOwnerTalk, 15_000)
+    const talkEvery = setInterval(scanOwnerTalk, 60_000)
+    talkFirst.unref(); talkEvery.unref()
+    server.on('close', () => { clearTimeout(talkFirst); clearInterval(talkEvery) })
   }
   // Adapters that start processes inject AGENTVILLE_PORT; the port is known once listening.
   server.on('listening', () => { for (const p of providers()) { try { if (p.id !== 'claude') p.configure({ port: server.address()?.port }) } catch (e) { logSafely(e) } } })

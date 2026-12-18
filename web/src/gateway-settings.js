@@ -1,6 +1,7 @@
 // Settings > Gateway: the one agent the outside can see (server/gateway.mjs). It only receives; local agents
 // read its mailbox, and anything they want to send waits here until the owner approves it.
 import { esc } from './ui.js';
+import { pickerOptions } from './gateway-picker.js';
 
 const KIND = { ask: 'New message', reply: 'Reply' };
 
@@ -24,12 +25,13 @@ export function gatewaySettingsHTML(g, items = [], { busy = '', err = '', routes
 }
 
 /** Routes: which agent handles what (hints for the judge), and how long the owner has before the judge's call is carried out. */
-function routesHTML({ routes = [], agents = [], autoMinutes = 5 }, busy) {
+function routesHTML({ routes = [], agents = [], autoMinutes = 5, all = false, chosen = '' }, busy) {
   const list = routes.map(r => `<li>${esc(r.agentName)}: ${esc(r.about)} <button class="linkbtn" type="button" data-gw="route-del" data-id="${esc(r.id)}" ${busy ? 'disabled' : ''}>Remove</button></li>`).join('');
-  const opts = agents.map(a => `<option value="${esc(a.id)}" data-name="${esc(a.name)}">${esc(a.name)}${a.project ? ` · ${esc(a.project)}` : ''}${a.live ? '' : ' (stopped)'}</option>`).join('');
+  // The agents you use first; the rest behind "Show all agents…" (gateway-picker.js).
+  const opts = pickerOptions(agents, { all, keep: [chosen] }).replace(`value="${esc(chosen)}"`, `value="${esc(chosen)}" selected`);
   return `<div class="gw-routes"><p><b>Routing</b>: a judge (a small AI with no tools) reads each new message as it arrives and makes one call: send it to one of your recent agents, keep it in the mailbox because no agent fits, or reject it as a troll or scam. Routes below are hints: an agent with a route is preferred for what it handles. You get a pop-up with the call and its reason, where you can send it to any agent, add a note, keep it or reject it.</p>
     ${list ? `<ul>${list}</ul>` : '<p>No routes yet: messages still pop up, and you choose the agent.</p>'}
-    <div class="gw-route-add"><select data-gw-field="agent"><option value="">Agent…</option>${opts}</select>
+    <div class="gw-route-add"><select data-gw-field="agent">${opts}</select>
       <input data-gw-field="about" maxlength="300" placeholder="What it handles, e.g. billing and invoices">
       <button class="linkbtn" type="button" data-gw="route-add" ${busy ? 'disabled' : ''}>Add</button></div>
     <label>If you don't answer within <input data-gw-field="auto" type="number" min="0" max="1440" value="${Number(autoMinutes) || 0}" style="width:4em"> minutes, the judge's call is carried out (0 = never).
@@ -41,7 +43,19 @@ export async function mountGatewaySettings(el, openPane, fetchFn = (...a) => fet
   if (!el) return;
   let g = null, items = [], busy = '', err = '', routes = null;
   const ui = { 'content-type': 'application/json', 'X-Agentville-UI': '1' };
-  const draw = () => { const html = gatewaySettingsHTML(g, items, { busy, err, routes }); el.hidden = !html; el.innerHTML = html; };
+  let all = false, chosen = '' // the routes picker: expanded or not, and the agent chosen in it
+  const draw = () => { const html = gatewaySettingsHTML(g, items, { busy, err, routes: routes && { ...routes, all, chosen } }); el.hidden = !html; el.innerHTML = html; };
+  el.addEventListener('change', (ev) => {
+    const sel = ev.target.closest('[data-gw-field="agent"]');
+    if (!sel) return;
+    if (sel.value === '__all' || sel.value === '__few') {
+      const about = el.querySelector('[data-gw-field="about"]')?.value || '';
+      all = sel.value === '__all'; draw();
+      const box = el.querySelector('[data-gw-field="about"]'); if (box) box.value = about;
+      el.querySelector('[data-gw-field="agent"]')?.focus(); return;
+    }
+    chosen = sel.value;
+  });
   const refresh = async () => {
     try {
       const r = await fetchFn('/api/gateway/status', { cache: 'no-store' }); g = r.ok ? await r.json() : null;
