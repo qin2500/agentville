@@ -49,6 +49,10 @@ const apiBase = () => (process.env.AGENTVILLE_ANTHROPIC_API || 'https://api.anth
 const tokenUrl = () => process.env.AGENTVILLE_OAUTH_TOKEN_URL || 'https://platform.claude.com/v1/oauth/token'
 const sha = (text) => crypto.createHash('sha256').update(text).digest('hex')
 export const oauthOf = (text) => { try { return JSON.parse(text)?.claudeAiOauth || null } catch { return null } }
+/** Claude's stored item holds a usable login (a token). The pool leaves the login with empty tokens: that is no login. */
+export const hasLogin = (text) => { const o = text ? oauthOf(text) : null; return Boolean(o?.accessToken || o?.refreshToken) }
+/** The live item's text when it holds a usable login, else null (no tokens: nothing to match, nothing a refresh could spend). */
+const loginText = (text) => (hasLogin(text) ? text : null)
 const expiresOf = (o) => Number(o?.expiresAt) || 0
 /** A slot's text: the Claude login and nothing else. */
 const slotText = (oauth) => JSON.stringify({ claudeAiOauth: oauth })
@@ -617,7 +621,7 @@ export function createAccounts({ dataDir, claudeHome, exclusive, poolState, onRe
   async function list() {
     guard()
     const pool = await poolState()
-    const liveText = await live().read()
+    const liveText = loginText(await live().read())
     const liveId = liveText ? await identify(liveText).catch(() => null) : null
     const accounts = await load()
     return {
@@ -667,7 +671,7 @@ export function createAccounts({ dataDir, claudeHome, exclusive, poolState, onRe
       // nothing is refreshed (any slot could be the live login) and no slot is synced.
       let liveText = null
       let liveKnown = false
-      try { liveText = await live().read(); liveKnown = !liveText } catch { /* unknown */ }
+      try { liveText = loginText(await live().read()); liveKnown = !liveText } catch { /* unknown */ }
       let liveId = null
       // A login no entry can be matched to (identify -> null) is unknown too: it may be a saved account's rotated
       // login whose seat can't be told yet, and refreshing that slot would spend Claude's own refresh token (S-new-2).
@@ -690,7 +694,7 @@ export function createAccounts({ dataDir, claudeHome, exclusive, poolState, onRe
           // made one of these the live login, which must then never be refreshed here.
           try {
             await exclusive(async () => {
-              liveText = await live().read()
+              liveText = loginText(await live().read())
               liveId = liveText ? await identify(liveText, { network: true }) : null
               // A login present but not matched to an entry now: no refresh at all in this round (S-new-2).
               if (liveText && liveId === null) { for (const id of stale) refreshErr.set(id, "Can't refresh until the current login is recognised — try again shortly"); return }

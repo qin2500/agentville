@@ -8,7 +8,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { createAccounts } from '../server/accounts.mjs'
-import { isLoginExpired } from '../web/src/acct-items.js'
+import { isLoginExpired, needsSignIn, accountMenuItems } from '../web/src/acct-items.js'
 
 process.env.AGENTVILLE_TEST = '1'
 const UUID = { A: 'aaaaaaaa-1111-4111-8111-111111111111', B: 'bbbbbbbb-2222-4222-8222-222222222222' }
@@ -75,4 +75,64 @@ test('signing in as a different account behaves like add: a new slot, the expire
     assert.deepEqual(t.meta().map((a) => a.id).sort(), [UUID.A, UUID.B])
     assert.equal(fs.readFileSync(t.slot(UUID.A), 'utf8'), before)
   } finally { t.done() }
+})
+
+// On the pool, Claude's stored item keeps its login with empty tokens. That is no login: saved accounts
+// are still refreshed and checked, instead of every row saying the current login isn't recognised.
+const blank = () => JSON.stringify({ mcpOAuth: { s: { accessToken: 'mcp' } }, claudeAiOauth: { ...oauth('X', 0), accessToken: '', refreshToken: '' } })
+
+test('a blank stored login (the pool) is no login: listed as absent, saved accounts still refresh', async () => {
+  const t = setup()
+  const calls = []
+  process.env.AGENTVILLE_OAUTH_TOKEN_URL = 'https://token.test/v1/oauth/token'
+  try {
+    t.store.text = blank()
+    const expired = { ...oauth('A', 1), expiresAt: Date.now() - 1000 }
+    fs.writeFileSync(t.slot(UUID.A), JSON.stringify({ claudeAiOauth: expired }), { mode: 0o600 })
+    const f = async (url, opts) => {
+      calls.push(String(url))
+      if (String(url).startsWith('https://token.test')) return reply(200, { access_token: 'tok-at-A-9', refresh_token: 'tok-rt-A-9', expires_in: 28800 })
+      if (String(url).includes('usage')) return reply(200, { five_hour: { utilization: 10, resets_at: null }, seven_day: { utilization: 20, resets_at: null } })
+      return fetch(url, opts)
+    }
+    const accounts = createAccounts({ dataDir: t.dataDir, claudeHome: () => process.env.AGENTVILLE_CLAUDE_HOME, exclusive: (fn) => fn(), poolState: async () => ({ active: true, available: true }), store: t.store, fetch: f })
+    const l = await accounts.list()
+    assert.equal(l.login.present, false)
+    assert.equal(l.active, 'pool')
+    const u = await accounts.usage({ fresh: true })
+    const a = u.accounts.find((x) => x.id === UUID.A)
+    assert.ok(!/recognised/.test(a.error || ''), a.error)
+    assert.ok(calls.some((c) => c.startsWith('https://token.test')), 'the expired saved login was refreshed')
+    assert.equal(JSON.parse(fs.readFileSync(t.slot(UUID.A), 'utf8')).claudeAiOauth.refreshToken, 'tok-rt-A-9')
+  } finally { delete process.env.AGENTVILLE_OAUTH_TOKEN_URL; t.done() }
+})
+
+test('signing in again while on the pool renews the slot and leaves the blank login in place', async () => {
+  const t = setup()
+  try {
+    t.store.text = blank()
+    const before = t.store.text
+    await t.accounts.addStart()
+    t.store.text = JSON.stringify({ mcpOAuth: JSON.parse(before).mcpOAuth, claudeAiOauth: oauth('A', 2) }) // the login keeps the MCP logins
+    const r = await t.accounts.addFinish({})
+    assert.equal(r.account.id, UUID.A)
+    assert.equal(JSON.parse(fs.readFileSync(t.slot(UUID.A), 'utf8')).claudeAiOauth.refreshToken, 'tok-rt-A-2')
+    const now = JSON.parse(t.store.text)
+    assert.equal(now.claudeAiOauth.accessToken, '', 'no Claude login is left behind on the pool')
+    assert.deepEqual(now.mcpOAuth, JSON.parse(before).mcpOAuth)
+  } finally { t.done() }
+})
+
+test('the inline Sign in again shows for logins signing in fixes, not for passing problems', () => {
+  for (const error of ['Login expired — sign in again', "Couldn't refresh the login", 'Saved login is missing — add the account again']) assert.equal(needsSignIn({ error }), true, error)
+  for (const error of ["Couldn't reach Anthropic", "Can't refresh until the current login is recognised — try again shortly", 'Busy switching — try again in a moment']) assert.equal(needsSignIn({ error }), false, error)
+  assert.equal(needsSignIn(null), false)
+})
+
+test('every Claude account offers Sign in again in its menu; Gemini accounts do not', () => {
+  const has = (a) => accountMenuItems(a).some((i) => i.act === 'relogin')
+  assert.equal(has({ id: 'A', signedIn: false }), true)
+  assert.equal(has({ id: 'A', signedIn: true }), true)
+  assert.equal(has({ id: 'A', provider: 'claude' }), true)
+  assert.equal(has({ id: 'G', provider: 'gemini' }), false)
 })

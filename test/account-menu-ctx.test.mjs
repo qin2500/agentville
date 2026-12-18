@@ -8,12 +8,12 @@ const labels = (a) => accountMenuItems(a).map((i) => (i.sep ? '---' : i.label))
 const base = { id: 'A', label: 'Work', quarantine: false, lowPriority: false, signedIn: false }
 
 test('a regular account: Rename, Quarantine, Low priority, a separator, Remove', () => {
-  assert.deepEqual(labels(base), ['Rename', 'Quarantine', 'Low priority', 'Reserve weekly usage…', '---', 'Remove'])
+  assert.deepEqual(labels(base), ['Rename', 'Quarantine', 'Low priority', 'Reserve weekly usage…', 'Sign in again…', '---', 'Remove'])
 })
 test('quarantine and low priority flip their labels', () => {
-  assert.deepEqual(labels({ ...base, quarantine: true }), ['Rename', 'Make regular', 'Low priority', 'Reserve weekly usage…', '---', 'Remove'])
-  assert.deepEqual(labels({ ...base, lowPriority: true }), ['Rename', 'Quarantine', 'Make regular priority', 'Reserve weekly usage…', '---', 'Remove'])
-  assert.deepEqual(labels({ ...base, quarantine: true, lowPriority: true }), ['Rename', 'Make regular', 'Make regular priority', 'Reserve weekly usage…', '---', 'Remove'])
+  assert.deepEqual(labels({ ...base, quarantine: true }), ['Rename', 'Make regular', 'Low priority', 'Reserve weekly usage…', 'Sign in again…', '---', 'Remove'])
+  assert.deepEqual(labels({ ...base, lowPriority: true }), ['Rename', 'Quarantine', 'Make regular priority', 'Reserve weekly usage…', 'Sign in again…', '---', 'Remove'])
+  assert.deepEqual(labels({ ...base, quarantine: true, lowPriority: true }), ['Rename', 'Make regular', 'Make regular priority', 'Reserve weekly usage…', 'Sign in again…', '---', 'Remove'])
 })
 test('Remove is last and styled as danger', () => {
   const last = accountMenuItems(base).at(-1)
@@ -21,7 +21,7 @@ test('Remove is last and styled as danger', () => {
   assert.equal(last.danger, true)
 })
 test('Remove (and its separator) is hidden for the signed-in account', () => {
-  assert.deepEqual(labels({ ...base, signedIn: true }), ['Rename', 'Quarantine', 'Low priority', 'Reserve weekly usage…'])
+  assert.deepEqual(labels({ ...base, signedIn: true }), ['Rename', 'Quarantine', 'Low priority', 'Reserve weekly usage…', 'Sign in again…'])
 })
 test('a missing lowPriority (an older server) reads as regular priority', () => {
   const { lowPriority, ...old } = base

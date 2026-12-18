@@ -7,7 +7,7 @@
 import { icon, esc } from './ui.js';
 import { pauseToggleHTML } from './usage-pause.js';
 import { createAccountMenu } from './acctmenu.js';
-import { patchAccount, LOW_PRIORITY_TIP, RESERVE_TIP, isLoginExpired } from './acct-items.js';
+import { patchAccount, LOW_PRIORITY_TIP, RESERVE_TIP, needsSignIn } from './acct-items.js';
 import { resetGlow } from './reset-glow.js';
 import { accountTally, tallyHTML } from './acct-count.js';
 import { handoffsHTML, loadHandoffs, handoffAction } from './handoffs.js';
@@ -131,7 +131,7 @@ export function createAccount(app, { open: openAgent, termName }) {
     if (!u) return `<span class="acct-note">${A.usageBusy ? 'Checking usage…' : 'Usage not checked'}</span>`;
     if (u.error) {
       const a = accountOf(id);
-      const again = isLoginExpired(u) && a ? `<button class="linkbtn" type="button" ${k('relogin', id)} ${A.working || A.view === 'busy' || A.list?.adding ? 'disabled' : ''} aria-label="Sign in again as ${esc(a.email || a.label)}">Sign in again</button>` : '';
+      const again = needsSignIn(u) && a ? `<button class="linkbtn" type="button" ${k('relogin', id)} ${A.working || A.view === 'busy' || A.list?.adding ? 'disabled' : ''} aria-label="Sign in again as ${esc(a.email || a.label)}">Sign in again</button>` : '';
       const msg = String(u.error), short = msg.length > 60 ? `${msg.slice(0, 57)}…` : msg;
       return `<span class="acct-err" title="${esc(msg)}">${esc(short)}</span>${again}`;
     }
@@ -212,7 +212,8 @@ export function createAccount(app, { open: openAgent, termName }) {
       // The pool only shows while it is set up (or running): one compact row, no meters.
       if (L.pool.available || cur === 'pool') rows += rowHTML({ id: 'pool', name: 'Pool', sub: 'Shared gateway', active: cur === 'pool', switchBtn: cur !== 'pool' && L.pool.available ? sw('pool', 'the pool') : '' });
       // Claude's stored login when it isn't a saved account yet: switch to it as "personal", or save it.
-      if (!L.login.id && (L.login.present || cur === 'pool' || cur === 'personal')) {
+      // On the pool the stored login is blank (no tokens): there is no login to show or switch back to.
+      if (!L.login.id && (L.login.present || cur === 'personal')) {
         rows += rowHTML({
           id: 'personal', name: 'Claude login', sub: L.login.present ? 'Not saved yet — save it to see its usage' : 'Signed in with claude auth login',
           active: cur === 'personal',
@@ -418,8 +419,7 @@ export function createAccount(app, { open: openAgent, termName }) {
         say(A.reloginId === r.account.id ? `Signed in again as ${r.account.label}` : `Added ${r.account.label}`);
         A.reloginId = '';
       }).then(() => { pop.querySelector('[data-am="add"]')?.focus(); return loadUsage(false); });
-      case 'relogin': return act('add', async () => { A.addProvider = 'claude'; A.addInfo = await send('POST', '/api/accounts/add/start'); A.addLabel = ''; A.reloginId = id; }, 'Step 2: sign in again, then choose I\'ve logged in')
-        .then(() => pop.querySelector('[data-am="finish"]')?.focus());
+      case 'relogin': return relogin(id);
       case 'add-cancel': return act('add-cancel', async () => { await send('POST', '/api/accounts/add/cancel', A.addProvider === 'gemini' ? { provider: 'gemini' } : undefined); A.addInfo = null; A.reloginId = ''; A.addProvider = 'claude'; }, 'Adding cancelled')
         .then(() => pop.querySelector('[data-am="add"]')?.focus());
       case 'handoff-undo': case 'handoff-retry': case 'handoff-dismiss': case 'handoff-approve': {
@@ -448,6 +448,9 @@ export function createAccount(app, { open: openAgent, termName }) {
   });
   // ---------- the row menu (right-click, ContextMenu key, Shift+F10, or the row's "⋯") ----------
   const focusRow = id => (pop.querySelector(`[data-key="more:${CSS.escape(id)}"]`) || pop.querySelector(`.acct-row[data-row="${CSS.escape(id)}"]`))?.focus();
+  /** Sign in again as a saved Claude account: the add flow, then the new login renews that account's saved one. */
+  const relogin = (id) => act('add', async () => { A.addProvider = 'claude'; A.addInfo = await send('POST', '/api/accounts/add/start'); A.addLabel = ''; A.reloginId = id; }, 'Step 2: sign in again, then choose I\'ve logged in')
+    .then(() => pop.querySelector('[data-am="finish"]')?.focus());
   const rowMenu = createAccountMenu(pop, {
     accountOf,
     pick(action, id) {
@@ -457,6 +460,7 @@ export function createAccount(app, { open: openAgent, termName }) {
         case 'rename': A.edit = { id, mode: 'rename', value: a.label || '' }; renderMenu(); return pop.querySelector('#acct-rename')?.select();
         case 'remove': A.edit = { id, mode: 'remove' }; renderMenu(); return pop.querySelector('[data-am="remove-confirm"]')?.focus();
         case 'reserve': A.edit = { id, mode: 'reserve', value: String(a.weeklyReserve || 0) }; renderMenu(); return pop.querySelector('#acct-reserve')?.select();
+        case 'relogin': if (A.working || A.view === 'busy' || A.list?.adding) return; return relogin(id);
         case 'quarantine': {
           const q = !a.quarantine;
           return act('update', () => patchAccount(fetch, id, { quarantine: q }), `${a.label} is now a ${q ? 'quarantine' : 'regular'} account`).then(() => focusRow(id));
