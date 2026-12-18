@@ -23,16 +23,16 @@ export function gatewaySettingsHTML(g, items = [], { busy = '', err = '', routes
     ${recent ? `<ul class="gw-recent">${recent}</ul>` : ''}${routes ? routesHTML(routes, busy) : ''}</div>`;
 }
 
-/** Routes: which agent handles what, and how long the owner has before the judge decides. */
+/** Routes: which agent handles what (hints for the judge), and how long the owner has before the judge's call is carried out. */
 function routesHTML({ routes = [], agents = [], autoMinutes = 5 }, busy) {
   const list = routes.map(r => `<li>${esc(r.agentName)}: ${esc(r.about)} <button class="linkbtn" type="button" data-gw="route-del" data-id="${esc(r.id)}" ${busy ? 'disabled' : ''}>Remove</button></li>`).join('');
   const opts = agents.map(a => `<option value="${esc(a.id)}" data-name="${esc(a.name)}">${esc(a.name)}${a.project ? ` · ${esc(a.project)}` : ''}${a.live ? '' : ' (stopped)'}</option>`).join('');
-  return `<div class="gw-routes"><p><b>Routing</b>: a small AI with no tools reads each new message and picks the agent whose description fits best. You get a pop-up to send it, change the agent, add a note, or reject it.</p>
+  return `<div class="gw-routes"><p><b>Routing</b>: a judge (a small AI with no tools) reads each new message as it arrives and makes one call: send it to one of your recent agents, keep it in the mailbox because no agent fits, or reject it as a troll or scam. Routes below are hints: an agent with a route is preferred for what it handles. You get a pop-up with the call and its reason, where you can send it to any agent, add a note, keep it or reject it.</p>
     ${list ? `<ul>${list}</ul>` : '<p>No routes yet: messages still pop up, and you choose the agent.</p>'}
     <div class="gw-route-add"><select data-gw-field="agent"><option value="">Agent…</option>${opts}</select>
       <input data-gw-field="about" maxlength="300" placeholder="What it handles, e.g. billing and invoices">
       <button class="linkbtn" type="button" data-gw="route-add" ${busy ? 'disabled' : ''}>Add</button></div>
-    <label>If you don't answer within <input data-gw-field="auto" type="number" min="0" max="1440" value="${Number(autoMinutes) || 0}" style="width:4em"> minutes, the judge decides (0 = never).
+    <label>If you don't answer within <input data-gw-field="auto" type="number" min="0" max="1440" value="${Number(autoMinutes) || 0}" style="width:4em"> minutes, the judge's call is carried out (0 = never).
       <button class="linkbtn" type="button" data-gw="auto-save" ${busy ? 'disabled' : ''}>Save</button></label></div>`;
 }
 

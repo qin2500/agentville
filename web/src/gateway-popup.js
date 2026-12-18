@@ -1,5 +1,6 @@
-// Gateway pop-ups (server/gateway-route.mjs): every incoming message, with the agent it is proposed for, a note box,
-// Send / Reject and the judge's countdown; and every outgoing message waiting for the owner's approval.
+// Gateway pop-ups (server/gateway-route.mjs): every incoming message with the judge's call (send to an agent, keep, or
+// reject as a troll or scam) and its reason, a note box, Send / Keep / Reject to override it, and the countdown to
+// when the call is carried out; and every outgoing message waiting for the owner's approval.
 // Plus a top-bar "Messages" button and a desktop notification per new item.
 import { esc } from './ui.js';
 
@@ -25,15 +26,25 @@ function installStyle() {
     #gw-popup small { color: var(--text-muted); font-variant-numeric: tabular-nums; }
     #gw-popup .gw-to { color: var(--text-muted); }
     #gw-popup [role=alert] { color: var(--error); }
+    #gw-popup .gw-verdict { padding: 6px 8px; border-radius: var(--radius); background: var(--surface-2); }
+    #gw-popup .gw-verdict[data-call=reject] { color: var(--error); }
     #gw-popup [role=alert]:empty { display: none; }
   `;
   document.head.append(style);
 }
 
-function countdown(deadline) {
+/** The judge's call in words: what happens at the deadline unless the owner overrides it. */
+export function verdictText(item) {
+  if (item.decision === 'reject') return 'Judge: looks like a troll or scam, so it will be rejected';
+  if (item.decision === 'send' && item.agentName) return `Judge: send to ${item.agentName}`;
+  return 'Judge: no agent fits, so it will stay in the mailbox';
+}
+
+export function countdown(deadline, decision, now = Date.now()) {
   if (!deadline) return 'Waiting for you';
-  const s = Math.ceil((deadline - Date.now()) / 1000);
-  return s > 0 ? `The judge decides in ${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')} if you don't` : 'The judge is deciding…';
+  const s = Math.ceil((deadline - now) / 1000);
+  const what = decision === 'reject' ? 'Rejected' : decision === 'send' ? 'Sent' : 'Kept';
+  return s > 0 ? `${what} in ${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')} unless you choose` : 'Carrying out the judge\'s call…';
 }
 
 export function createGatewayPopup({ fetchFn = (...a) => fetch(...a), toast, openSettings }) {
@@ -90,7 +101,7 @@ export function createGatewayPopup({ fetchFn = (...a) => fetch(...a), toast, ope
         Notification.requestPermission()?.catch(() => {});
       } else if (Notification.permission === 'granted') {
         const title = incoming ? `Message from ${item.from}` : `${item.agentName} wants to send`;
-        const target = incoming ? `going to ${item.agentName || 'no agent yet'}` : destination(item);
+        const target = incoming ? verdictText(item).replace(/^Judge: /, 'judge: ') : destination(item);
         const n = new Notification(title, { body: `${item.subject || ''} · ${target}`, tag: `va-gw:${id}` });
         n.onclick = () => { window.focus(); collapsed = false; sync(); };
       }
@@ -102,20 +113,21 @@ export function createGatewayPopup({ fetchFn = (...a) => fetch(...a), toast, ope
     const title = incoming ? `Message from ${item.from}` : `${item.agentName} wants to send ${destination(item)}`;
     el.setAttribute('role', 'dialog');
     el.setAttribute('aria-label', title);
-    el.innerHTML = `<strong>${esc(title)}</strong>${incoming ? `<span class="gw-to"></span>` : ''}<div>${esc(item.subject || '')}</div>
+    el.innerHTML = `<strong>${esc(title)}</strong>${incoming ? `<div class="gw-verdict" data-call="${esc(item.decision || 'keep')}">${esc(verdictText(item))}${item.reason ? `<br><small>${esc(item.reason)}</small>` : ''}</div><span class="gw-to"></span>` : ''}<div>${esc(item.subject || '')}</div>
       <pre tabindex="0">${esc(item.body || '')}</pre>
       ${incoming ? `<label>Send to <select></select></label>
         <textarea rows="2" aria-label="Add a note for the agent (optional)" placeholder="Add a note for the agent (optional)"></textarea>
-        <small></small>` : ''}
+        <small class="gw-clock"></small>` : ''}
       <div role="alert"></div>
       <div><button type="button" class="primary">${incoming ? 'Send to agent' : 'Approve and send'}</button>
-      <button type="button" class="ghost">Reject</button></div>`;
+      ${incoming ? '<button type="button" class="ghost gw-keep" title="Keep it in the mailbox without sending it to an agent">Keep</button>' : ''}
+      <button type="button" class="ghost gw-reject">Reject</button></div>`;
     const select = el.querySelector('select'), note = el.querySelector('textarea');
-    const send = el.querySelector('.primary'), reject = el.querySelector('.ghost');
-    const error = el.querySelector('[role=alert]'), clock = el.querySelector('small'), to = el.querySelector('.gw-to');
+    const send = el.querySelector('.primary'), reject = el.querySelector('.gw-reject'), keep = el.querySelector('.gw-keep');
+    const error = el.querySelector('[role=alert]'), clock = el.querySelector('.gw-clock'), to = el.querySelector('.gw-to');
     const card = { el };
     if (incoming) {
-      card.tick = () => { clock.textContent = countdown(card.deadline); };
+      card.tick = () => { clock.textContent = countdown(card.deadline, item.decision); };
       select.onchange = () => {
         send.disabled = !select.value;
         to.textContent = select.value ? `Going to ${select.selectedOptions[0]?.dataset.name || ''}` : 'No agent chosen yet';
@@ -127,8 +139,9 @@ export function createGatewayPopup({ fetchFn = (...a) => fetch(...a), toast, ope
       const name = select?.selectedOptions[0]?.dataset.name;
       const payload = incoming ? { key: item.key, decision, agentId, comment: note.value } : { id: item.id, decision };
       send.disabled = reject.disabled = true;
+      if (keep) keep.disabled = true;
       if (incoming) select.disabled = note.disabled = true;
-      error.textContent = decision === 'reject' ? '' : 'Sending…';
+      error.textContent = decision === 'send' || decision === 'approve' ? 'Sending…' : '';
       try {
         const response = await fetchFn(`/api/gateway/${incoming ? 'route' : 'outbox'}/decide`, {
           method: 'POST', headers: { 'content-type': 'application/json', 'X-Agentville-UI': '1' }, body: JSON.stringify(payload),
@@ -138,6 +151,7 @@ export function createGatewayPopup({ fetchFn = (...a) => fetch(...a), toast, ope
       } catch (e) {
         error.textContent = e instanceof TypeError ? "The Agentville server isn't reachable." : e.message;
         reject.disabled = false;
+        if (keep) keep.disabled = false;
         if (incoming) select.disabled = note.disabled = false;
         send.disabled = incoming && !select.value;
         return;
@@ -147,10 +161,11 @@ export function createGatewayPopup({ fetchFn = (...a) => fetch(...a), toast, ope
       cards.delete(id);
       el.remove();
       sync();
-      toast?.(decision === 'reject' ? 'Rejected' : incoming ? `Sent to ${name}` : 'Sent');
+      toast?.(decision === 'reject' ? 'Rejected' : decision === 'keep' ? 'Kept in the mailbox' : incoming ? `Sent to ${name}` : 'Sent');
     }
     send.onclick = () => decide(incoming ? 'send' : 'approve');
     reject.onclick = () => decide('reject');
+    if (keep) keep.onclick = () => decide('keep');
     stack.querySelector(incoming ? '.incoming' : '.outgoing').append(el);
     return card;
   }

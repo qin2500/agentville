@@ -24,7 +24,7 @@ import { createObservers, observerPrompt, observerMessage, recentContext, search
 import { createGateway, TOOL as GATEWAY_TOOL } from './gateway.mjs'
 import { createMailbox } from './gateway-mail.mjs'
 import { callTool } from './gateway-send.mjs'
-import { createRouter, classify, judge } from './gateway-route.mjs'
+import { createRouter, decide } from './gateway-route.mjs'
 import { execFile } from 'node:child_process'
 import { actionsBlocked, display, forkPlan, knownProjects, MODELS, EFFORTS, MODES, PROMPT_MAX, NAME_MAX, run as runPlan, startPlan, stopPlan } from './actions.mjs'
 import { createChanges } from './changes.mjs'
@@ -189,6 +189,19 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
   const runHelper = (prompt, o) => helper.run(prompt, { ...o, force: true })
   const isLead = (a) => a.harness === 'claude-code' && !['subagent', 'teammate', 'thread'].includes(a.kind) && !a.hidden
   const oneLine = (t, n) => String(t || '').replace(/[\r\n\t]+/g, ' ').replace(/["`]/g, "'").slice(0, n)
+  /**
+   * The agents the judge may pick: top-level Claude agents that are running or are background jobs Agentville can
+   * restart (active in the last week). Agents with an owner's route come first, with the route's note; then running
+   * ones, newest first. At most 60.
+   */
+  function judgeCandidates(agents) {
+    const routes = router.routes()
+    const week = Date.now() - 7 * 864e5
+    const noteOf = (a) => routes.filter((r) => r.agentId === a.id || r.agentName === a.name).map((r) => r.about).join('; ')
+    const ok = agents.filter((a) => isLead(a) && (a.live || (a.jobId && (a.lastActivityAt || 0) >= week)))
+    ok.sort((x, y) => (noteOf(y) ? 1 : 0) - (noteOf(x) ? 1 : 0) || (y.live ? 1 : 0) - (x.live ? 1 : 0) || (y.lastActivityAt || 0) - (x.lastActivityAt || 0))
+    return ok.slice(0, 60).map((a, i) => ({ ref: `a${i + 1}`, id: a.id, name: a.name, project: a.project || '', about: noteOf(a) }))
+  }
   async function deliverRouted(route, m, note = '') {
     let snap = await snapshot()
     const pick = (jobId) => snap.agents.find((a) => a.id === route.agentId && isLead(a))
@@ -232,40 +245,41 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
       if (routeStart === null) {
         try { routeStart = JSON.parse(fs.readFileSync(routeStartFile, 'utf8')).since } catch { routeStart = Date.now(); fs.writeFileSync(routeStartFile, JSON.stringify({ since: routeStart }), { mode: 0o600 }) }
       }
-      // New messages: the model proposes an agent; nothing is delivered until the owner (or, when the owner
-      // has not answered by the deadline, the gateway's judge) decides.
+      // New messages: the judge makes its call as each one arrives (send to an agent, keep, or reject as a troll or
+      // scam). Nothing happens until the owner decides or, if the owner hasn't by the deadline, the judge's call is carried out.
       const fresh = mailbox.list({}).filter((m) => ['message', 'reply'].includes(m.kind) && m.receivedAt >= routeStart && !router.state(m.key)).reverse()
       for (const m of fresh) {
         const full = mailbox.get(m.key)
         if (!full) continue
-        const routes = router.routes()
-        // A reply to one of our own messages: proposed to the agent that sent it.
+        // A reply to one of our own messages goes to the agent that sent it.
         const asked = m.kind === 'reply' && mailbox.outbox.list().find((o) => o.exchangeId && o.exchangeId === full.exchangeId)
-        const route = asked ? { agentId: asked.agentId, agentName: asked.agentName }
-          : routes.length ? await classify({ message: { from: full.from, subject: full.subject, body: full.body }, routes, run: runHelper }) : null
-        await router.mark(m.key, { status: 'awaiting', deadline: autoMs() > 0 ? Date.now() + autoMs() : null,
-          ...(route && { ...(route.id && { routeId: route.id }), agentName: route.agentName, ...(route.agentId && { agentId: route.agentId }) }) })
+        let call
+        if (asked) call = { decision: 'send', agentId: asked.agentId, agentName: asked.agentName, reason: `A reply to a message ${asked.agentName} sent` }
+        else {
+          const v = await decide({ message: { from: full.from, subject: full.subject, body: full.body }, candidates: judgeCandidates((await snapshot()).agents), run: runHelper })
+          call = { decision: v.decision, reason: v.reason, ...(v.candidate && { agentId: v.candidate.id, agentName: v.candidate.name }) }
+        }
+        await router.mark(m.key, { status: 'awaiting', deadline: autoMs() > 0 ? Date.now() + autoMs() : null, ...call })
       }
-      // Past the deadline: the judge decides (no deadline when the owner turned it off).
+      // Past the deadline: the judge's call is carried out (no deadline when the owner turned it off).
       if (autoMs() > 0) {
         for (const m of mailbox.list({}).filter((x) => ['message', 'reply'].includes(x.kind))) {
           let st = router.state(m.key)
           // A decision cut off by a restart (judging or sending for over 5 minutes) is decided again.
           if (['judging', 'sending'].includes(st?.status) && Date.now() - st.at > 5 * 60_000) st = { ...st, status: 'awaiting' }
           if (st?.status !== 'awaiting' || !st.deadline || Date.now() < st.deadline) continue
-          if (!st.agentName) { await router.mark(m.key, { ...st, status: 'kept', reason: 'No agent fits it and you did not answer, so it stays in the mailbox' }); continue }
-          const full = mailbox.get(m.key)
-          if (!full) continue
-          await router.mark(m.key, { ...st, status: 'judging' })
-          const route = { id: st.routeId, agentId: st.agentId, agentName: st.agentName, about: router.routes().find((r) => r.id === st.routeId)?.about || st.agentName }
-          const v = await judge({ message: { from: full.from, subject: full.subject, body: full.body }, route, run: runHelper })
-          if (v.decision !== 'send') {
-            await router.mark(m.key, { ...st, status: 'auto-rejected', reason: v.reason })
+          if (st.decision === 'reject') {
+            await router.mark(m.key, { ...st, status: 'auto-rejected', reason: st.reason || 'Looks like a troll or a scam' })
             await logFleet({ at: Date.now(), action: 'gateway-route-auto-rejected', results: [{ id: null, ref: m.key }] })
             continue
           }
-          const r = await deliverRouted(route, full)
-          await router.mark(m.key, { ...st, status: r.ok ? 'auto-routed' : 'failed', reason: v.reason, ...(r.agentId && { agentId: r.agentId }), ...(r.detail && { detail: r.detail }) })
+          // Keep (and any record without a send call, e.g. from before the judge decided up front): stays in the mailbox.
+          if (st.decision !== 'send' || !st.agentName) { await router.mark(m.key, { ...st, status: 'kept', reason: st.reason || 'No agent fits it' }); continue }
+          const full = mailbox.get(m.key)
+          if (!full) continue
+          await router.mark(m.key, { ...st, status: 'sending' })
+          const r = await deliverRouted({ agentId: st.agentId, agentName: st.agentName }, full)
+          await router.mark(m.key, { ...st, status: r.ok ? 'auto-routed' : 'failed', ...(r.agentId && { agentId: r.agentId }), ...(r.detail && { detail: r.detail }) })
           await logFleet({ at: Date.now(), action: `gateway-route-auto-${r.ok ? 'sent' : 'failed'}`, results: [{ id: r.agentId || null, ref: m.key }] })
         }
       }
@@ -282,7 +296,8 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
       if (st?.status !== 'awaiting') continue
       const full = mailbox.get(m.key)
       if (full) awaiting.push({ key: m.key, from: full.from, subject: full.subject, tier: full.tier, body: full.body.slice(0, 4000), receivedAt: m.receivedAt,
-        agentId: st.agentId || agents.find((a) => a.name === st.agentName && isLead(a))?.id || null, agentName: st.agentName || null, deadline: st.deadline })
+        agentId: st.agentId || agents.find((a) => a.name === st.agentName && isLead(a))?.id || null, agentName: st.agentName || null, deadline: st.deadline,
+        decision: st.decision || (st.agentName ? 'send' : 'keep'), reason: st.reason || null })
     }
     const outbox = mailbox.outbox.list().filter((o) => o.status === 'pending').map((o) => ({ id: o.id, kind: o.kind, agentName: o.agentName, to: o.to || null, key: o.key || null, subject: o.subject, body: o.body, createdAt: o.createdAt }))
     const recent = msgs.slice(0, 10).map((m) => {
@@ -1025,7 +1040,11 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
             await logFleet({ at: Date.now(), action: 'gateway-route-rejected', results: [{ id: null, ref: key }] })
             return send(res, 200, { status: 'rejected' })
           }
-          if (body?.decision !== 'send') return send(res, 400, { error: 'decision must be send or reject' })
+          if (body?.decision === 'keep') {
+            await router.mark(key, { ...st, status: 'kept', reason: 'Kept by you' })
+            return send(res, 200, { status: 'kept' })
+          }
+          if (body?.decision !== 'send') return send(res, 400, { error: 'decision must be send, keep or reject' })
           const snap = await snapshot()
           const a = snap.agents.find((x) => x.id === String(body?.agentId || '') && isLead(x))
           if (!a) return send(res, 400, { error: 'Choose an agent to send it to' })
