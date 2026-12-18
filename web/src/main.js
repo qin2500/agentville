@@ -313,7 +313,32 @@ app.clearNotice = id => {  // eslint: ui.js clearNotice(id) is the POST
 };
 
 // ---------- data ----------
+/**
+ * A new build of the page (deployed while this window stayed open): reload into it by itself, once nobody is
+ * using the page: no key or click for 20 s, nothing typed in a text box, no dialog open. With a built-in terminal
+ * open it only offers a Reload button, since a reload would close the terminal.
+ */
+const PAGE_BUILD = /assets\/(index-[\w-]+\.js)/.exec(document.querySelector('script[type=module][src*="assets/index-"]')?.getAttribute('src') || '')?.[1] || null;
+let lastUse = Date.now(), reloadTimer = 0;
+for (const ev of ['keydown', 'pointerdown', 'input']) addEventListener(ev, () => { lastUse = Date.now(); }, true);
+function reloadWhenIdle() {
+  if (reloadTimer) return;
+  const tick = () => {
+    const f = document.activeElement;
+    const typing = f && (f.matches?.('textarea, input:not([type=button]):not([type=checkbox]):not([type=radio])') && f.value);
+    const drafts = [...document.querySelectorAll('textarea:not(.xterm-helper-textarea)')].some((t) => t.value.trim());
+    if (document.querySelector('.xterm')) { // a built-in terminal is open: a reload would close it, so ask instead
+      try { toast('Agentville was updated.', { label: 'Reload', run: () => location.reload() }, 60_000); } catch { /* UI not up yet */ }
+      reloadTimer = setTimeout(() => { reloadTimer = 0; }, 10 * 60_000); // ask again in 10 minutes
+      return;
+    }
+    if (Date.now() - lastUse >= 20_000 && !typing && !drafts && !document.querySelector('dialog[open]')) return location.reload();
+    reloadTimer = setTimeout(tick, 5_000);
+  };
+  reloadTimer = setTimeout(tick, 2_000);
+}
 function ingest(data) {
+  if (PAGE_BUILD && data.build && data.build !== PAGE_BUILD) reloadWhenIdle();
   const prevStalled = S.data ? visibleCount(S.data, 'stalled') : null;
   S.data = data;
   S.dock = data.dock || null;

@@ -100,6 +100,15 @@ const GEMINI_RUNNER_SKIP_TRUST = true
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const DIST = path.join(ROOT, 'web', 'dist')
+/** The built page's id: its entry script's hashed name (changes with every build). Read at most every 10 s. null in dev. */
+let buildMemo = { at: 0, id: null }
+async function pageBuild() {
+  if (Date.now() - buildMemo.at < 10_000) return buildMemo.id
+  let id = null
+  try { id = /assets\/(index-[\w-]+\.js)/.exec(await fsp.readFile(path.join(DIST, 'index.html'), 'utf8'))?.[1] || null } catch { /* not built */ }
+  buildMemo = { at: Date.now(), id }
+  return id
+}
 const SCAN_TTL_MS = 2000
 const STALE_MS = 60_000 // how old a scan may be and still be served while the next one runs
 const HOME = os.homedir()
@@ -685,7 +694,7 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
       const m = instructionSizes.get(a.cwd)
       if (m?.over) instructions[a.project] = m
     }
-    return { serverTime: now, counts, agents, sources, warnings, fleet, open, projects, instructions, dock: dockState, loops: await loops.load(), helper: { enabled: (await helper.status()).enabled }, gateway: gatewaySummary(agents) }
+    return { serverTime: now, build: await pageBuild(), counts, agents, sources, warnings, fleet, open, projects, instructions, dock: dockState, loops: await loops.load(), helper: { enabled: (await helper.status()).enabled }, gateway: gatewaySummary(agents) }
   }
 
   function messageProblem(a) {
