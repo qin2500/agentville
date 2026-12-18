@@ -264,7 +264,7 @@ export function createTermView(app, { termName, terminal, onClose, onFocus = () 
     c.busy = true;
     showErr(c, '');
     clearTimeout(c.respawnTimer); c.respawnTimer = 0; c.respawning = false;
-    if (!auto) { c.exited = false; c.restarting = false; c.tries = 0; c.boot = null; setNotice(c, ''); }
+    if (!auto) { c.exited = false; c.endedWhy = null; c.restarting = false; c.tries = 0; c.boot = null; if (!c.autoStarting) setNotice(c, ''); }
     setStatus(c, auto ? reconnecting(c) : 'Connecting…');
     let res, body;
     try {
@@ -310,6 +310,7 @@ export function createTermView(app, { termName, terminal, onClose, onFocus = () 
           waiting(c, false);
           flushHeld(c);
           fitNow(c, { repaint: true }); // our real size, and a SIGWINCH so a TUI redraws at it
+          sendStarted(c);
           if (c === cur) paintJump();
         });
         return;
@@ -335,7 +336,7 @@ export function createTermView(app, { termName, terminal, onClose, onFocus = () 
         else setStatus(c, m.why === 'popout' ? `Moving to ${termName()}…` : 'Ending…');
       } else if (m.type === 'exit') {
         if (m.why === 'shutdown') { c.restarting = true; return; } // the server going down, not the process
-        c.exited = true; c.live = false;
+        c.exited = true; c.live = false; c.endedWhy = m.why || null;
         setNotice(c, '');
         if (shouldAutoReattach({ kind: c.kind, code: m.code, signal: m.signal, why: m.why, restarts: c.restarts })) { respawnWait(c); return; }
         setStatus(c, m.why === 'popout' ? `Popped out to ${termName()}` : m.why === 'idle' ? 'Ended after 10 idle minutes'
@@ -409,6 +410,7 @@ export function createTermView(app, { termName, terminal, onClose, onFocus = () 
   /** The session ended while the page was away: say why, and leave it to "Start again". */
   function ended(c, why) {
     c.exited = true;
+    c.endedWhy = why;
     setNotice(c, '');
     waiting(c, false);
     setStatus(c, why === 'idle' ? 'Ended after 10 idle minutes' : why === 'stop' ? 'Stopped'
@@ -456,11 +458,36 @@ export function createTermView(app, { termName, terminal, onClose, onFocus = () 
       return;
     }
     if (c.exited) {
-      setNotice(c, 'Not sent: this session has ended. Use Start again to run it again.', { dropped: true });
+      // Only a session popped out to another terminal gets here (typing starts any other ended session again).
+      setNotice(c, `Not sent: this session runs in ${termName()} now. Use Start again to bring it back here.`, { dropped: true });
       return;
     }
     setNotice(c, 'Reconnecting — what you just typed was not sent. Typing works again in a moment.', { dropped: true });
     if (!c.busy && !c.ws) { c.tries = 0; connect(c, { auto: true }); }
+  }
+
+  /**
+   * Typing into a session that has ended starts it again, as "Start again" does, and what was typed is sent
+   * once it is live (up to a minute later). Not for a session popped out to another terminal: it still runs there.
+   */
+  function autoStart(c, d) {
+    c.startTyped ??= { data: '', at: Date.now() };
+    if (c.startTyped.data.length < 4096) c.startTyped.data += d;
+    if (c.autoStarting) return;
+    c.autoStarting = true;
+    setNotice(c, 'Starting the session again — what you typed is sent when it is ready.');
+    connect(c).finally(() => {
+      if (c.ws || c.disposed) return; // connecting: sendStarted runs once it is live
+      c.autoStarting = false; c.startTyped = null; // it could not start: nothing is sent
+      setNotice(c, "Not sent: the session couldn't be started again.", { dropped: true });
+    });
+  }
+  function sendStarted(c) {
+    const t = c.startTyped;
+    c.autoStarting = false; c.startTyped = null;
+    if (!t) return;
+    if (c.notice && !c.notice.dropped) setNotice(c, '');
+    if (Date.now() - t.at <= 60_000 && c.ws?.readyState === 1) c.ws.send(JSON.stringify({ type: 'input', data: t.data }));
   }
 
   /** Keys typed in the moment between the socket opening and the screen arriving: sent once it is live. */
@@ -590,7 +617,9 @@ export function createTermView(app, { termName, terminal, onClose, onFocus = () 
     term.attachCustomKeyEventHandler(e => keys(c, e));
     const send = d => { if (c.live && c.ws?.readyState === 1) { c.ws.send(JSON.stringify({ type: 'input', data: d })); return true; } return false; };
     term.onData(d => {
+      if (c.autoStarting) { autoStart(c, d); return; } // starting again: keep it with what was typed first
       if (send(d)) { if (c.notice?.dropped) setNotice(c, ''); return; }
+      if (c.exited && c.endedWhy !== 'popout') { autoStart(c, d); return; }
       // An open socket that is still attaching (the snapshot is on its way): hold the keys a moment.
       if (!c.exited && c.ws?.readyState === 1) { hold(c, d); return; }
       dropped(c);

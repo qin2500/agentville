@@ -323,24 +323,32 @@ test('typing while disconnected is not sent, and says so; it works again once re
   await expect(screen(page)).not.toContainText('lost keys') // dropped, never replayed late
 })
 
-test('a process that exits shows Start again and is never restarted on its own', async ({ page }) => {
+test('a process that exits shows Start again; coming back does not restart it, typing does and sends what was typed', async ({ page }) => {
   await openMenu(page, ID)
   await enter(page)
   const n = starts()
   await typeLine(page, 'exit')
   await expect(status(page)).toHaveText('Process exited (code 7) — Start again')
-  // Coming back to the page and typing don't bring it back.
+  // Coming back to the page doesn't bring it back.
   await page.evaluate(() => { dispatchEvent(new Event('online')); dispatchEvent(new Event('focus')); document.dispatchEvent(new Event('visibilitychange')) })
-  await page.locator('#stage .termhost:not([hidden]) .xterm').click()
-  await page.keyboard.type('x')
-  await expect(notice(page)).toHaveText('Not sent: this session has ended. Use Start again to run it again.')
   await page.waitForTimeout(2500) // longer than the first few reconnect delays
   await expect(status(page)).toHaveText('Process exited (code 7) — Start again')
   expect(starts()).toBe(n)
   expect(await running(page)).not.toContain(ID)
-  await page.locator('#stage [data-tact="reconnect"]').click()
+  // Typing does: it starts again (as Start again would) and what was typed arrives once it is live.
+  await page.locator('#stage .termhost:not([hidden]) .xterm').click()
+  await page.keyboard.type('back again')
+  await page.keyboard.press('Enter')
   await expect(status(page)).toHaveText('Attached')
   await expect.poll(starts).toBe(n + 1)
+  await expect(screen(page)).toContainText('echo: back again')
+  await expect(notice(page)).toBeHidden()
+  // Start again still works too.
+  await typeLine(page, 'exit')
+  await expect(status(page)).toHaveText('Process exited (code 7) — Start again')
+  await page.locator('#stage [data-tact="reconnect"]').click()
+  await expect(status(page)).toHaveText('Attached')
+  await expect.poll(starts).toBe(n + 2)
   expect(await termFocused(page)).toBe(true) // the button gives the keyboard back
   await typeLine(page, 'started again')
   await expect(screen(page)).toContainText('echo: started again')
