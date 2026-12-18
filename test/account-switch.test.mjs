@@ -177,3 +177,20 @@ test('stderrLine keeps the first line and drops flag values, quotes and tokens',
   assert.equal(stderrLine('token eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9xyz'), 'token …')
   assert.ok(stderrLine('x'.repeat(500)).length <= 160)
 })
+
+test('off the pool, a job\'s gateway mark is removed just before its respawn (Claude refuses a gateway job otherwise); other marks stay', async () => {
+  const seen = []
+  let t
+  t = setup({ runFor: (short) => { seen.push([short, fs.existsSync(path.join(t.home, 'daemon', 'gateway-routed', short))]); return { code: 0, stdout: '', stderr: '' } } })
+  const marks = path.join(t.home, 'daemon', 'gateway-routed')
+  fs.mkdirSync(marks, { recursive: true })
+  for (const s of ['aaaa0001', 'aaaa0002', 'bbbb0003']) fs.writeFileSync(path.join(marks, s), '')
+  const file = t.jobFile('aaaa0001')
+  fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, 'utf8')), respawnFlags: ['--model', 'cc/claude-opus-5-5'] }))
+  await t.account.switchTo({ to: 'B', confirm: (await t.account.status(t.agents)).confirm }, t.agents, {})
+  await t.account.settled()
+  assert.deepEqual(seen.filter(([s]) => /^[0-9a-f]{8}$/.test(s)), [['aaaa0001', false]], 'the mark was gone when respawn ran')
+  assert.deepEqual(fs.readdirSync(marks).sort(), ['aaaa0002', 'bbbb0003'], 'jobs not restarted keep theirs')
+  assert.ok(t.log().some((e) => e.action === 'gateway-mark-cleared' && e.job === 'aaaa0001'))
+  fs.rmSync(t.root, { recursive: true, force: true })
+})

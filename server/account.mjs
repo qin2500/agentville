@@ -724,8 +724,23 @@ export function createAccount({
     return stop > last ? null : last
   }
 
+  /**
+   * Claude Code marks a session started through an LLM gateway (the pool) with an empty file
+   * <claude home>/daemon/gateway-routed/<job>, and then refuses `claude respawn` without a gateway ("Not
+   * restarted: this session runs through an LLM gateway…"). Off the pool, leaving the gateway is the point of
+   * the restart: the mark is removed first. On the pool it is left alone. -> whether a mark was removed.
+   */
+  async function clearGatewayMark(short) {
+    if (!/^[0-9a-f]{8}$/.test(String(short))) return false
+    let settings
+    try { settings = await readSettings() } catch { return false }
+    if (profileOf(settings) !== 'personal') return false
+    try { await fsp.rm(path.join(claudeHome(), 'daemon', 'gateway-routed', short)); return true } catch { return false }
+  }
+
   /** Respawn one job now. -> a result `{ id, status, detail? }`; a failure never throws. */
   async function respawn(bin, short) {
+    if (await clearGatewayMark(short)) await audit({ action: 'gateway-mark-cleared', job: short }).catch(() => {})
     respawning++
     let r
     try { r = await runCmd(bin, ['respawn', short], RESPAWN_MS) } finally { respawning-- }
