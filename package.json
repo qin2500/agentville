@@ -9,7 +9,7 @@
   "bugs": { "url": "https://github.com/qin2500/agentville/issues" },
   "engines": { "node": ">=22.13" },
   "bin": { "agentville": "server/cli.mjs" },
-  "imports": { "#agentville/mod": "./web/src/engine/mod/public.js" },
+  "imports": { "#agentville/mod": "@matthxie/switchboard-city/mod" },
   "files": ["server", "skills", "web/dist", "LICENSE", "NOTICE", "README.md"],
   "scripts": {
     "setup": "bash ./setup.sh",
@@ -20,7 +20,7 @@
     "dev:web": "vite web",
     "fixtures": "node test/fixtures/make-home.mjs",
     "mods": "node tools/mods-index.mjs",
-    "lint:mods": "node tools/mod-lint.mjs",
+    "lint:mods": "node node_modules/@matthxie/switchboard-city/tools/mod-lint.mjs --host .",
     "mod": "node tools/mod.mjs",
     "pretest": "node tools/mods-index.mjs",
     "test": "node --test test/*.test.mjs",
@@ -34,6 +34,7 @@
   "devDependencies": {
     "@axe-core/playwright": "^4.14.0",
     "@playwright/test": "^1.64.1",
+    "@matthxie/switchboard-city": "git+https://github.com/matthxie/switchboard-city.git#v0.1.2",
     "@xterm/addon-fit": "^0.11.0",
     "@xterm/addon-search": "^0.16.0",
     "@xterm/addon-unicode11": "^0.9.0",

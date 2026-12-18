@@ -4,16 +4,16 @@ import './support/ensure-mods-index.mjs';
 // mod-fantasy-rules; the layout contract in mod-layout-contract, the fantasy layout's parity in mod-fantasy-layout.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-const { planSettlements, placeBlocks, planFor } = await import('../web/src/engine/world/sites.js');
-const { runLayout, stampLayout } = await import('../web/src/engine/world/layout.js');
-const { SEED_KEY, emptyWorld, loadWorld, saveWorld, loadSeed } = await import('../web/src/engine/world/persist.js');
-const { ROAD } = await import('../web/src/engine/core/grid.js');
+const { planSettlements, placeBlocks, planFor } = await import('../node_modules/@matthxie/switchboard-city/engine/world/sites.js');
+const { runLayout, stampLayout } = await import('../node_modules/@matthxie/switchboard-city/engine/world/layout.js');
+const { SEED_KEY, emptyWorld, loadWorld, saveWorld, loadSeed } = await import('../node_modules/@matthxie/switchboard-city/engine/world/persist.js');
+const { ROAD } = await import('../node_modules/@matthxie/switchboard-city/engine/core/grid.js');
 const { TERRAIN, GROUND_EXT, LOT_SQUARE, LOT_DOCK } = await import('./support/fantasy-codes.mjs');
-const { SEA_MARGIN: FANTASY_SEA_MARGIN } = await import('../mods/agentville.fantasy/layout/index.js');
-const { hash, streamFor } = await import('../web/src/engine/core/rng.js');
+const { SEA_MARGIN: FANTASY_SEA_MARGIN } = await import('../node_modules/@matthxie/switchboard-city/worlds/agentville.fantasy/layout/index.js');
+const { hash, streamFor } = await import('../node_modules/@matthxie/switchboard-city/engine/core/rng.js');
 const { capacityFor, planSettlement } = await import('../web/src/city-plan.js');
-const { default: fantasyDefault } = await import('../mods/agentville.fantasy/index.js');
-const { HOOKS, RULES, tierWithHysteresis } = await import('../mods/agentville.fantasy/rules.js');
+const { default: fantasyDefault } = await import('../node_modules/@matthxie/switchboard-city/worlds/agentville.fantasy/index.js');
+const { HOOKS, RULES, tierWithHysteresis } = await import('../node_modules/@matthxie/switchboard-city/worlds/agentville.fantasy/rules.js');
 
 const MOD = { ...fantasyDefault, hooks: { ...HOOKS, layout: fantasyDefault.hooks.layout } };   // the rule hooks plus fantasy's layout
 const NO_COMPACT = { ...MOD, rules: { ...MOD.rules, compact: false } };   // city-compact off (world/fit.js)
@@ -211,7 +211,7 @@ test('placeBlocks requires now', () => {
 });
 
 test('the deprecated sites.js names are gone (C1); runLayout needs a layout hook', async () => {
-  const S = await import('../web/src/engine/world/sites.js');
+  const S = await import('../node_modules/@matthxie/switchboard-city/engine/world/sites.js');
   for (const gone of ['planSites', 'stampSites', 'terrainAt', 'SEA_MARGIN', 'noise']) assert.equal(S[gone], undefined, gone);
   const pv = plan(inputOf(agentsFor(SPEC)), emptyWorld(1));
   const placed = placeBlocks(pv.settlements, emptyWorld(1), MOD, { now: NOW });
@@ -362,11 +362,11 @@ test('reserve: a hidden block is held RESERVE_MS as a park, lapses, and its proj
 test('sites.js, layout.js and persist.js are pure: no Math.random, DOM or localStorage', async () => {
   const { readFileSync } = await import('node:fs');
   for (const f of ['sites.js', 'layout.js', 'persist.js']) {
-    const src = readFileSync(new URL(`../web/src/engine/world/${f}`, import.meta.url), 'utf8');
+    const src = readFileSync(new URL(`../node_modules/@matthxie/switchboard-city/engine/world/${f}`, import.meta.url), 'utf8');
     for (const bad of ['Math.random', 'localStorage', 'document.', 'window.', "world.js'"]) assert.ok(!src.includes(bad), `${f}: ${bad}`);
   }
   // MOD0: sites.js keeps only mechanics; the world rules come from the mod
-  const sites = readFileSync(new URL('../web/src/engine/world/sites.js', import.meta.url), 'utf8');
+  const sites = readFileSync(new URL('../node_modules/@matthxie/switchboard-city/engine/world/sites.js', import.meta.url), 'utf8');
   const imports = sites.split('\n').filter(l => /^import /.test(l)).join('\n');
   for (const bad of ['city-plan', 'styles-pool', 'important.js', 'mods/']) assert.ok(!imports.includes(bad), `sites.js imports ${bad}`);
   // MOD-READY: no world geometry is left in the engine's sites (it is the mod's hooks.layout)

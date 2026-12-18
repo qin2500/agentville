@@ -132,7 +132,7 @@ test('M5: nondeterministic calls fail', { skip: SKIP }, () => {
 
 test('the real mods/ tree passes', { skip: SKIP }, () => {
   const dirs = fs.readdirSync(path.join(ROOT, 'mods'), { withFileTypes: true }).filter(d => d.isDirectory()).map(d => d.name);
-  assert.ok(dirs.includes('agentville.base') && dirs.includes('agentville.fantasy'));
+  assert.ok(dirs.includes('_template'));
   for (const id of dirs) {
     const r = lint.checkModImports(path.join(ROOT, 'mods', id), { root: ROOT });
     assert.deepEqual(r.errors, [], `${id}: ${JSON.stringify(r.errors)}`);

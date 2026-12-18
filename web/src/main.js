@@ -169,7 +169,7 @@ const ENGINE2 = engineActive(location.search, store);
 // ?dockdemo=1 on the new engine: the demo PRs replace S.dock for the whole page (classic village.js does this itself).
 // parity: debug.dockdemo
 if (ENGINE2 && dockDemo()) Object.defineProperty(S, 'dock', { configurable: true, enumerable: true, get: () => demoDock(Date.now(), (S.agents || []).filter(a => a.bucket === 'resting' && !a.hidden)), set() {} });
-const village = (ENGINE2 ? (await import('./engine/index.js')).createEngine : createVillage)(app);
+const village = (ENGINE2 ? (await import('./village-engine.js')).createEngine : createVillage)(app);
 const fleet = createFleet(app);
 const account = createAccount(app, panel);
 createUsagePause();

@@ -2,7 +2,7 @@ import './support/ensure-mods-index.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 const { pickWorld, loadWorlds, worldPickerHtml, applyWorld, engineActive, classicToggleHtml, applyEngine, ENGINE_KEY, DEFAULT_WORLD, WORLD_KEY } = await import('../web/src/worlds.js');
-const { listMods } = await import('../web/src/engine/mod/registry.js');
+const { listMods } = await import('../node_modules/@matthxie/switchboard-city/engine/mod/registry.js');
 
 const IDS = ['agentville.base', 'agentville.fantasy'];
 const mem = (init = {}) => { const m = new Map(Object.entries(init)); return { get: (k, d) => (m.has(k) ? JSON.parse(m.get(k)) : d), set: (k, v) => m.set(k, JSON.stringify(v)), raw: m }; };
@@ -25,7 +25,8 @@ test('loadWorlds lists the bundled worlds and caches the promise', async () => {
   const a = loadWorlds();
   assert.equal(a, loadWorlds());
   const worlds = await a;
-  assert.deepEqual(worlds.map(w => w.id), listMods().map(m => m.id));
+  assert.deepEqual(worlds.map(w => w.id), listMods().map(m => m.id).filter(id => id !== 'agentville.dusk'));
+  assert.deepEqual(worlds.map(w => w.id), ['agentville.base', 'agentville.fantasy'], 'Settings offers the same worlds as before the package');
   assert.ok(worlds.some(w => w.id === DEFAULT_WORLD));
   assert.ok(worlds.every(w => typeof w.name === 'string' && w.name));
 });

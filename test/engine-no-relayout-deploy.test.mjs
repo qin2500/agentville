@@ -16,11 +16,11 @@ const fx = JSON.parse(readFileSync(new URL('./fixtures/engine-layout-m6.json', i
 
 const { hydratePlan } = await import('../web/src/plan-sync.js');
 const W = await import('../web/src/world.js');
-const { buildWorld } = await import('../web/src/engine/world/build.js');
-const { makeView } = await import('../web/src/engine/snapshot.js');
-const { toWorldInput } = await import('../web/src/engine/mod/input.js');
-const { loadWorld, saveWorld } = await import('../web/src/engine/world/persist.js');
-const { default: fantasy } = await import('../mods/agentville.fantasy/index.js');
+const { buildWorld } = await import('../node_modules/@matthxie/switchboard-city/engine/world/build.js');
+const { makeView } = await import('../node_modules/@matthxie/switchboard-city/contract/snapshot.js');
+const { toWorldInput } = await import('../node_modules/@matthxie/switchboard-city/engine/mod/input.js');
+const { loadWorld, saveWorld } = await import('../node_modules/@matthxie/switchboard-city/engine/world/persist.js');
+const { default: fantasy } = await import('../node_modules/@matthxie/switchboard-city/worlds/agentville.fantasy/index.js');
 
 const fakeLs = (init = {}) => {
   const m = new Map(Object.entries(init));
@@ -112,7 +112,7 @@ test('engine: after the hydrate, loads and polls keep every building and prop ti
   // countryside dressing redraws it once. It is excluded here; everything that IS persisted is still pinned: every building, lot,
   // venue, civic block and persisted prop (`prop:*`, incl. its trees and decals), plus the stored keys byte-for-byte below.
   const isWild = id => id.startsWith('tree:');
-  // A lot building's `variant` (index 5) is only how it is drawn (city-variety: mods/agentville.fantasy/variety.js picks
+  // A lot building's `variant` (index 5) is only how it is drawn (city-variety: node_modules/@matthxie/switchboard-city/worlds/agentville.fantasy/variety.js picks
   // it so neighbours differ); it is not persisted and never moves a tile, so the capture's variants are not pinned. Every id,
   // kind, project, lot, model and tile still is, and the variants must be the same on every build (checked below).
   const noVar = rows => rows.map(r => [...r.slice(0, 5), null, ...r.slice(6)]);
@@ -143,7 +143,7 @@ test('engine: after the hydrate, loads and polls keep every building and prop ti
 // time (M7 makes it the default). Classic stores a block's and a lot map's growth chain as `chain`, the engine reads `nest`;
 // the import maps it, so the engine replays the very plan classic drew (classic links are untagged: the v1 full-ring rule)
 // and nothing moves. Reference = what classic itself lays out from the same key; the engine must match it tile for tile.
-const { footprintFor, originTile } = await import('../web/src/engine/world/footprints.js');
+const { footprintFor, originTile } = await import('../node_modules/@matthxie/switchboard-city/engine/world/footprints.js');
 const { parseChain } = await import('../web/src/city-plan.js');
 const ENGINE_NOW = Date.UTC(2026, 10, 14, 12, 0, 0);
 const storeOf = ls => ({ get: (k, d) => { const v = ls.getItem(k); return v == null ? d : JSON.parse(v); }, set: (k, v) => ls.setItem(k, JSON.stringify(v)) });

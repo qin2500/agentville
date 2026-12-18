@@ -21,14 +21,14 @@ test('generator output for the real repo is valid, deterministic and ordered', a
   assert.equal(renderModsIndex(REPO), text);
   assert.match(text, /GENERATED/);
   const dirs = listModDirs(REPO);
-  assert.ok(dirs.indexOf('agentville.base') < dirs.indexOf('agentville.fantasy'));
   assert.ok(!dirs.some(d => d.startsWith('_')));
   assert.deepEqual(dirs, [...dirs].sort());
   const file = join(REPO, 'mods/index.js');
   writeModsIndex(REPO);
   assert.equal(readFileSync(file, 'utf8'), text);
   const mods = (await import('../mods/index.js')).default;
-  assert.deepEqual(mods.slice(0, 2).map(m => m.id), ['agentville.base', 'agentville.fantasy']);
+  // the bundled worlds ship with @matthxie/switchboard-city; mods/index.js lists only this app's own mods/<id>/ folders
+  assert.equal(mods.length, dirs.length);
 });
 
 test('mods/index.js is gitignored and not tracked', () => {

@@ -4,7 +4,7 @@
 // (node_modules/.bin/vite -c tools/artpass/vite.config.mjs, ARTPASS_PORT) and its dev mock API, so it never touches real
 // sessions, ~/.claude, ~/.codex, ~/.config or the network.
 //
-//   node tools/artpass/zoom-steps.mjs [--fixture busy] [--layout e2e/fixtures/engine/stress-nested.layout.json]
+//   node tools/artpass/zoom-steps.mjs [--fixture busy] [--layout node_modules/@matthxie/switchboard-city/fixtures/engine/stress-nested.layout.json]
 //        [--zooms 2,1,0.5,0.25,0.125] [--dpr 2] [--vw 1440 --vh 900] [--only <village>] [--night] [--out /tmp/zoomsteps]
 //        [--tag before] [--gpu] [--centre grid] [--timeout ms]
 //   Output <out>/<tag>/z<zoom>.png, plus index.json (camera, renderer stats per shot).

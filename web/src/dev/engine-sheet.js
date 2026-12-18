@@ -201,8 +201,9 @@ export function buildPages(deps, { night = false, anchors = false } = {}) {
 export async function start() {
   const q = new URLSearchParams(location.search);
   const [raster, reg, actorMod, worldMod, ui, eventFx] = await Promise.all([
-    import('../engine/art/raster.js'), import('../engine/mod/registry.js'), import('../engine/render/actor-art.js'),
-    import('../world.js'), import('../worlds.js'), import('../engine/render/event-fx.js')]);
+    import('../../../node_modules/@matthxie/switchboard-city/render/art/raster.js'), import('@matthxie/switchboard-city/engine'),
+    import('../../../node_modules/@matthxie/switchboard-city/render/actor-art.js'), import('../world.js'), import('../worlds.js'),
+    import('../../../node_modules/@matthxie/switchboard-city/render/event-fx.js'), import('../village-worlds.js')]);
   window.artSheetPages = [];
   window.artSheetReady = false;
   try {

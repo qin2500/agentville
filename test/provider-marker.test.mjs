@@ -1,8 +1,8 @@
 import './support/ensure-mods-index.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-const { createActorArt, drawSparkle } = await import('../web/src/engine/render/actor-art.js');
-const { copyAgentFields, AGENT_FIELDS } = await import('../web/src/engine/snapshot.js');
+const { createActorArt, drawSparkle } = await import('../node_modules/@matthxie/switchboard-city/render/actor-art.js');
+const { copyAgentFields, AGENT_FIELDS } = await import('../node_modules/@matthxie/switchboard-city/contract/snapshot.js');
 const { HARNESS_NAME } = await import('../web/src/ui.js');
 
 const fakeCanvas = (w, h) => { const ctx = new Proxy({}, { get: (t, k) => t[k] ?? (() => {}), set: (t, k, v) => (t[k] = v, true) }); return { width: w, height: h, getContext: () => ctx }; };

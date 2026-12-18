@@ -1,5 +1,5 @@
 // City cap (2026-11-17), headless: a big city at the cap (Settings -> Advanced, va.cityCap) plans at most the lot bucket
-// that holds the cap, draws the free lots past it as greens, and screenshots it. Fixture: e2e/fixtures/engine/city-cap.json
+// that holds the cap, draws the free lots past it as greens, and screenshots it. Fixture: node_modules/@matthxie/switchboard-city/fixtures/engine/city-cap.json
 // (one tier-3 city of 40 homes plus 2 long-idle ones, 60 subagents, 9 PRs; three small neighbours). Like the harbour spec it
 // starts the art-pass vite server on a private port; never a visible window, never a real session.
 import { test, expect } from '@playwright/test'

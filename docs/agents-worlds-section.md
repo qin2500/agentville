@@ -9,7 +9,7 @@ reserved for the bundled worlds). A world is `mods/<id>/index.js` with an id, a 
 most worlds leave it out and may name only their own `va.engine2.world.<id>` keys. It builds on another world with `extends` and
 `ctx.parent`. `mods/index.js` is generated and gitignored (`npm run mods`; dev, build and test run it); `mods/_template/` is the starting copy and is not bundled.
 
-- **Public API:** the only engine import a mod may use is `#agentville/mod` (`web/src/engine/mod/public.js`). It
+- **Public API:** the only engine import a mod may use is `#agentville/mod` (the package `@matthxie/switchboard-city/mod`). It
   exports `API_VERSION`, `MOD_CODE_MAX`, `FEATURES`, `MOD1_HOOKS`, `hash`, the constants `ROAD`, `LAYOUT_GROUND` and
   `LOT`, the layout kit (`createRaster`, `routeOnRaster`, `noise`, `flood4`, `distance4`, `rectsBounds`, `near`,
   `inRect`) and the terrain kit (`checkClasses`, `classByName`). Ask `ctx.api.has(feature)` before using a newer
@@ -31,5 +31,5 @@ most worlds leave it out and may name only their own `va.engine2.world.<id>` key
     `npm run lint:mods` runs the boundary lint.
   - `node tools/mod.mjs shots <id> [--dry-run]` takes headless screenshots into `out/mod-shots/<id>/`. Run it
     headless and in the background only; use `--dry-run` to see the plan.
-- **Tests and data:** synthetic data only (`e2e/fixtures/engine`). Nothing personal in a mod: this repo is public.
+- **Tests and data:** synthetic data only (the package's `fixtures/engine`). Nothing personal in a mod: this repo is public.
 - **Guide:** [docs/make-your-own-world.md](docs/make-your-own-world.md).

@@ -10,7 +10,8 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const FIXTURES = path.join(REPO, 'e2e', 'fixtures', 'engine');
+const PKG = 'node_modules/@matthxie/switchboard-city';   // the village engine package (its worlds, fixtures and engine files)
+const FIXTURES = path.join(REPO, PKG, 'fixtures', 'engine');
 const TEMPLATE = '_template';
 const TEMPLATE_ID = 'example.template', TEMPLATE_NAME = 'Example Template';
 const SEED = 7;
@@ -22,7 +23,7 @@ const exists = rel => fs.existsSync(path.join(REPO, rel));
 
 /** Rejects ids a collaborator may not use. Returns the id. */
 export async function validateNewId(id) {
-  const { validateModId } = await lazy('web/src/engine/mod/registry.js');
+  const { validateModId } = await lazy(`${PKG}/engine/mod/registry.js`);
   validateModId(id);
   if (id.startsWith('agentville.')) throw new Error(`"${id}": the agentville.* prefix is reserved for the bundled worlds; use your own, e.g. "yourname.autumn"`);
   return id;
@@ -33,7 +34,7 @@ const titleOf = id => id.split('.').slice(1).join(' ').split(/[-\s]+/).filter(Bo
 /** Copies mods/_template to <root>/mods/<id>, rewrites id, name and extends. Returns the folder. */
 export async function newMod(id, { root = REPO, extendsId = 'agentville.base' } = {}) {
   await validateNewId(id);
-  const parents = (await lazy('web/src/engine/mod/registry.js')).listMods().map(m => m.id);
+  const parents = (await lazy(`${PKG}/engine/mod/registry.js`)).listMods().map(m => m.id);
   if (!parents.includes(extendsId)) throw new Error(`--extends must be a bundled mod: ${parents.join(', ')}`);
   const dest = path.join(root, 'mods', id);
   if (fs.existsSync(dest)) throw new Error(`mods/${id} already exists`);
@@ -95,12 +96,12 @@ async function importErrors(dir) {
 
 /** A mod that is not in mods/index.js (the template) resolved the way registry.resolveMod would, for checking only. */
 async function resolveUnbundled(mod) {
-  const reg = await lazy('web/src/engine/mod/registry.js');
+  const reg = await lazy(`${PKG}/engine/mod/registry.js`);
   return reg.resolveWith([mod], mod.id);   // same rules as the registry: per-level ctx.parent, M6, persist owner, lint
 }
 
 async function loadMod(id) {
-  const reg = await lazy('web/src/engine/mod/registry.js');
+  const reg = await lazy(`${PKG}/engine/mod/registry.js`);
   if (id === TEMPLATE) return resolveUnbundled((await lazy(`mods/${TEMPLATE}/index.js`)).default);
   const known = reg.listMods().some(m => m.id === id);
   if (known) return reg.resolveMod(id);
@@ -119,17 +120,18 @@ const lintSummary = lint => { const c = {}; for (const l of lint) c[l.kind || 'o
 /** Runs every invariant for one mod. Returns { id, ok, problems: string[], fixtures: [{ name, sig, lint }] }. Never throws for a mod fault. */
 export async function checkMod(id, { fixtures = fixtureNames() } = {}) {
   const problems = [], report = { id, ok: false, problems, fixtures: [] };
-  const dirRel = id === TEMPLATE ? `mods/${TEMPLATE}` : `mods/${id}`;
+  // a world that ships with @matthxie/switchboard-city is checked in the package's worlds/ folder
+  const dirRel = id === TEMPLATE ? `mods/${TEMPLATE}` : !exists(`mods/${id}`) && exists(`${PKG}/worlds/${id}`) ? `${PKG}/worlds/${id}` : `mods/${id}`;
   try {
     if (!exists(dirRel)) throw new Error(`no mod "${id}": there is no ${dirRel}/ folder`);
     for (const e of await importErrors(path.join(REPO, dirRel))) problems.push(`boundary ${e.rule}: ${e.file}${e.spec ? ` (${e.spec})` : ''}`);
     const mod = await loadMod(id);
     for (const l of mod.lint || []) problems.push(`${l.kind}: ${l.reason}`);
-    const { runRules } = await lazy('web/src/engine/world/rules-phase.js');
-    const { buildWorld } = await lazy('web/src/engine/world/build.js');
-    const { modCtx } = await lazy('web/src/engine/mod/registry.js');
-    const { toWorldInput } = await lazy('web/src/engine/mod/input.js');
-    const { viewFromFixture } = await lazy('web/src/engine/snapshot.js');
+    const { runRules } = await lazy(`${PKG}/engine/world/rules-phase.js`);
+    const { buildWorld } = await lazy(`${PKG}/engine/world/build.js`);
+    const { modCtx } = await lazy(`${PKG}/engine/mod/registry.js`);
+    const { toWorldInput } = await lazy(`${PKG}/engine/mod/input.js`);
+    const { viewFromFixture } = await lazy(`${PKG}/contract/snapshot.js`);
     const { createHash } = await import('node:crypto');
     const h = w => createHash('sha256').update(JSON.stringify([w.sig, [...w.objects.values()].map(o => JSON.stringify(o)).sort(), w.lint])).digest('hex').slice(0, 16);
     for (const name of fixtures) {

@@ -1,5 +1,5 @@
 // Shared in-memory helpers for the MOD0 tests: a canary-laden SnapshotView, a fake store. No real storage or sessions.
-import { makeView } from '../../web/src/engine/snapshot.js';
+import { makeView } from '../../node_modules/@matthxie/switchboard-city/contract/snapshot.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';

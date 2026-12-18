@@ -4,16 +4,16 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-const { LAYOUT_GROUND } = await import('../web/src/engine/core/grid.js');
-const { loadWorld, saveWorld, emptyWorld } = await import('../web/src/engine/world/persist.js');
-const { buildWorld } = await import('../web/src/engine/world/build.js');
-const { resolveMod } = await import('../web/src/engine/mod/registry.js');
-const { toWorldInput } = await import('../web/src/engine/mod/input.js');
-const { makeView } = await import('../web/src/engine/snapshot.js');
+const { LAYOUT_GROUND } = await import('../node_modules/@matthxie/switchboard-city/engine/core/grid.js');
+const { loadWorld, saveWorld, emptyWorld } = await import('../node_modules/@matthxie/switchboard-city/engine/world/persist.js');
+const { buildWorld } = await import('../node_modules/@matthxie/switchboard-city/engine/world/build.js');
+const { resolveMod } = await import('../node_modules/@matthxie/switchboard-city/engine/mod/registry.js');
+const { toWorldInput } = await import('../node_modules/@matthxie/switchboard-city/engine/mod/input.js');
+const { makeView } = await import('../node_modules/@matthxie/switchboard-city/contract/snapshot.js');
 const { listFiles, fakeStore, ROOT, NOW } = await import('./mod-support/views.mjs');
 
-test('§6.1.3/4 no file under web/src/engine/** imports city-plan.js or styles-pool.js', () => {
-  const files = listFiles(path.join(ROOT, 'web/src/engine'));
+test('§6.1.3/4 no file of the package engine imports city-plan.js or styles-pool.js', () => {
+  const files = ['engine', 'render', 'host', 'contract'].flatMap(d => listFiles(path.join(ROOT, 'node_modules/@matthxie/switchboard-city', d))).filter(f => !f.split(path.sep).includes('test'));
   assert.ok(files.length > 10);
   for (const f of files) {
     const src = fs.readFileSync(f, 'utf8');

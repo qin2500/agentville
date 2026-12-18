@@ -1,13 +1,13 @@
 // Helpers for the M3 sim regression tests: build world + nav + sim from an engine fixture, in node, no DOM.
 import '../support/ensure-mods-index.mjs';
 import fs from 'node:fs';
-const { buildWorld } = await import('../../web/src/engine/world/build.js');
-const { resolveMod } = await import('../../web/src/engine/mod/registry.js');
-const { toWorldInput } = await import('../../web/src/engine/mod/input.js');
+const { buildWorld } = await import('../../node_modules/@matthxie/switchboard-city/engine/world/build.js');
+const { resolveMod } = await import('../../node_modules/@matthxie/switchboard-city/engine/mod/registry.js');
+const { toWorldInput } = await import('../../node_modules/@matthxie/switchboard-city/engine/mod/input.js');
 const { loadFixture, viewFromFixture } = await import('./world-views.mjs');
-const { default: fantasy } = await import('../../mods/agentville.fantasy/index.js');
-const SIM_URL = new URL('../../web/src/engine/sim/world-sim.js', import.meta.url);
-const NAV_URL = new URL('../../web/src/engine/nav/index.js', import.meta.url);
+const { default: fantasy } = await import('../../node_modules/@matthxie/switchboard-city/worlds/agentville.fantasy/index.js');
+const SIM_URL = new URL('../../node_modules/@matthxie/switchboard-city/engine/sim/world-sim.js', import.meta.url);
+const NAV_URL = new URL('../../node_modules/@matthxie/switchboard-city/engine/nav/index.js', import.meta.url);
 export const present = fs.existsSync(SIM_URL) && fs.existsSync(NAV_URL);
 export const SEED = 7, DT = 0.05;
 export { loadFixture };

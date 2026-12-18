@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { build } from '../server/classify.mjs';
-import { makeView } from '../web/src/engine/snapshot.js';
-import { toWorldInput, shortLabel } from '../web/src/engine/mod/input.js';
+import { makeView } from '../node_modules/@matthxie/switchboard-city/contract/snapshot.js';
+import { toWorldInput, shortLabel } from '../node_modules/@matthxie/switchboard-city/engine/mod/input.js';
 
 const NOW = 1_800_000_000_000;
 const CANARY = 'CANARY-PROMPT-7f3a do the thing';

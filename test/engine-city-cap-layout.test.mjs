@@ -4,15 +4,15 @@ import './support/ensure-mods-index.mjs';
 // back as a new arrival; no cap = the world exactly as before. Pure, node only: no store, no real sessions.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-const { buildWorld } = await import('../web/src/engine/world/build.js');
-const { resolveMod } = await import('../web/src/engine/mod/registry.js');
-const { runRules } = await import('../web/src/engine/world/rules-phase.js');
-const { createRulesMemo } = await import('../web/src/engine/world/rules-memo.js');
+const { buildWorld } = await import('../node_modules/@matthxie/switchboard-city/engine/world/build.js');
+const { resolveMod } = await import('../node_modules/@matthxie/switchboard-city/engine/mod/registry.js');
+const { runRules } = await import('../node_modules/@matthxie/switchboard-city/engine/world/rules-phase.js');
+const { createRulesMemo } = await import('../node_modules/@matthxie/switchboard-city/engine/world/rules-memo.js');
 const { capacityFor } = await import('../web/src/city-plan.js');
-const { freeLot } = await import('../mods/agentville.fantasy/greens.js');
-const { events } = await import('../mods/agentville.fantasy/events.js');
-const { parseAt, resolveAt } = await import('../web/src/engine/render/event-fx.js');
-const { cityCapOf, DEFAULT_CITY_CAP, CITY_CAP_KEY } = await import('../web/src/engine/world/prune.js');
+const { freeLot } = await import('../node_modules/@matthxie/switchboard-city/worlds/agentville.fantasy/greens.js');
+const { events } = await import('../node_modules/@matthxie/switchboard-city/worlds/agentville.fantasy/events.js');
+const { parseAt, resolveAt } = await import('../node_modules/@matthxie/switchboard-city/render/event-fx.js');
+const { cityCapOf, DEFAULT_CITY_CAP, CITY_CAP_KEY } = await import('../node_modules/@matthxie/switchboard-city/engine/world/prune.js');
 const worlds = await import('../web/src/worlds.js');
 
 const mod = resolveMod();

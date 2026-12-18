@@ -95,7 +95,7 @@ draws, 0..63) and `propVariants` (how each prop, such as a market stall, draws, 
 and must be deterministic from the plan, and `lotVariants` must be prefix-stable so a standing house never repaints when a
 plan grows. `freeLot` draws an empty lot as a green. In `rules`, `compact: false` opts out of the engine's size-to-fit
 (compaction and shrink); the default keeps each city sized to the homes it needs. Signatures are in
-`web/src/engine/mod/api.js`.
+`engine/mod/api.js` in the package `@matthxie/switchboard-city` (`node_modules/@matthxie/switchboard-city/`).
 
 ```js
 // A per-project accent from a list; only `accent` is read by the engine.
@@ -122,7 +122,7 @@ scatter: (tile, draw, ctx) => ctx.api.has('scatter.at') && draw(1) < 0.1 ? { /* 
 `checkClasses`, `classByName`. Nothing else is public.
 
 To change the land, write a `layout.js` in your folder and import it from `index.js`. The simplest correct model is
-`mods/agentville.base/layout.js`: it receives `{ settlements, square }` and returns
+`worlds/agentville.base/layout.js` in the package: it receives `{ settlements, square }` and returns
 `{ bounds, focus, tiles: { ox, oy, w, h, terrain, ground, road, lot } }`. Cheaper: call `ctx.parent.layout(input, ctx)` and change
 one thing in what it returns, for example `focus`. Terrain classes are `{ code, name, water?, wild?, grows?, color? }`
 with codes 0..15; class 0 is required and is also "outside the grid". `water` blocks walking.
@@ -157,7 +157,7 @@ node --test test/mod-*.test.mjs test/engine-*.test.mjs test/mods-index.test.mjs 
 ```
 
 `check` verifies: the import boundary and rules M1 to M7, that the mod resolves through its `extends` chain, that every
-fixture in `e2e/fixtures/engine/` builds twice to the same world (determinism), that none of your own `terrain.classes`
+fixture in the package's `fixtures/engine/` builds twice to the same world (determinism), that none of your own `terrain.classes`
 lint, and that no hook throws. Lint kinds like `nudge` and `covered-forecourt` per fixture are advisory.
 The last command is what CI runs, plus `npm run mods` and `node tools/mod.mjs check all`; run those too for a final pass.
 
