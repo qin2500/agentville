@@ -25,6 +25,7 @@ import { createGateway, TOOL as GATEWAY_TOOL } from './gateway.mjs'
 import { createMailbox } from './gateway-mail.mjs'
 import { callTool } from './gateway-send.mjs'
 import { createRouter, decide } from './gateway-route.mjs'
+import { createDnsHeal } from './dns-heal.mjs'
 import { execFile } from 'node:child_process'
 import { actionsBlocked, display, forkPlan, knownProjects, MODELS, EFFORTS, MODES, PROMPT_MAX, NAME_MAX, run as runPlan, startPlan, stopPlan } from './actions.mjs'
 import { createChanges } from './changes.mjs'
@@ -179,6 +180,7 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
   // the chosen agent gets it (its background job is restarted first if it stopped). Only messages received after
   // routing first ran; never the backlog. One message at a time.
   const router = createRouter({ dataDir })
+  const dnsHeal = createDnsHeal({ log: ({ ran, fixed }) => logFleet({ at: Date.now(), action: `dns-heal-${!ran ? 'not-allowed' : fixed ? 'fixed' : 'still-failing'}`, results: [] }).catch(() => {}) })
   const routeStartFile = path.join(dataDir, 'gateway-route-start.json')
   let routeStart = null
   let routingNow = false
@@ -589,6 +591,8 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
     handoffRefs.annotate(scanned)
     if (unreadable) warnings.push(`${unreadable} session file${unreadable === 1 ? '' : 's'} couldn't be read (check file permissions).`)
     if (!sources.claude && !sources.codex) warnings.push(`No agent data found. Looked for Claude Code in ${claude.home()} and Codex in ${codex.home()}.`)
+    const dnsWarning = dnsHeal.warning()
+    if (dnsWarning) warnings.push(dnsWarning)
     const fleetData = await fleetStore.load()
     const pending = currentPending(fleetData, now)
     const overrides = await store.load()
@@ -1874,6 +1878,10 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
     const gEvery = setInterval(() => routeGatewayMail(), 10_000)
     gFirst.unref(); gEvery.unref()
     server.on('close', () => { clearTimeout(gFirst); clearInterval(gEvery) })
+    // DNS self-heal (dns-heal.mjs): once a minute, on a real server only (not tests).
+    const dnsEvery = setInterval(() => { dnsHeal.check().catch(logSafely) }, 60_000)
+    dnsEvery.unref()
+    server.on('close', () => clearInterval(dnsEvery))
   }
   // Adapters that start processes inject AGENTVILLE_PORT; the port is known once listening.
   server.on('listening', () => { for (const p of providers()) { try { if (p.id !== 'claude') p.configure({ port: server.address()?.port }) } catch (e) { logSafely(e) } } })
