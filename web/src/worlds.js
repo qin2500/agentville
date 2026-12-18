@@ -73,7 +73,7 @@ export function classicToggleHtml(store) {
         <p class="helper">Past this, the homes of agents nobody has touched for 14 days retire from the village, oldest first, a few at a time; the lot becomes a garden until someone new moves in. Live, waiting, Important and PR-carrying agents always keep theirs. Your sessions are never touched. 0 = no limit. New village only.</p></details>`;
 }
 /** City cap setting (the package engine/world/prune.js reads it every poll): unset = the default; 0 = no cap. */
-// kept in step with @sideshiftapp/village engine/world/prune.js CITY_CAP_KEY / DEFAULT_CITY_CAP (classic never imports the engine; a test checks)
+// kept in step with @matthxie/switchboard-city engine/world/prune.js CITY_CAP_KEY / DEFAULT_CITY_CAP (classic never imports the engine; a test checks)
 export const CITY_CAP_KEY = 'va.cityCap', CITY_CAP_DEFAULT = 40;
 export function cityCapValue(store) {
   const n = Math.floor(Number(store.get(CITY_CAP_KEY, CITY_CAP_DEFAULT)));

@@ -1,14 +1,14 @@
 # Mod boundary: who owns what
 
-A world lives in `mods/<id>/`. The engine lives in the package `@sideshiftapp/village`
-([SideShiftApp/village](https://github.com/SideShiftApp/village)) and knows nothing about any world. This page says what a mod
+A world lives in `mods/<id>/`. The engine lives in the package `@matthxie/switchboard-city`
+([matthxie/switchboard-city](https://github.com/matthxie/switchboard-city)) and knows nothing about any world. This page says what a mod
 may import, who owns each folder, and what a PR from `mods/<id>/` may touch. `tools/mod-lint.mjs` enforces it.
 
 ## What is public
 
 A mod may import only:
 
-1. **`#agentville/mod`**, the public barrel (the package's `engine/mod/public.js`, `@sideshiftapp/village/mod`, mapped in
+1. **`#agentville/mod`**, the public barrel (the package's `engine/mod/public.js`, `@matthxie/switchboard-city/mod`, mapped in
    `package.json` `"imports"`). It holds
    `API_VERSION`, `MOD_CODE_MAX`, `FEATURES`, `hash`, `ROAD`, `LAYOUT_GROUND`, `LOT`, the layout kit
    (`createRaster`, `routeOnRaster`, `noise`, `flood4`, `distance4`, `rectsBounds`, `near`, `inRect`) and the terrain kit
@@ -44,9 +44,9 @@ The world-word ratchet (no world words in the engine) moved with the engine: it 
 | Path | Owner | Review |
 |---|---|---|
 | `mods/<id>/**` (third-party) | The mod's author | Review is routed to the author through their CODEOWNERS line; a maintainer merges. |
-| First-party worlds | Package maintainers | In `@sideshiftapp/village` (`worlds/`). |
+| First-party worlds | Package maintainers | In `@matthxie/switchboard-city` (`worlds/`). |
 | `mods/index.js` | Generated, gitignored (`npm run mods`) | Never committed, so world PRs cannot conflict on it. `dev`, `build` and `test` regenerate it. |
-| The engine | Package maintainers | In `@sideshiftapp/village`. `web/src/engine/**` here holds only deprecated re-export stubs. |
+| The engine | Package maintainers | In `@matthxie/switchboard-city`. `web/src/engine/**` here holds only deprecated re-export stubs. |
 | `tools/`, `docs/`, `package.json`, `test/`, `.github/` | Maintainers | Reviewed (CODEOWNERS `*` and `/.github/`). |
 
 ### What a PR from `mods/<id>/` may touch
@@ -56,7 +56,7 @@ The world-word ratchet (no world words in the engine) moved with the engine: it 
 - Nothing outside `mods/<id>/` and its one CODEOWNERS line. Tests for a world live inside `mods/<id>/` if needed; `test/` stays maintainer-owned.
 
 It may not touch `web/src/engine/**`, another mod, `tools/` or `package.json`. If a world needs something the engine does
-not offer, open an issue or an engine PR on [SideShiftApp/village](https://github.com/SideShiftApp/village).
+not offer, open an issue or an engine PR on [matthxie/switchboard-city](https://github.com/matthxie/switchboard-city).
 
 ## CODEOWNERS
 

@@ -16,14 +16,14 @@ globalThis.localStorage ??= { getItem: k => mem[k] ?? null, setItem: (k, v) => {
 
 const classic = await import('../web/src/world.js');
 const { folds } = await import('../web/src/important.js');
-const { makeView } = await import('../node_modules/@sideshiftapp/village/contract/snapshot.js');
-const { toWorldInput } = await import('../node_modules/@sideshiftapp/village/engine/mod/input.js');
-const { buildWorld } = await import('../node_modules/@sideshiftapp/village/engine/world/build.js');
-const { resolveMod } = await import('../node_modules/@sideshiftapp/village/engine/mod/registry.js');
-const { createNav } = await import('../node_modules/@sideshiftapp/village/engine/nav/index.js');
-const { createSim } = await import('../node_modules/@sideshiftapp/village/engine/sim/world-sim.js');
-const { FLAGS } = await import('../node_modules/@sideshiftapp/village/engine/sim/actor.js');
-const { representAgent } = await import('../node_modules/@sideshiftapp/village/engine/sim/represent.js');
+const { makeView } = await import('../node_modules/@matthxie/switchboard-city/contract/snapshot.js');
+const { toWorldInput } = await import('../node_modules/@matthxie/switchboard-city/engine/mod/input.js');
+const { buildWorld } = await import('../node_modules/@matthxie/switchboard-city/engine/world/build.js');
+const { resolveMod } = await import('../node_modules/@matthxie/switchboard-city/engine/mod/registry.js');
+const { createNav } = await import('../node_modules/@matthxie/switchboard-city/engine/nav/index.js');
+const { createSim } = await import('../node_modules/@matthxie/switchboard-city/engine/sim/world-sim.js');
+const { FLAGS } = await import('../node_modules/@matthxie/switchboard-city/engine/sim/actor.js');
+const { representAgent } = await import('../node_modules/@matthxie/switchboard-city/engine/sim/represent.js');
 
 const NOW = Date.UTC(2026, 10, 16, 12, 0, 0);
 const SUBS = 120;

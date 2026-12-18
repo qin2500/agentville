@@ -3,9 +3,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { buildPages, pageNames, FAMILIES, folkActors, folkAnims } from '../web/src/dev/engine-sheet.js';
-import { viewFromFixture } from '../node_modules/@sideshiftapp/village/contract/snapshot.js';
+import { viewFromFixture } from '../node_modules/@matthxie/switchboard-city/contract/snapshot.js';
 
-const fx = JSON.parse(fs.readFileSync(new URL('../node_modules/@sideshiftapp/village/fixtures/engine/six-styles.json', import.meta.url), 'utf8'));
+const fx = JSON.parse(fs.readFileSync(new URL('../node_modules/@matthxie/switchboard-city/fixtures/engine/six-styles.json', import.meta.url), 'utf8'));
 
 test('six-styles: one project per family, each with a boss, a sub and several agents', () => {
   assert.equal(fx.v, 1);
@@ -64,7 +64,7 @@ test('engine sheet: folk stand-ins and anims', () => {
 });
 
 test('engine sheet: the events page draws a sample of every effect kind with the real event-fx', async () => {
-  const eventFx = await import('../node_modules/@sideshiftapp/village/render/event-fx.js');
+  const eventFx = await import('../node_modules/@matthxie/switchboard-city/render/event-fx.js');
   const { EVENT_SAMPLES, EVENT_PHASES } = await import('../web/src/dev/engine-sheet.js');
   const rects = [];
   const mk = (w, h) => { const g = new Proxy({}, { get: (t, k) => (k === 'fillRect' ? (...a) => rects.push(a) : () => {}), set: () => true }); return { width: w, height: h, getContext: () => g }; };

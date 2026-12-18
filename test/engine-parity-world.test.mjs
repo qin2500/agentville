@@ -4,15 +4,15 @@ import './support/ensure-mods-index.mjs';
 // the engine fixtures or from a hand-built WorldInput, and checks the behaviour the classic app had.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-const { buildWorld } = await import('../node_modules/@sideshiftapp/village/engine/world/build.js');
-const { ROAD, LOT } = await import('../node_modules/@sideshiftapp/village/engine/core/grid.js');
+const { buildWorld } = await import('../node_modules/@matthxie/switchboard-city/engine/world/build.js');
+const { ROAD, LOT } = await import('../node_modules/@matthxie/switchboard-city/engine/core/grid.js');
 const { makeView, viewFromFixture, loadFixture, syntheticViews, NOW } = await import('./engine-support/world-views.mjs');
 const { TERRAIN } = await import('./support/fantasy-codes.mjs');
-const { RULES, HOOKS, tierWithHysteresis, rankOf, homesOf } = await import('../node_modules/@sideshiftapp/village/worlds/agentville.fantasy/rules.js');
+const { RULES, HOOKS, tierWithHysteresis, rankOf, homesOf } = await import('../node_modules/@matthxie/switchboard-city/worlds/agentville.fantasy/rules.js');
 const { tierFor, capacityFor, TIERS } = await import('../web/src/city-plan.js');
-const { assignLots } = await import('../node_modules/@sideshiftapp/village/engine/world/lots.js');
-const { default: fantasy } = await import('../node_modules/@sideshiftapp/village/worlds/agentville.fantasy/index.js');
-const { resolveMod } = await import('../node_modules/@sideshiftapp/village/engine/mod/registry.js');
+const { assignLots } = await import('../node_modules/@matthxie/switchboard-city/engine/world/lots.js');
+const { default: fantasy } = await import('../node_modules/@matthxie/switchboard-city/worlds/agentville.fantasy/index.js');
+const { resolveMod } = await import('../node_modules/@matthxie/switchboard-city/engine/mod/registry.js');
 
 const SEED = 7;
 const DAY = 864e5, HOUR = 36e5;

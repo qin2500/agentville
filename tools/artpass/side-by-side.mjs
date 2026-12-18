@@ -36,7 +36,7 @@ if (!(VW > 0 && VH > 0)) throw new Error(`bad --size ${opt('size')}`);
 const t = opt('t');
 if (t !== undefined && !Number.isFinite(+t)) throw new Error(`bad --t ${t}`);
 const night = flag('night') ? 1 : 0, village = opt('village');
-const fixFile = path.resolve(new URL('../../node_modules/@sideshiftapp/village/fixtures/engine/', import.meta.url).pathname, `${fixture}.json`);
+const fixFile = path.resolve(new URL('../../node_modules/@matthxie/switchboard-city/fixtures/engine/', import.meta.url).pathname, `${fixture}.json`);
 if (!fs.existsSync(fixFile)) throw new Error(`no fixture ${fixture} at ${fixFile}`);
 
 const extraQ = (opt('q') || '').replace(/^[?&]+/, '');

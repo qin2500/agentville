@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 const root = new URL('../', import.meta.url);
 const tryImport = async rel => { try { return await import(new URL(rel, root)); } catch (e) { if (e?.code === 'ERR_MODULE_NOT_FOUND' || /Cannot find module/.test(String(e?.message))) return null; throw e; } };
 const readSrc = rel => { try { return fs.readFileSync(new URL(rel, root), 'utf8'); } catch { return null; } };
-const fixture = n => JSON.parse(fs.readFileSync(new URL(`node_modules/@sideshiftapp/village/fixtures/engine/${n}.json`, root), 'utf8'));
+const fixture = n => JSON.parse(fs.readFileSync(new URL(`node_modules/@matthxie/switchboard-city/fixtures/engine/${n}.json`, root), 'utf8'));
 
 // ---- classic oracle: dock-art.js touches matchMedia/localStorage/location at import, so stub them first.
 globalThis.matchMedia ??= () => ({ matches: false, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {} });
@@ -19,17 +19,17 @@ globalThis.localStorage ??= { getItem: () => null, setItem() {}, removeItem() {}
 globalThis.location ??= { search: '', hash: '' };
 const classic = await tryImport('web/src/dock-art.js');
 
-const venuesMod = await tryImport('node_modules/@sideshiftapp/village/worlds/agentville.fantasy/venues.js');
-const reprMod = await tryImport('node_modules/@sideshiftapp/village/worlds/agentville.fantasy/represent-pr.js');
-const adapter = (await tryImport('node_modules/@sideshiftapp/village/contract/dock.js')) ?? (await tryImport('web/src/engine/dock/adapter.js'));
-const tokens = await tryImport('node_modules/@sideshiftapp/village/engine/sim/tokens.js');
-const ship = await tryImport('node_modules/@sideshiftapp/village/worlds/agentville.fantasy/ambient/ship.js');
-const porter = await tryImport('node_modules/@sideshiftapp/village/worlds/agentville.fantasy/ambient/porter.js');
-const registry = await tryImport('node_modules/@sideshiftapp/village/engine/mod/registry.js');
-const venueLib = await tryImport('node_modules/@sideshiftapp/village/engine/world/venue.js');
-const reprWorld = await tryImport('node_modules/@sideshiftapp/village/engine/sim/represent-world.js');
-const snapshot = await tryImport('node_modules/@sideshiftapp/village/contract/snapshot.js');
-const inputMod = await tryImport('node_modules/@sideshiftapp/village/engine/mod/input.js');
+const venuesMod = await tryImport('node_modules/@matthxie/switchboard-city/worlds/agentville.fantasy/venues.js');
+const reprMod = await tryImport('node_modules/@matthxie/switchboard-city/worlds/agentville.fantasy/represent-pr.js');
+const adapter = (await tryImport('node_modules/@matthxie/switchboard-city/contract/dock.js')) ?? (await tryImport('web/src/engine/dock/adapter.js'));
+const tokens = await tryImport('node_modules/@matthxie/switchboard-city/engine/sim/tokens.js');
+const ship = await tryImport('node_modules/@matthxie/switchboard-city/worlds/agentville.fantasy/ambient/ship.js');
+const porter = await tryImport('node_modules/@matthxie/switchboard-city/worlds/agentville.fantasy/ambient/porter.js');
+const registry = await tryImport('node_modules/@matthxie/switchboard-city/engine/mod/registry.js');
+const venueLib = await tryImport('node_modules/@matthxie/switchboard-city/engine/world/venue.js');
+const reprWorld = await tryImport('node_modules/@matthxie/switchboard-city/engine/sim/represent-world.js');
+const snapshot = await tryImport('node_modules/@matthxie/switchboard-city/contract/snapshot.js');
+const inputMod = await tryImport('node_modules/@matthxie/switchboard-city/engine/mod/input.js');
 
 const def = venuesMod?.VENUES?.harbour;
 const fantasy = registry?.resolveMod?.('agentville.fantasy');
@@ -206,14 +206,14 @@ test('[har.cast-off-stagger-sail-out] tokens: a berthed PR is a token actor and 
 });
 
 test('[har.cast-off-stagger-sail-out] ship ambient: 6 s cast-off stagger', () => {
-  const src = readSrc('node_modules/@sideshiftapp/village/worlds/agentville.fantasy/ambient/ship.js');
+  const src = readSrc('node_modules/@matthxie/switchboard-city/worlds/agentville.fantasy/ambient/ship.js');
   assert.match(src, /\b6000\b|\b6\b\s*(\/\/|;|,)|STAGGER/, 'a 6 s stagger constant is named');
   assert.ok(typeof (ship.update ?? ship.default?.update) === 'function', 'ship is a behaviour { init, update }');
 });
 
 const policy = { CAP: 6, PICK: 0.9, DROP: 1.2 };
 test('[har.porter-cap-6] [har.porter-drop-and-head-home] porter policy constants match dock-walk.js: CAP 6, PICK 0.9 s, DROP 1.2 s, REST [5, 4]', () => {
-  const classicSrc = readSrc('web/src/dock-walk.js'), src = readSrc('node_modules/@sideshiftapp/village/worlds/agentville.fantasy/ambient/porter.js');
+  const classicSrc = readSrc('web/src/dock-walk.js'), src = readSrc('node_modules/@matthxie/switchboard-city/worlds/agentville.fantasy/ambient/porter.js');
   // the oracle itself
   assert.match(classicSrc, /CAP = 6/); assert.match(classicSrc, /DROP = 1\.2/); assert.match(classicSrc, /PICK = 0\.9/); assert.match(classicSrc, /REST = \[5, 4\]/);
   for (const [k, v] of Object.entries(policy)) {
@@ -226,7 +226,7 @@ test('[har.porter-cap-6] [har.porter-drop-and-head-home] porter policy constants
 });
 
 test('[har.porters-resting-agents] [har.porter-townsperson-fallback] porter policy: resting agents first, townsperson fallback, head home when the ship sails', () => {
-  const src = readSrc('node_modules/@sideshiftapp/village/worlds/agentville.fantasy/ambient/porter.js');
+  const src = readSrc('node_modules/@matthxie/switchboard-city/worlds/agentville.fantasy/ambient/porter.js');
   assert.match(src, /rest/i, 'resting agents carry first');
   assert.match(src, /townsp|square|fallback/i, 'a townsperson from the square carries when no resting agent can');
   assert.match(src, /home/i, 'a porter heads home when its ship sails');

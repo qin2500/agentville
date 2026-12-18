@@ -9,7 +9,7 @@ reserved for the bundled worlds). A world is `mods/<id>/index.js` with an id, a 
 most worlds leave it out and may name only their own `va.engine2.world.<id>` keys. It builds on another world with `extends` and
 `ctx.parent`. `mods/index.js` is generated and gitignored (`npm run mods`; dev, build and test run it); `mods/_template/` is the starting copy and is not bundled.
 
-- **Public API:** the only engine import a mod may use is `#agentville/mod` (the package `@sideshiftapp/village/mod`). It
+- **Public API:** the only engine import a mod may use is `#agentville/mod` (the package `@matthxie/switchboard-city/mod`). It
   exports `API_VERSION`, `MOD_CODE_MAX`, `FEATURES`, `MOD1_HOOKS`, `hash`, the constants `ROAD`, `LAYOUT_GROUND` and
   `LOT`, the layout kit (`createRaster`, `routeOnRaster`, `noise`, `flood4`, `distance4`, `rectsBounds`, `near`,
   `inRect`) and the terrain kit (`checkClasses`, `classByName`). Ask `ctx.api.has(feature)` before using a newer

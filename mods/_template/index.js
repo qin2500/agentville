@@ -30,7 +30,7 @@ const hooks = {
   style: (projectKey, ctx, preset) => ctx.parent.style(projectKey, ctx, preset),
 
   // The land round the settlements: bounds, camera focus, terrain classes, roads, venue sites (LayoutResult in
-  // @sideshiftapp/village engine/mod/api.js). Runs only when a block moves; ctx.time is not given. See docs/make-your-own-world.md.
+  // @matthxie/switchboard-city engine/mod/api.js). Runs only when a block moves; ctx.time is not given. See docs/make-your-own-world.md.
   layout: (input, ctx) => ctx.parent.layout(input, ctx),
 
   // Wild decoration (trees, rocks ...) per tile. Ask first: ctx.api.has('scatter.at').

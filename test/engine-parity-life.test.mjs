@@ -21,8 +21,8 @@ class FakeCanvas {
 }
 globalThis.document ??= { createElement: () => new FakeCanvas() };
 const iso = await import('../web/src/iso.js');
-const { rasterize, setCanvasFactory, useClassicArt } = await import('../node_modules/@sideshiftapp/village/render/art/raster.js');
-const { OBJECT_TYPES } = await import('../node_modules/@sideshiftapp/village/worlds/agentville.fantasy/objects.js');
+const { rasterize, setCanvasFactory, useClassicArt } = await import('../node_modules/@matthxie/switchboard-city/render/art/raster.js');
+const { OBJECT_TYPES } = await import('../node_modules/@matthxie/switchboard-city/worlds/agentville.fantasy/objects.js');
 
 const draw = (look, lit = false, w = 3, h = 3) =>
   iso.isoBuilding({ id: 'x', kind: 'building', look, w, h, x: 0, y: 0, variant: 0, village: { accent: '#c46a42' }, doorX: 24 }, 16, lit, 1.25);
@@ -81,9 +81,9 @@ test('[bld.ground-shadows] a building sprite carries soft (translucent) ground-s
 });
 
 // ---- villagers ------------------------------------------------------------------------------------------------------------
-const { representAgent, ENGINE_BEHAVIOUR } = await import('../node_modules/@sideshiftapp/village/engine/sim/represent.js');
-const { ANIMS, FLAGS } = await import('../node_modules/@sideshiftapp/village/engine/sim/actor.js');
-const { default: fantasy } = await import('../node_modules/@sideshiftapp/village/worlds/agentville.fantasy/index.js');
+const { representAgent, ENGINE_BEHAVIOUR } = await import('../node_modules/@matthxie/switchboard-city/engine/sim/represent.js');
+const { ANIMS, FLAGS } = await import('../node_modules/@matthxie/switchboard-city/engine/sim/actor.js');
+const { default: fantasy } = await import('../node_modules/@matthxie/switchboard-city/worlds/agentville.fantasy/index.js');
 const { loadFixture, makeSim, simMod, present, agentsOf, advance } = await import('./engine-support/sim-harness.mjs');
 const fantasyMod = { behaviour: fantasy.behaviour, represent: fantasy.represent };
 
@@ -94,9 +94,9 @@ test('[vil.stopped-important-faded-doorstep] a stopped or Important resting agen
   }
   assert.equal(representAgent({ status: 'resting' }, fantasyMod).ghost, false);
   // the sim sets the GHOST flag, and the renderer draws a GHOST actor at alpha 0.5
-  const { createRenderer } = await import('../node_modules/@sideshiftapp/village/render/renderer.js');
-  const D = await import('../node_modules/@sideshiftapp/village/render/depth.js');
-  const { toScreen } = await import('../node_modules/@sideshiftapp/village/engine/core/coords.js');
+  const { createRenderer } = await import('../node_modules/@matthxie/switchboard-city/render/renderer.js');
+  const D = await import('../node_modules/@matthxie/switchboard-city/render/depth.js');
+  const { toScreen } = await import('../node_modules/@matthxie/switchboard-city/engine/core/coords.js');
   const ops = [];
   const gfx = { begin() {}, clear() {}, end() {}, image: (img, ...r) => ops.push([img.tag, r[r.length - 1]]), rect() {}, poly() {}, setComposite() {}, size: () => ({ w: 800, h: 600 }) };
   const deps = { LAYER: D.LAYER, sortKey: D.sortKey, mergeSorted: l => l.flat().sort((a, b) => a.key - b.key), SpriteCache: class { get() { return null; } pump() {} },
@@ -141,9 +141,9 @@ test('[vil.pose-stand-sit] stalled agents stand on their forecourt, waiting agen
 });
 
 test('[vil.xray-silhouette] an occluded agent is drawn as a silhouette of its own sprite, clipped to the building in front', async () => {
-  const { createXray, ALPHA_SELECTED } = await import('../node_modules/@sideshiftapp/village/render/xray.js');
-  const { sortKey, feetKey, LAYER } = await import('../node_modules/@sideshiftapp/village/render/depth.js');
-  const { toScreen } = await import('../node_modules/@sideshiftapp/village/engine/core/coords.js');
+  const { createXray, ALPHA_SELECTED } = await import('../node_modules/@matthxie/switchboard-city/render/xray.js');
+  const { sortKey, feetKey, LAYER } = await import('../node_modules/@matthxie/switchboard-city/render/depth.js');
+  const { toScreen } = await import('../node_modules/@matthxie/switchboard-city/engine/core/coords.js');
   const xray = createXray({ world: { objects: new Map(), grid: null } });
   const P = toScreen(3.5, 2.5);
   const tower = { key: sortKey(10, 0, LAYER.OBJECT, 0), sx: 0, sy: 0, sw: 32, sh: 100, dx: Math.round(P.sx) - 16, dy: Math.round(P.sy) - 60, img: { tag: 'tower' }, oid: 'tower', obj: { id: 'tower' } };
@@ -157,9 +157,9 @@ test('[vil.xray-silhouette] an occluded agent is drawn as a silhouette of its ow
 });
 
 // ---- ambient life ---------------------------------------------------------------------------------------------------------
-const { spawnTownsfolk, COUNT_BY_TIER, carriesLantern, VENDOR_SHARE } = await import('../node_modules/@sideshiftapp/village/worlds/agentville.fantasy/ambient/townsfolk.js');
-const { spawnCarts } = await import('../node_modules/@sideshiftapp/village/worlds/agentville.fantasy/ambient/cart.js');
-const { spawnCritters } = await import('../node_modules/@sideshiftapp/village/worlds/agentville.fantasy/ambient/critter.js');
+const { spawnTownsfolk, COUNT_BY_TIER, carriesLantern, VENDOR_SHARE } = await import('../node_modules/@matthxie/switchboard-city/worlds/agentville.fantasy/ambient/townsfolk.js');
+const { spawnCarts } = await import('../node_modules/@matthxie/switchboard-city/worlds/agentville.fantasy/ambient/cart.js');
+const { spawnCritters } = await import('../node_modules/@matthxie/switchboard-city/worlds/agentville.fantasy/ambient/critter.js');
 const rnd = (...k) => { let h = 2166136261; for (const c of k.join('|')) { h ^= c.charCodeAt(0); h = Math.imul(h, 16777619); } return (h >>> 0) / 4294967296; };
 
 function townWorld(tiers) {
@@ -180,14 +180,14 @@ test('[amb.townsfolk-walkers-by-tier] a settlement spawns 2 / 5 / 10 / 18 townsf
 test('[amb.night-lanterns-20pct] about 20% of townsfolk carry a lantern, lit only at night and outdoors, as a warm light pool', async () => {
   let n = 0; for (let i = 0; i < 4000; i++) if (carriesLantern(`folk:t${i % 40}:${i}`)) n++;
   assert.ok(n / 4000 > 0.17 && n / 4000 < 0.23, `share ${n / 4000}`);
-  const { default: beh } = await import('../node_modules/@sideshiftapp/village/worlds/agentville.fantasy/ambient/townsfolk.js');
+  const { default: beh } = await import('../node_modules/@matthxie/switchboard-city/worlds/agentville.fantasy/ambient/townsfolk.js');
   const mkA = (indoors) => ({ id: 'folk:x:1', kind: 'folk', x: 3.5, y: 3.5, lantern: true, state: 'dwell', dwell: 99, stop: 'sit', sched: { i: 0, n: 0 }, flags: indoors ? 8 : 1 });
   const world = { objects: new Map() };
   const ctx = night => ({ world, rand: () => 0.5, night, now: 0, slots: {}, nav: null, FLAGS: { VISIBLE: 1, INDOORS: 8 } });
   const a = mkA(false); beh.update(a, 0.05, ctx(true)); assert.deepEqual([...a.fx], ['lantern']);
   const d = mkA(false); beh.update(d, 0.05, ctx(false)); assert.equal(d.fx, undefined);
   // the lighting module turns the lantern fx into a small warm pool
-  const { createLighting } = await import('../node_modules/@sideshiftapp/village/render/lighting.js');
+  const { createLighting } = await import('../node_modules/@matthxie/switchboard-city/render/lighting.js');
   const L = createLighting({ world: { objects: new Map() }, createCanvas: () => ({ getContext: () => ({}) }) });
   const ls = L.lights(null, new Map([['f', { id: 'f', x: 3, y: 3, fx: ['lantern'] }]]));
   assert.equal(ls.length, 1); assert.equal(ls[0].kind, 'lantern'); assert.equal(ls[0].warm, 1);
@@ -227,7 +227,7 @@ test('[amb.pigeons-on-squares] pigeons spawn on the town square tiles', () => {
 });
 
 // ---- night ---------------------------------------------------------------------------------------------------------------
-const { createLighting, nightOf, veilColor, POOL_LIFT, GLOW_FROM } = await import('../node_modules/@sideshiftapp/village/render/lighting.js');
+const { createLighting, nightOf, veilColor, POOL_LIFT, GLOW_FROM } = await import('../node_modules/@matthxie/switchboard-city/render/lighting.js');
 function lightRig() {
   const log = [], gl = [];
   const mk = () => { const ctx = { globalCompositeOperation: 'source-over', fillStyle: '', clearRect() {}, fillRect() { log.push(this.globalCompositeOperation); }, createRadialGradient() { return { addColorStop() {} }; } }; return { getContext: () => ctx }; };

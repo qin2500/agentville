@@ -7,8 +7,8 @@ import fs from 'node:fs';
 import modsIndex from '../vite-mods-index.mjs';
 import villagePackage from '../vite-village.mjs';
 
-// GET /__fixtures/engine/<name>.json serves node_modules/@sideshiftapp/village/fixtures/engine/<name>.json (engine dev page: ?fixture=<name>).
-const FIX_DIR = fileURLToPath(new URL('../../node_modules/@sideshiftapp/village/fixtures/engine/', import.meta.url));
+// GET /__fixtures/engine/<name>.json serves node_modules/@matthxie/switchboard-city/fixtures/engine/<name>.json (engine dev page: ?fixture=<name>).
+const FIX_DIR = fileURLToPath(new URL('../../node_modules/@matthxie/switchboard-city/fixtures/engine/', import.meta.url));
 const fixtures = {
   name: 'engine-fixtures',
   configureServer(server) {

@@ -10,7 +10,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const PKG = 'node_modules/@sideshiftapp/village';   // the village engine package (its worlds, fixtures and engine files)
+const PKG = 'node_modules/@matthxie/switchboard-city';   // the village engine package (its worlds, fixtures and engine files)
 const FIXTURES = path.join(REPO, PKG, 'fixtures', 'engine');
 const TEMPLATE = '_template';
 const TEMPLATE_ID = 'example.template', TEMPLATE_NAME = 'Example Template';
@@ -120,7 +120,7 @@ const lintSummary = lint => { const c = {}; for (const l of lint) c[l.kind || 'o
 /** Runs every invariant for one mod. Returns { id, ok, problems: string[], fixtures: [{ name, sig, lint }] }. Never throws for a mod fault. */
 export async function checkMod(id, { fixtures = fixtureNames() } = {}) {
   const problems = [], report = { id, ok: false, problems, fixtures: [] };
-  // a world that ships with @sideshiftapp/village is checked in the package's worlds/ folder
+  // a world that ships with @matthxie/switchboard-city is checked in the package's worlds/ folder
   const dirRel = id === TEMPLATE ? `mods/${TEMPLATE}` : !exists(`mods/${id}`) && exists(`${PKG}/worlds/${id}`) ? `${PKG}/worlds/${id}` : `mods/${id}`;
   try {
     if (!exists(dirRel)) throw new Error(`no mod "${id}": there is no ${dirRel}/ folder`);

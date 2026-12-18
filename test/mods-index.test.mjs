@@ -27,7 +27,7 @@ test('generator output for the real repo is valid, deterministic and ordered', a
   writeModsIndex(REPO);
   assert.equal(readFileSync(file, 'utf8'), text);
   const mods = (await import('../mods/index.js')).default;
-  // the bundled worlds ship with @sideshiftapp/village; mods/index.js lists only this app's own mods/<id>/ folders
+  // the bundled worlds ship with @matthxie/switchboard-city; mods/index.js lists only this app's own mods/<id>/ folders
   assert.equal(mods.length, dirs.length);
 });
 

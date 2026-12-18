@@ -1,2 +1,2 @@
-// deprecated: import from @sideshiftapp/village
-export { makeView, toView, viewFromFixture, copyAgentFields, AGENT_FIELDS } from '@sideshiftapp/village/contract';
+// deprecated: import from @matthxie/switchboard-city
+export { makeView, toView, viewFromFixture, copyAgentFields, AGENT_FIELDS } from '@matthxie/switchboard-city/contract';

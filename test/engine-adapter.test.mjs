@@ -4,19 +4,19 @@ import './support/ensure-mods-index.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 const { planSettlement } = await import('../web/src/city-plan.js');
-const { footprintFor } = await import('../node_modules/@sideshiftapp/village/engine/world/footprints.js');
-const { stampPlan } = await import('../node_modules/@sideshiftapp/village/engine/world/plan-adapter.js');
-const { assignLots } = await import('../node_modules/@sideshiftapp/village/engine/world/lots.js');
-const { scatterWild } = await import('../node_modules/@sideshiftapp/village/engine/world/scatter.js');
-const { TERRAIN_TABLE } = await import('../node_modules/@sideshiftapp/village/worlds/agentville.fantasy/terrain.js');
-const { OBJECT_TYPES } = await import('../node_modules/@sideshiftapp/village/worlds/agentville.fantasy/objects.js');
+const { footprintFor } = await import('../node_modules/@matthxie/switchboard-city/engine/world/footprints.js');
+const { stampPlan } = await import('../node_modules/@matthxie/switchboard-city/engine/world/plan-adapter.js');
+const { assignLots } = await import('../node_modules/@matthxie/switchboard-city/engine/world/lots.js');
+const { scatterWild } = await import('../node_modules/@matthxie/switchboard-city/engine/world/scatter.js');
+const { TERRAIN_TABLE } = await import('../node_modules/@matthxie/switchboard-city/worlds/agentville.fantasy/terrain.js');
+const { OBJECT_TYPES } = await import('../node_modules/@matthxie/switchboard-city/worlds/agentville.fantasy/objects.js');
 // build.js is the lead's and may not be on the MOD0 seams yet (it still imports grid.js costOf): load it lazily, skip when it fails.
-const { buildWorld } = await import('../node_modules/@sideshiftapp/village/engine/world/build.js').catch(() => ({ buildWorld: null }));
-const { makeView } = await import('../node_modules/@sideshiftapp/village/contract/snapshot.js');
-const { toWorldInput } = await import('../node_modules/@sideshiftapp/village/engine/mod/input.js');
-const { resolveMod } = await import('../node_modules/@sideshiftapp/village/engine/mod/registry.js');
-const G = await import('../node_modules/@sideshiftapp/village/engine/core/grid.js');
-const O = await import('../node_modules/@sideshiftapp/village/engine/core/objects.js');
+const { buildWorld } = await import('../node_modules/@matthxie/switchboard-city/engine/world/build.js').catch(() => ({ buildWorld: null }));
+const { makeView } = await import('../node_modules/@matthxie/switchboard-city/contract/snapshot.js');
+const { toWorldInput } = await import('../node_modules/@matthxie/switchboard-city/engine/mod/input.js');
+const { resolveMod } = await import('../node_modules/@matthxie/switchboard-city/engine/mod/registry.js');
+const G = await import('../node_modules/@matthxie/switchboard-city/engine/core/grid.js');
+const O = await import('../node_modules/@matthxie/switchboard-city/engine/core/objects.js');
 
 const HOLD_MS = 432e5;
 const MOD = { id: 'agentville.fantasy', terrain: TERRAIN_TABLE, objects: OBJECT_TYPES, rules: { holdMs: HOLD_MS } };
@@ -251,7 +251,7 @@ test('stampPlan reads terrain tags and building heights from the mod', () => {
   assert.throws(() => stampPlan(new FakeGrid({ ox: 0, oy: 0, w: 5, h: 5 }), new FakeStore(), plan, org, { name: 'x', index: 0, tier: 1 }), /ctx\.mod/);
 });
 test('scatterWild: the curve comes from the mod scatter hook; no hook, no scatter', { skip: !REAL && 'needs the real grid' }, async () => {
-  const { scatter } = await import('../node_modules/@sideshiftapp/village/worlds/agentville.fantasy/scatter.js');
+  const { scatter } = await import('../node_modules/@matthxie/switchboard-city/worlds/agentville.fantasy/scatter.js');
   const mod = { id: 'toy', objects: OBJECT_TYPES, terrain: TERRAIN_TABLE, hooks: { scatter } };
   const grass = TERRAIN_TABLE.classes.find(c => c.name === 'grass').code;
   const run = m => {

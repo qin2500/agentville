@@ -5,7 +5,7 @@
 // Classic-only probes are replaced: depthCheck()/flagCheck() are covered by invariants 4-6
 // (test/engine-inv4, test/engine-depth, test/engine-art), so those tests are skipped with a pointer.
 import { test, expect, startDocked } from './fixtures.mjs'
-import { cssToWorld } from '../node_modules/@sideshiftapp/village/render/camera.js'
+import { cssToWorld } from '../node_modules/@matthxie/switchboard-city/render/camera.js'
 import { SHOTS, claudeId, clearOverrides, nextPort, prepareBigHome, startServer, tmpDir, row } from './helpers.mjs'
 import { ENGINE, eng, dbg, engineReady, layoutReady, zoomTo, enginePoint, boundsRect, pos, blocks, checkEnginePlacement } from './engine-helpers.mjs'
 

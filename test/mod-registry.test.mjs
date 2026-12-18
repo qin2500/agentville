@@ -2,8 +2,8 @@ import './support/ensure-mods-index.mjs';
 // village-mods.md §3.2-§3.4 and §6.1 items 1 and 8 (registry, chain, hooks, ctx rng). Written from the spec.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-const { resolveMod, modCtx, listMods, DEFAULT_MOD, checkPersistOwner, lintTop, mergeModData } = await import('../node_modules/@sideshiftapp/village/engine/mod/registry.js');
-const { API_VERSION, MOD0_HOOKS, MOD_CODE_MAX } = await import('../node_modules/@sideshiftapp/village/engine/mod/api.js');
+const { resolveMod, modCtx, listMods, DEFAULT_MOD, checkPersistOwner, lintTop, mergeModData } = await import('../node_modules/@matthxie/switchboard-city/engine/mod/registry.js');
+const { API_VERSION, MOD0_HOOKS, MOD_CODE_MAX } = await import('../node_modules/@matthxie/switchboard-city/engine/mod/api.js');
 const { listFiles, ROOT } = await import('./mod-support/views.mjs');
 import fs from 'node:fs';
 import path from 'node:path';
@@ -146,7 +146,7 @@ test('listMods lists both bundled mods', () => {
 });
 
 test('§6.1.8 no Math.random anywhere under the package engine, its worlds or mods/**', () => {
-  const files = [...listFiles(path.join(ROOT, 'node_modules/@sideshiftapp/village/engine')), ...listFiles(path.join(ROOT, 'node_modules/@sideshiftapp/village/worlds')), ...listFiles(path.join(ROOT, 'mods'))].filter(f => !f.split(path.sep).includes('test'));
+  const files = [...listFiles(path.join(ROOT, 'node_modules/@matthxie/switchboard-city/engine')), ...listFiles(path.join(ROOT, 'node_modules/@matthxie/switchboard-city/worlds')), ...listFiles(path.join(ROOT, 'mods'))].filter(f => !f.split(path.sep).includes('test'));
   assert.ok(files.length > 5);
   for (const f of files) {
     const src = fs.readFileSync(f, 'utf8').replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/.*$/gm, '$1');

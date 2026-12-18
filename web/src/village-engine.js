@@ -1,8 +1,8 @@
-// The village engine (?engine=2, the default) runs from the shared package @sideshiftapp/village. This file is the
+// The village engine (?engine=2, the default) runs from the shared package @matthxie/switchboard-city. This file is the
 // Agentville host: it maps the app state S, the page's DOM, Settings and the PR panel event onto
 // createVillage(host, options), and keeps the createEngine(app) object main.js and peek.js use.
-import { createVillage, isActive, toView } from '@sideshiftapp/village';
-import { devParams } from '@sideshiftapp/village/render';
+import { createVillage, isActive, toView } from '@matthxie/switchboard-city';
+import { devParams } from '@matthxie/switchboard-city/render';
 import { store, icon } from './ui.js';
 import { pickWorld, WORLD_KEY } from './worlds.js';
 import { listWorlds } from './village-worlds.js';

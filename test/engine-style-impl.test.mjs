@@ -1,11 +1,11 @@
 // M6 P3: projectStyle, validateStyle, neighbour rule, styleKeyFor, fantasy ground.renderTile. Written from design 5.4 / invariant 7.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { projectStyle, validateStyle, applyNeighbourRule, axisRng, roofChoices, muteNearReserved } from '../node_modules/@sideshiftapp/village/worlds/agentville.fantasy/style.js';
-import { AXIS_SALT, TIER_PAVING, PATTERNS } from '../node_modules/@sideshiftapp/village/worlds/agentville.fantasy/style-rules.js';
-import { tilePixels, renderTile } from '../node_modules/@sideshiftapp/village/worlds/agentville.fantasy/ground.js';
-import { styleKeyFor } from '../node_modules/@sideshiftapp/village/render/art/style-key.js';
-import { distinctPicks } from '../node_modules/@sideshiftapp/village/render/accent.js';
+import { projectStyle, validateStyle, applyNeighbourRule, axisRng, roofChoices, muteNearReserved } from '../node_modules/@matthxie/switchboard-city/worlds/agentville.fantasy/style.js';
+import { AXIS_SALT, TIER_PAVING, PATTERNS } from '../node_modules/@matthxie/switchboard-city/worlds/agentville.fantasy/style-rules.js';
+import { tilePixels, renderTile } from '../node_modules/@matthxie/switchboard-city/worlds/agentville.fantasy/ground.js';
+import { styleKeyFor } from '../node_modules/@matthxie/switchboard-city/render/art/style-key.js';
+import { distinctPicks } from '../node_modules/@matthxie/switchboard-city/render/accent.js';
 import { styleFor } from '../web/src/styles-pool.js';
 
 test('invariant 7: seeds 0..9999 give a valid style (every tier), reserved hues hold', () => {

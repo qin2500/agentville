@@ -2,7 +2,7 @@ import './support/ensure-mods-index.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 const { pickWorld, loadWorlds, worldPickerHtml, applyWorld, engineActive, classicToggleHtml, applyEngine, ENGINE_KEY, DEFAULT_WORLD, WORLD_KEY } = await import('../web/src/worlds.js');
-const { listMods } = await import('../node_modules/@sideshiftapp/village/engine/mod/registry.js');
+const { listMods } = await import('../node_modules/@matthxie/switchboard-city/engine/mod/registry.js');
 
 const IDS = ['agentville.base', 'agentville.fantasy'];
 const mem = (init = {}) => { const m = new Map(Object.entries(init)); return { get: (k, d) => (m.has(k) ? JSON.parse(m.get(k)) : d), set: (k, v) => m.set(k, JSON.stringify(v)), raw: m }; };

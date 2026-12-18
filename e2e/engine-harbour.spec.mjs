@@ -1,5 +1,5 @@
 // Engine v2 M5 harbour, headless. Spec: docs/village-engine-v2.md 4.4 and 7.2 (Harbour). Expected to fail until M5 integration.
-// The engine reads frozen fixtures (node_modules/@sideshiftapp/village/fixtures/engine/<name>.json) from the art-pass vite server, so this spec starts its
+// The engine reads frozen fixtures (node_modules/@matthxie/switchboard-city/fixtures/engine/<name>.json) from the art-pass vite server, so this spec starts its
 // own on a private port (never a visible window; the playwright webServer is not used for these pages).
 // Query: ?mock&engine=2&debug&night=N&fixture=<name>&t=<s>&dockdemo=1&total=0 (total=0: the lifetime floor off, so the tier is the load's).
 import { test, expect } from '@playwright/test'

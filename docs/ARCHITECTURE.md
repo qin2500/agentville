@@ -18,7 +18,7 @@ How the pieces fit, for contributors. The [README](../README.md) describes what 
                        GET /api/agents (cached ~2 s)  ·  /api/models  ·  /api/spend  ·  …
                                      │
                                      ▼  web/src (vanilla JS, Canvas 2D, built by Vite)
-           village (@sideshiftapp/village via village-engine.js; classic: village.js, world.js, iso.js)  ·  panel (panel.js, table.js, models.js)
+           village (@matthxie/switchboard-city via village-engine.js; classic: village.js, world.js, iso.js)  ·  panel (panel.js, table.js, models.js)
 ```
 
 The page polls `/api/agents` every 2 s while visible and every 15 s when the tab is hidden.
@@ -131,8 +131,8 @@ every Claude transcript once to find spawn edges; after that only appended bytes
 
 ## The village
 
-The default village is the engine from the shared package `@sideshiftapp/village`
-([SideShiftApp/village](https://github.com/SideShiftApp/village)): `web/src/village-engine.js` calls
+The default village is the engine from the shared package `@matthxie/switchboard-city`
+([matthxie/switchboard-city](https://github.com/matthxie/switchboard-city)): `web/src/village-engine.js` calls
 `createVillage(host, options)` with the app state, the page elements, Settings and the PR panel event, and
 `web/src/village-worlds.js` adds the worlds in `mods/<id>/` to the package registry. The classic village (Settings →
 Advanced) stays in this repo: `web/src/world.js` lays out the town, `web/src/quiet.js` decides which projects show, and

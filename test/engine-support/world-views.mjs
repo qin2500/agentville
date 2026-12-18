@@ -2,10 +2,10 @@
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
-import { makeView, viewFromFixture } from '../../node_modules/@sideshiftapp/village/contract/snapshot.js';
+import { makeView, viewFromFixture } from '../../node_modules/@matthxie/switchboard-city/contract/snapshot.js';
 
 export const NOW = Date.UTC(2026, 10, 13, 12, 0, 0);
-const FIX_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'node_modules', '@sideshiftapp', 'village', 'fixtures', 'engine');
+const FIX_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'node_modules', '@matthxie', 'switchboard-city', 'fixtures', 'engine');
 export const fixturePath = name => path.join(FIX_DIR, name);
 export function loadFixture(name) {
   const p = fixturePath(name);

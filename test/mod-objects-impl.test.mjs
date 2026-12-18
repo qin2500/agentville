@@ -5,13 +5,13 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 const { planSettlement } = await import('../web/src/city-plan.js');
-const { footprintFor } = await import('../node_modules/@sideshiftapp/village/engine/world/footprints.js');
-const { stampPlan } = await import('../node_modules/@sideshiftapp/village/engine/world/plan-adapter.js');
-const { TERRAIN_TABLE } = await import('../node_modules/@sideshiftapp/village/worlds/agentville.fantasy/terrain.js');
-const { OBJECT_TYPES } = await import('../node_modules/@sideshiftapp/village/worlds/agentville.fantasy/objects.js');
-const { resolveMod, listMods } = await import('../node_modules/@sideshiftapp/village/engine/mod/registry.js');
-const G = await import('../node_modules/@sideshiftapp/village/engine/core/grid.js');
-const O = await import('../node_modules/@sideshiftapp/village/engine/core/objects.js');
+const { footprintFor } = await import('../node_modules/@matthxie/switchboard-city/engine/world/footprints.js');
+const { stampPlan } = await import('../node_modules/@matthxie/switchboard-city/engine/world/plan-adapter.js');
+const { TERRAIN_TABLE } = await import('../node_modules/@matthxie/switchboard-city/worlds/agentville.fantasy/terrain.js');
+const { OBJECT_TYPES } = await import('../node_modules/@matthxie/switchboard-city/worlds/agentville.fantasy/objects.js');
+const { resolveMod, listMods } = await import('../node_modules/@matthxie/switchboard-city/engine/mod/registry.js');
+const G = await import('../node_modules/@matthxie/switchboard-city/engine/core/grid.js');
+const O = await import('../node_modules/@matthxie/switchboard-city/engine/core/objects.js');
 
 const functionsIn = (v, path = 'objects', out = []) => {
   if (typeof v === 'function') out.push(path);

@@ -95,7 +95,7 @@ draws, 0..63) and `propVariants` (how each prop, such as a market stall, draws, 
 and must be deterministic from the plan, and `lotVariants` must be prefix-stable so a standing house never repaints when a
 plan grows. `freeLot` draws an empty lot as a green. In `rules`, `compact: false` opts out of the engine's size-to-fit
 (compaction and shrink); the default keeps each city sized to the homes it needs. Signatures are in
-`engine/mod/api.js` in the package `@sideshiftapp/village` (`node_modules/@sideshiftapp/village/`).
+`engine/mod/api.js` in the package `@matthxie/switchboard-city` (`node_modules/@matthxie/switchboard-city/`).
 
 ```js
 // A per-project accent from a list; only `accent` is read by the engine.

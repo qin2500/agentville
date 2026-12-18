@@ -1,7 +1,7 @@
 # Make your own world
 
 A world is a mod: a folder `mods/<your-id>/` that decides what your village looks like and how it grows. The engine
-(the package `@sideshiftapp/village`, [SideShiftApp/village](https://github.com/SideShiftApp/village)) keeps the grid,
+(the package `@matthxie/switchboard-city`, [matthxie/switchboard-city](https://github.com/matthxie/switchboard-city)) keeps the grid,
 walking, drawing, the camera and your saved layout. You keep everything that makes the world yours.
 This takes about 30 minutes for a first change.
 
@@ -37,7 +37,7 @@ You need Node 22.13 or newer and a clone of the repo with `npm install` done.
    world you extend and is the easiest way to see a result.
 7. **Open a pull request.** Touch only `mods/example.autumn/**` plus your own `.github/CODEOWNERS` line. `mods/index.js` is generated and gitignored; never commit it. If you
    need something the API does not offer, open an issue; engine changes go to
-   [SideShiftApp/village](https://github.com/SideShiftApp/village) and are reviewed by its maintainers.
+   [matthxie/switchboard-city](https://github.com/matthxie/switchboard-city) and are reviewed by its maintainers.
 
 ## What `check` does
 
@@ -70,7 +70,7 @@ or through `agentville.fantasy`, and the base defines `layout`, so `layout` alwa
 | `scatter(tile, draw, ctx)` | Wild decoration, per unbuilt tile whose terrain class has `grows` | optional. Returns `{ terrain?, model?, variant? }` or `null`. `draw(k)` is a seeded number in [0, 1). Ask `ctx.api.has('scatter.at')`. |
 
 The typedefs for all of these (`LayoutInput`, `LayoutResult`, `ScatterTile`, `VenueDef`, ...) are in
-the package's `engine/mod/api.js` (`node_modules/@sideshiftapp/village/engine/mod/api.js`). `MOD1_HOOKS` lists the hook
+the package's `engine/mod/api.js` (`node_modules/@matthxie/switchboard-city/engine/mod/api.js`). `MOD1_HOOKS` lists the hook
 names.
 
 ### Data keys
