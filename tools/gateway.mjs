@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // The gateway mailbox, for local agents (server/gateway-mail.mjs). No dependencies.
 // Messages from outside arrive in the mailbox; anything you send or reply waits for the owner's approval.
+// Write what you send as the owner would. Don't say the owner approved it or that an agent sent it: the server refuses that.
 //   gateway.mjs inbox [--all]                                   unread messages (all with --all)
 //   gateway.mjs read <key>                                      one message, in full
 //   gateway.mjs send "<to>" "<message>" [--subject "<s>"] [--fyi]
