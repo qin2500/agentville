@@ -90,6 +90,11 @@ test.describe('reusing a running server', () => {
     { const w = await widths(); expect(w.panel).toBeLessThan(540) }
     // A click on the resize edge without moving doesn't change the width.
     { const g = await page.locator('.browser-grip').boundingBox(); await page.mouse.click(g.x + 2, g.y + 200); const w = await widths(); expect(w.panel).toBeLessThan(540) }
+    // Expand covers the whole window; pressing it again goes back to the side panel.
+    await page.locator('#browser-panel [data-expand]').click()
+    { const w = await widths(); expect(w.panel).toBeGreaterThan(w.win - 10) }
+    await page.locator('#browser-panel [data-expand]').click()
+    { const w = await widths(); expect(w.panel).toBeLessThan(540) }
     // An agent's live view is a canvas the size of the agent's frames (here larger than the window): it must not widen the panel.
     await page.evaluate(() => { const c = document.querySelector('#browser-panel canvas'); c.hidden = false; c.width = 2400; c.height = 1500 })
     { const w = await widths(); expect(w.panel).toBeLessThan(540); expect(w.main).toBeGreaterThan(w.win - w.panel - 20) }

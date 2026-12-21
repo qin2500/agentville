@@ -22,6 +22,7 @@ export function createBrowserPanel({ fetchFn = fetch, toast } = {}) {
     <div class="browser-grip" role="separator" aria-label="Resize browser" aria-orientation="vertical" tabindex="0"></div>
     <div class="browser-head">
       <div class="browser-tabs"></div>
+      <button class="iconbtn" data-expand title="Expand over the village" aria-label="Expand browser" aria-pressed="false">⤢</button>
       <button class="iconbtn" title="Collapse browser" aria-label="Collapse browser">—</button>
       <button class="iconbtn" title="Close browser" aria-label="Close browser">×</button>
     </div>
@@ -35,7 +36,8 @@ export function createBrowserPanel({ fetchFn = fetch, toast } = {}) {
       <input aria-label="Address" spellcheck="false" autocomplete="off">
       <button type="button" class="iconbtn" title="Open in default browser" aria-label="Open in default browser">↗</button>
     </form>
-    <div class="browser-content"><span role="status"></span><canvas tabindex="0" aria-label="Live browser"></canvas></div>`;
+    <div class="browser-content"><span role="status"></span><canvas tabindex="0" aria-label="Live browser"></canvas></div>
+    <div class="browser-info" hidden></div>`;
   document.getElementById('app').append(panel);
   const find = selector => panel.querySelector(selector);
   const grip = find('.browser-grip');
@@ -121,7 +123,7 @@ export function createBrowserPanel({ fetchFn = fetch, toast } = {}) {
       address.readOnly = !tab.view;
       find('.browser-nav').hidden = !tab.view;
       if (tab.view) tab.view.focus();
-      else live = watch(tab, { canvas, content, status, control, address, nav: find('.browser-nav'), render });
+      else live = watch(tab, { canvas, content, status, control, address, nav: find('.browser-nav'), info: find('.browser-info'), render });
     }
     render();
   }
@@ -140,7 +142,19 @@ export function createBrowserPanel({ fetchFn = fetch, toast } = {}) {
     else render();
   };
   button.onclick = () => show(panel.hidden ? active : null);
-  const [collapse, close] = panel.querySelectorAll('.browser-head > button');
+  const [, collapse, close] = panel.querySelectorAll('.browser-head > button');
+  // Expanded: the panel covers the whole window (the village keeps running underneath), so an agent's desktop-size page
+  // shows at close to full size instead of shrunk into the side panel.
+  const expand = find('[data-expand]');
+  function setExpanded(on) {
+    panel.classList.toggle('expanded', on);
+    expand.setAttribute('aria-pressed', on);
+    expand.textContent = on ? '⤡' : '⤢';
+    expand.title = on ? 'Back to the side' : 'Expand over the village';
+    try { localStorage.setItem('va.browser.expanded', on ? '1' : ''); } catch {}
+  }
+  try { setExpanded(localStorage.getItem('va.browser.expanded') === '1'); } catch {}
+  expand.onclick = () => setExpanded(!panel.classList.contains('expanded'));
   collapse.onclick = () => show(null);
   close.onclick = () => {
     for (const tab of tabs.filter(t => t.view)) remove(tab);
@@ -219,10 +233,21 @@ export function createBrowserPanel({ fetchFn = fetch, toast } = {}) {
   return { update, open };
 }
 
-function watch(tab, { canvas, content, status, control, address, nav, render }) {
+function watch(tab, { canvas, content, status, control, address, nav, info, render }) {
   const query = new URLSearchParams({ browser: tab.browser, target: tab.targetId });
   const socket = new WebSocket(`ws://${location.host}/api/browsers/live?${query}`);
-  let controlling = false, decoding = false, stopped = false, meta;
+  let controlling = false, decoding = false, stopped = false, meta, lastFrame = 0;
+  // Chrome only sends a new picture when the agent's page changes, so a still page is a still picture: say how old it is.
+  const ago = s => s < 5 ? 'just now' : s < 60 ? `${s} s ago` : s < 3600 ? `${Math.floor(s / 60)} min ago` : `${Math.floor(s / 3600)} h ago`;
+  function describe() {
+    if (!meta || !lastFrame) return;
+    const shown = canvas.getBoundingClientRect().width;
+    const scale = meta.deviceWidth ? shown / meta.deviceWidth : 1;
+    info.hidden = false;
+    info.textContent = `Live view of the agent's browser (${Math.round(meta.deviceWidth)}×${Math.round(meta.deviceHeight)}) · last change ${ago(Math.floor((Date.now() - lastFrame) / 1000))}`
+      + (scale < 0.75 && !document.getElementById('browser-panel').classList.contains('expanded') ? ` · shown at ${Math.round(scale * 100)}%, ⤢ to expand` : '');
+  }
+  const ticker = setInterval(describe, 1000);
   const events = new AbortController();
   function send(message) {
     if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message));
@@ -259,6 +284,8 @@ function watch(tab, { canvas, content, status, control, address, nav, render }) 
     stopped = true;
     events.abort();
     observer.disconnect();
+    clearInterval(ticker);
+    info.hidden = true;
     control.disabled = true;
     if (controlling) setControl(false);
     socket.close();
@@ -292,6 +319,8 @@ function watch(tab, { canvas, content, status, control, address, nav, render }) 
       canvas.getContext('2d').drawImage(bitmap, 0, 0);
       canvas.hidden = control.disabled = false;
       status.textContent = '';
+      lastFrame = Date.now();
+      describe();
     } catch {
       if (!stopped) status.textContent = 'Could not display frame.';
     } finally {

@@ -12,7 +12,8 @@ body.village-only #browser-panel { display: none !important; }
 .browser-head, .browser-tabs, .browser-tabs > div, .browser-tools, .browser-nav { display: flex; align-items: center; gap: 4px; }
 .browser-head, .browser-tools { padding: 6px 8px; border-bottom: 1px solid var(--line); }
 .browser-head { background: var(--surface-2); }
-.browser-tabs { flex: 1; overflow-x: auto; scrollbar-width: thin; }
+.browser-tabs { flex: 1; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+.browser-tabs::-webkit-scrollbar { display: none; }
 .browser-tabs > div { flex: none; gap: 0; border-radius: var(--radius); }
 .browser-tabs > div:has([aria-pressed=true]) { background: var(--surface-3); }
 .browser-tabs .ghost { max-width: 200px; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
@@ -28,5 +29,9 @@ body.village-only #browser-panel { display: none !important; }
 .browser-content canvas { display: block; }
 .browser-content canvas.controlling { touch-action: none; outline: 2px solid var(--notice); outline-offset: -2px; }
 .browser-content [role=status] { position: absolute; color: var(--text-muted); overflow-wrap: anywhere; pointer-events: none; }
+/* Expanded: over the whole window below the top bar; the village keeps its layout underneath. */
+#browser-panel.expanded { left: 0; width: auto; border-left: 0; z-index: 18; }
+#browser-panel.expanded .browser-grip { display: none; }
+.browser-info { padding: 4px 10px; font-size: 11px; color: var(--text-muted); border-top: 1px solid var(--line); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 /* The display rules above would otherwise beat the hidden attribute (collapsed panel, background tabs, the nav row). */
 #browser-panel[hidden], #browser-panel [hidden] { display: none !important; }
