@@ -14,6 +14,7 @@ import { createUpdate } from './update.js';
 import { mountProvidersSettings } from './providers-settings.js';
 import { mountVpnSettings } from './vpn-settings.js';
 import { mountGatewaySettings } from './gateway-settings.js';
+import { createBrowserPanel } from './browser-panel.js';
 import { createGatewayPopup } from './gateway-popup.js';
 import { createLaunch } from './launch.js';
 import { createBroadcast } from './broadcast.js';
@@ -337,6 +338,9 @@ function reloadWhenIdle() {
   };
   reloadTimer = setTimeout(tick, 2_000);
 }
+const browserPanel = createBrowserPanel({ toast });
+window.vaBrowser = { open: browserPanel.open };
+
 function ingest(data) {
   if (PAGE_BUILD && data.build && data.build !== PAGE_BUILD) reloadWhenIdle();
   const prevStalled = S.data ? visibleCount(S.data, 'stalled') : null;
@@ -359,6 +363,7 @@ function ingest(data) {
   notifyPrompts(prevStalled != null);
   notifyChanges();
   try { gatewayPopup().update(data.gateway || null, data.gateway?.agents || []); } catch (e) { console.warn('gateway pop-up', e); }
+  try { browserPanel.update(data); } catch (e) { console.warn('browser panel', e); }
   const stalled = visibleCount(data, 'stalled');
   if (prevStalled != null && stalled !== prevStalled) {
     $('live').textContent = `Stalled: ${stalled}`;
