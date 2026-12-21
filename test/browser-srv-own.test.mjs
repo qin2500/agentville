@@ -150,7 +150,7 @@ test('relay: screencast at the page size, frames acked after sending, input only
     p.ws.send(JSON.stringify({ type: 'size', width: 801.6, height: 50 }))
     await target.until(() => target.got.some((m) => m.method === 'Page.startScreencast'))
     assert.equal(target.got[0].method, 'Page.enable')
-    assert.deepEqual(target.got.find((m) => m.method === 'Page.startScreencast').params, { format: 'jpeg', quality: 60, maxWidth: 802, maxHeight: 100, everyNthFrame: 1 })
+    assert.deepEqual(target.got.find((m) => m.method === 'Page.startScreencast').params, { format: 'jpeg', quality: 80, maxWidth: 802, maxHeight: 100, everyNthFrame: 1 })
     await p.until(() => p.msgs.some((m) => m.type === 'nav' && m.title === 'Cart'))
     assert.deepEqual(p.msgs[0], { type: 'nav', url: 'http://localhost:3000/', title: 'Shop' })
 

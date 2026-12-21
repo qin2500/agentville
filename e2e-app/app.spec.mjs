@@ -75,6 +75,19 @@ test.describe('reusing a running server', () => {
     await page.locator('#ext-test').click()
     await expect.poll(tabs).toEqual({ text: '🌐 2', views: 2, shown: 1, open: true })
     expect(await app.evaluate(() => globalThis.opened)).toEqual([])
+    // The panel takes its own width (default 520 px) and the village keeps the rest, in both the Team and the village views.
+    const widths = () => page.evaluate(() => ({ panel: Math.round(document.getElementById('browser-panel').getBoundingClientRect().width),
+      main: Math.round(document.querySelector('.main').getBoundingClientRect().width), win: innerWidth }))
+    for (const view of ['#view-team', '#view-tree']) {
+      if (await page.locator(view).count()) await page.locator(view).click()
+      const w = await widths()
+      expect(w.panel).toBeGreaterThan(500); expect(w.panel).toBeLessThan(540)
+      expect(w.main).toBeGreaterThan(w.win - w.panel - 20)
+    }
+    // An agent's live view is a canvas the size of the agent's frames (here larger than the window): it must not widen the panel.
+    await page.evaluate(() => { const c = document.querySelector('#browser-panel canvas'); c.hidden = false; c.width = 2400; c.height = 1500 })
+    { const w = await widths(); expect(w.panel).toBeLessThan(540); expect(w.main).toBeGreaterThan(w.win - w.panel - 20) }
+    await page.evaluate(() => { document.querySelector('#browser-panel canvas').hidden = true })
     // Still one app window (the panel tabs are webviews inside it).
     expect(await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().length)).toBe(1)
     // "Open in default browser" (the va-external feature) still goes to the default browser.

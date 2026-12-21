@@ -514,17 +514,22 @@ export function createTermView(app, { termName, terminal, onClose, onFocus = () 
   }
 
   // ---------- links, clipboard, find ----------
-  /** Cmd-click (Ctrl-click) opens a link outside the app; the desktop app sends window.open to the browser. */
+  /**
+   * A double-click (or Cmd/Ctrl-click) on a link opens it in Agentville's browser panel (browser-panel.js); without
+   * the panel (not in the desktop app) window.open sends it to the default browser. A single plain click does nothing,
+   * so selecting text still works.
+   */
   function openLink(e, uri) {
-    if (!(MAC ? e?.metaKey : e?.ctrlKey)) return;
+    if (!(MAC ? e?.metaKey : e?.ctrlKey) && !(e?.detail >= 2)) return;
     let u;
     try { u = new URL(uri); } catch { return; }
     if (u.protocol !== 'http:' && u.protocol !== 'https:') return;
     e.preventDefault?.();
+    if (window.vaBrowser?.open(u.href, { from: 'terminal' })) return;
     window.open(u.href, '_blank', 'noopener,noreferrer');
   }
   const linkHint = get => ({
-    hover: (_e, uri) => { const c = get(); if (c) c.host.title = `${MOD}-click to open ${uri}`; },
+    hover: (_e, uri) => { const c = get(); if (c) c.host.title = `Double-click or ${MOD}-click to open ${uri}`; },
     leave: () => { const c = get(); if (c) c.host.title = ''; },
   });
 
@@ -599,7 +604,7 @@ export function createTermView(app, { termName, terminal, onClose, onFocus = () 
       fontFamily: token('--mono') || 'ui-monospace, Menlo, monospace', fontSize: 13, lineHeight: 1.15,
       theme: theme(), cursorBlink: true, cursorInactiveStyle: 'outline', scrollback: 5000,
       cols: size.cols, rows: size.rows, allowProposedApi: true, macOptionClickForcesSelection: true,
-      // OSC 8 hyperlinks (Claude Code prints them): the same Cmd-click rule as plain URLs.
+      // OSC 8 hyperlinks (Claude Code prints them): the same double-click / Cmd-click rule as plain URLs.
       linkHandler: { activate: openLink, ...hint },
     });
     const fit = new FitAddon();

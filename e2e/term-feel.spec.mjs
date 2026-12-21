@@ -347,7 +347,7 @@ test('copy a selection, paste (bracketed), find, clear the view and the jump to 
   await expect(screen(page)).toContainText('echo: still here')
 })
 
-test('links: Cmd-click opens them outside the app; a plain click does not', async ({ page }) => {
+test('links: a double-click or Cmd-click opens them (in the browser panel, or outside without it); a plain click does not', async ({ page }) => {
   await page.addInitScript(() => { window.__opened = []; window.open = (...a) => { window.__opened.push(a); return null } })
   await page.reload()
   await expect(page.locator('#conn')).toHaveText(/Live/)
@@ -364,7 +364,11 @@ test('links: Cmd-click opens them outside the app; a plain click does not', asyn
   await page.keyboard.down(process.platform === 'darwin' ? 'Meta' : 'Control')
   await page.mouse.click(at.x + 2, at.y)
   await page.keyboard.up(process.platform === 'darwin' ? 'Meta' : 'Control')
-  await expect.poll(() => page.evaluate(() => window.__opened)).toEqual([['https://example.com/docs?x=1', '_blank', 'noopener,noreferrer']])
+  // Outside the desktop app the panel has no <webview>, so it hands the link to the default browser (va-external).
+  await expect.poll(() => page.evaluate(() => window.__opened)).toEqual([['https://example.com/docs?x=1', '_blank', 'va-external']])
+  await page.mouse.dblclick(at.x + 4, at.y)
+  await expect.poll(() => page.evaluate(() => window.__opened.length)).toBe(2)
+  expect(await page.evaluate(() => window.__opened[1])).toEqual(['https://example.com/docs?x=1', '_blank', 'va-external'])
 })
 
 test('the WebGL renderer (when the page has WebGL) draws the same terminal and takes keys', async ({ page }) => {

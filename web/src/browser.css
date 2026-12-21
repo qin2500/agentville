@@ -1,10 +1,12 @@
-.app:has(> #browser-panel:not([hidden])) { grid-template-columns: minmax(0, 1fr) auto; }
-.app:has(> #browser-panel:not([hidden])) > :is(.top, .nudge) { grid-column: 1 / -1; }
-.app:has(> #browser-panel:not([hidden])) > .main { min-width: 0; overflow: clip; }
+/* The panel is fixed to the right edge at its own width, outside the page grid, so nothing in the page can stretch it;
+   the main area makes room with a margin of the same width. */
+.app:has(> #browser-panel:not([hidden])) > :is(.main, .nudge) { margin-right: var(--browser-w, 520px); min-width: 0; }
+body.village-only #browser-panel { display: none !important; }
+.app.nudged > #browser-panel { top: 80px; }
 #btn-browser { position: relative; white-space: nowrap; }
 #btn-browser.unseen::after { content: ''; position: absolute; top: 0; right: 0; width: 7px; height: 7px; border-radius: 50%; background: var(--notice); }
-#browser-panel { grid-column: 2; grid-row: -2 / -1; position: relative; display: flex; flex-direction: column;
-  min-height: 0; background: var(--surface); border-left: 1px solid var(--line); }
+#browser-panel { position: fixed; top: 44px; right: 0; bottom: 0; width: var(--browser-w, 520px); z-index: 15; display: flex; flex-direction: column;
+  min-height: 0; min-width: 0; overflow: hidden; background: var(--surface); border-left: 1px solid var(--line); }
 .browser-grip { position: absolute; inset: 0 auto 0 -4px; width: 8px; cursor: col-resize; touch-action: none; z-index: 1; }
 .browser-grip:hover, .browser-grip:focus-visible { background: var(--focus); opacity: .4; }
 .browser-head, .browser-tabs, .browser-tabs > div, .browser-tools, .browser-nav { display: flex; align-items: center; gap: 4px; }
@@ -22,7 +24,8 @@
 .browser-tools [data-control][aria-pressed=true] { color: var(--notice); }
 .browser-content { position: relative; flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; background: var(--bg); }
 .browser-content webview { display: flex; width: 100%; height: 100%; }
-.browser-content canvas { max-width: 100%; max-height: 100%; width: auto; height: auto; }
+/* Sized in JS to fit the panel (scaled up or down, aspect kept), so pointer mapping matches what is drawn. */
+.browser-content canvas { display: block; }
 .browser-content canvas.controlling { touch-action: none; outline: 2px solid var(--notice); outline-offset: -2px; }
 .browser-content [role=status] { position: absolute; color: var(--text-muted); overflow-wrap: anywhere; pointer-events: none; }
 /* The display rules above would otherwise beat the hidden attribute (collapsed panel, background tabs, the nav row). */

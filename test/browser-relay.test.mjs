@@ -7,7 +7,7 @@ const ON = { control: true }
 const OFF = { control: false }
 
 test('size starts a jpeg screencast and is allowed without control', () => {
-  const want = { method: 'Page.startScreencast', params: { format: 'jpeg', quality: 60, maxWidth: 800, maxHeight: 600, everyNthFrame: 1 } }
+  const want = { method: 'Page.startScreencast', params: { format: 'jpeg', quality: 80, maxWidth: 800, maxHeight: 600, everyNthFrame: 1 } }
   assert.deepEqual(toCdp({ type: 'size', width: 800, height: 600 }, OFF), want)
   assert.deepEqual(toCdp({ type: 'size', width: 800, height: 600 }, ON), want)
 })

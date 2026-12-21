@@ -49,8 +49,8 @@ export function createBrowserPanel({ fetchFn = fetch, toast } = {}) {
   let width = 520;
   try { width = Number(localStorage.getItem('va.browser.width')) || width; } catch {}
   function resize(value) {
-    width = Math.min(innerWidth * 0.8, Math.max(320, value));
-    panel.style.width = width + 'px';
+    width = Math.round(Math.min(innerWidth * 0.8, Math.max(320, value)));
+    document.getElementById('app').style.setProperty('--browser-w', width + 'px');
     grip.setAttribute('aria-valuenow', Math.round(width));
   }
   function saveWidth() {
@@ -226,7 +226,16 @@ function watch(tab, { canvas, content, status, control, address, nav, render }) 
   control.disabled = true;
   control.onclick = () => setControl(!controlling);
   status.textContent = 'Connecting…';
-  const size = () => send({ type: 'size', width: content.clientWidth, height: content.clientHeight });
+  // Ask for frames at the panel's size in device pixels (sharp on Retina); Chrome never sends more than the tab's own size.
+  const dpr = () => window.devicePixelRatio || 1;
+  const size = () => { send({ type: 'size', width: content.clientWidth * dpr(), height: content.clientHeight * dpr() }); fit(); };
+  /** Show the frame as large as the panel allows, aspect kept (scaled up or down). */
+  function fit() {
+    if (!canvas.width || !canvas.height) return;
+    const scale = Math.min(content.clientWidth / canvas.width, content.clientHeight / canvas.height);
+    canvas.style.width = Math.floor(canvas.width * scale) + 'px';
+    canvas.style.height = Math.floor(canvas.height * scale) + 'px';
+  }
   const observer = new ResizeObserver(size);
   observer.observe(content);
   socket.onopen = () => { if (!stopped) size(); };
@@ -260,8 +269,11 @@ function watch(tab, { canvas, content, status, control, address, nav, render }) 
       bitmap = await createImageBitmap(new Blob([bytes], { type: 'image/jpeg' }));
       if (stopped) return;
       meta = msg.meta;
-      if (canvas.width !== bitmap.width) canvas.width = bitmap.width;
-      if (canvas.height !== bitmap.height) canvas.height = bitmap.height;
+      if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
+        canvas.width = bitmap.width;
+        canvas.height = bitmap.height;
+        fit();
+      }
       canvas.getContext('2d').drawImage(bitmap, 0, 0);
       canvas.hidden = control.disabled = false;
       status.textContent = '';

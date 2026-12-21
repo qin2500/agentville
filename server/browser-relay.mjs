@@ -34,7 +34,7 @@ const str = (v, max = 64) => (typeof v === 'string' ? v.slice(0, max) : undefine
 export function toCdp(msg, { control } = {}) {
   if (!msg || typeof msg !== 'object') return null
   if (msg.type === 'size') {
-    return { method: 'Page.startScreencast', params: { format: 'jpeg', quality: 60, maxWidth: dim(msg.width, DEFAULT_SIZE.width), maxHeight: dim(msg.height, DEFAULT_SIZE.height), everyNthFrame: 1 } }
+    return { method: 'Page.startScreencast', params: { format: 'jpeg', quality: 80, maxWidth: dim(msg.width, DEFAULT_SIZE.width), maxHeight: dim(msg.height, DEFAULT_SIZE.height), everyNthFrame: 1 } }
   }
   if (control !== true) return null
   switch (msg.type) {
