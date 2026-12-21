@@ -47,7 +47,7 @@ test.describe('reusing a running server', () => {
   })
   test.afterAll(async () => { await server?.stop() })
 
-  test('loads the page like a browser tab, links go outside, and Quit leaves the server running', async () => {
+  test('loads the page like a browser tab, links open in the browser panel, and Quit leaves the server running', async () => {
     const { env } = appEnv(new URL(base).port)
     const app = await launch(env)
     const page = await mainPage(app, base)
@@ -62,26 +62,49 @@ test.describe('reusing a running server', () => {
     expect(await page.evaluate(() => localStorage.getItem('va.view'))).toContain('tree')
     await expect(page.locator('.tv .tnode').first()).toBeVisible()
 
-    // A new-window link (PR chips, the README) opens in the default browser, not in the app.
-    await page.evaluate(() => window.open('https://github.com/example/repo/pull/7', '_blank', 'noopener'))
-    await page.evaluate(() => {
-      const a = Object.assign(document.createElement('a'), { href: 'https://github.com/example/repo/pull/8', target: '_blank', rel: 'noopener noreferrer', id: 'ext-test', textContent: 'PR' })
+    // A new-window link (PR chips, the README) opens as a tab in the in-app browser panel, not the default browser.
+    // (Unreachable local URLs so no test ever goes to the network.)
+    const away = (n) => `http://127.0.0.1:9/pull/${n}`
+    const tabs = () => page.evaluate(() => ({ text: document.getElementById('btn-browser')?.textContent || '', views: document.querySelectorAll('#browser-panel webview').length,
+      shown: document.querySelectorAll('#browser-panel webview:not([hidden])').length, open: !document.getElementById('browser-panel')?.hidden }))
+    await page.evaluate((u) => window.open(u, '_blank', 'noopener'), away(7))
+    await page.evaluate((u) => {
+      const a = Object.assign(document.createElement('a'), { href: u, target: '_blank', rel: 'noopener noreferrer', id: 'ext-test', textContent: 'PR' })
       document.body.append(a)
-    })
+    }, away(8))
     await page.locator('#ext-test').click()
-    // So does a link that would replace the page; the window stays on the local server.
-    await page.evaluate(() => { location.href = 'https://example.com/elsewhere' })
-    await expect.poll(() => app.evaluate(() => globalThis.opened)).toEqual([
-      'https://github.com/example/repo/pull/7', 'https://github.com/example/repo/pull/8', 'https://example.com/elsewhere',
-    ])
+    await expect.poll(tabs).toEqual({ text: '🌐 2', views: 2, shown: 1, open: true })
+    expect(await app.evaluate(() => globalThis.opened)).toEqual([])
+    // Still one app window (the panel tabs are webviews inside it).
+    expect(await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().length)).toBe(1)
+    // "Open in default browser" (the va-external feature) still goes to the default browser.
+    await page.evaluate((u) => window.open(u, '_blank', 'va-external'), away(10))
+    await expect.poll(() => app.evaluate(() => globalThis.opened)).toEqual([away(10)])
+    // Collapse hides the panel and keeps the tabs; the top-bar button brings it back.
+    await page.locator('#browser-panel [aria-label="Collapse browser"]').click()
+    await expect.poll(tabs).toEqual({ text: '🌐 2', views: 2, shown: 1, open: false })
+    await page.locator('#btn-browser').click()
+    await expect.poll(tabs).toMatchObject({ open: true })
+    // Close drops the tabs.
+    await page.locator('#browser-panel [aria-label="Close browser"]').click()
+    await expect.poll(tabs).toEqual({ text: '🌐 0', views: 0, shown: 0, open: false })
+    // A panel tab can't load Agentville itself (it would be on the app's own origin): the webview never attaches.
+    expect(await page.evaluate((u) => new Promise((resolve) => {
+      const w = document.createElement('webview'); w.setAttribute('partition', 'persist:va-browser')
+      let loaded = false; w.addEventListener('dom-ready', () => { loaded = true }); w.src = u; document.body.append(w)
+      setTimeout(() => { w.remove(); resolve(loaded) }, 2000)
+    }), `${base}/`)).toBe(false)
+    // A link that would replace the page also opens as a tab; the window stays on the local server.
+    // (Checked with evaluate: Playwright keeps waiting on the navigation the app cancelled.)
+    await page.evaluate((u) => { location.href = u }, away(9))
+    await expect.poll(tabs).toEqual({ text: '🌐 1', views: 1, shown: 1, open: true })
     const here = () => page.evaluate(() => location.href)
     expect(await here()).toBe(`${base}/`)
-    expect(app.windows()).toHaveLength(1)
     // Other schemes go nowhere.
     await page.evaluate(() => { location.href = 'file:///etc/hosts' })
     await page.waitForTimeout(300)
     expect(await here()).toBe(`${base}/`)
-    expect(await app.evaluate(() => globalThis.opened.length)).toBe(3)
+    expect(await app.evaluate(() => globalThis.opened.length)).toBe(1)
 
     // Browser features the page uses: notifications (opt-in in Settings) and clipboard writes.
     expect(await page.evaluate(() => Notification.permission)).toBe('granted')
