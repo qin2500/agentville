@@ -12,7 +12,7 @@
 const fs = require('node:fs')
 const path = require('node:path')
 const { spawn, spawnSync } = require('node:child_process')
-const { app, BrowserWindow, Menu, shell, dialog, screen, clipboard, nativeImage } = require('electron')
+const { app, BrowserWindow, Menu, shell, session, dialog, screen, clipboard, nativeImage } = require('electron')
 const S = require('./shell.cjs')
 
 const { BRAND } = S
@@ -192,6 +192,58 @@ function openExternal(url) {
   if (S.isExternal(url)) shell.openExternal(url).catch((e) => log('openExternal failed', e.message))
 }
 
+async function openPanel(url, from) {
+  try {
+    if (await win.webContents.executeJavaScript(
+      `window.vaBrowser ? window.vaBrowser.open(${JSON.stringify(url)}, { from: ${JSON.stringify(from)} }) : false`
+    )) return
+  } catch { /* the page may be reloading */ }
+  if (from === 'link') openExternal(url)
+}
+
+function attachBrowser(wc) {
+  const ses = session.fromPartition(S.BROWSER_PARTITION)
+  ses.setPermissionRequestHandler((_wc, perm, cb) => cb(S.BROWSER_PERMISSIONS.has(perm)))
+  ses.setPermissionCheckHandler((_wc, perm) => S.BROWSER_PERMISSIONS.has(perm))
+  // Leave downloads to Electron's save dialog.
+  wc.on('will-attach-webview', (e, prefs, params) => {
+    if (!S.allowWebview(params, origin)) return e.preventDefault()
+    delete prefs.preload
+    delete prefs.preloadURL
+    Object.assign(prefs, {
+      partition: S.BROWSER_PARTITION, webviewTag: false,
+      nodeIntegration: false, nodeIntegrationInSubFrames: false, nodeIntegrationInWorker: false,
+      contextIsolation: true, sandbox: true, webSecurity: true, allowRunningInsecureContent: false,
+    })
+  })
+  wc.on('did-attach-webview', (_e, guest) => {
+    guest.setWindowOpenHandler(({ url }) => {
+      if (S.guestRoute(url, origin) === 'panel') openPanel(url, 'tab')
+      return { action: 'deny' }
+    })
+    const guard = (e, url) => { if (S.guestRoute(url, origin) !== 'panel') e.preventDefault() }
+    guest.on('will-navigate', guard)
+    guest.on('will-redirect', guard)
+    guest.on('context-menu', (_event, p) => {
+      const history = guest.navigationHistory
+      const items = [
+        { label: 'Back', enabled: history.canGoBack(), click: () => history.goBack() },
+        { label: 'Forward', enabled: history.canGoForward(), click: () => history.goForward() },
+        { label: 'Reload', click: () => guest.reload() },
+      ]
+      if (p.linkURL) {
+        items.push({ label: 'Copy Link Address', click: () => clipboard.writeText(p.linkURL) })
+        if (S.routeLink(p.linkURL) === 'panel') {
+          items.push({ label: 'Open Link in New Tab', click: () => openPanel(p.linkURL, 'tab') })
+        }
+      }
+      const url = p.linkURL || guest.getURL()
+      if (S.routeLink(url) === 'panel') items.push({ label: 'Open in Default Browser', click: () => openExternal(url) })
+      Menu.buildFromTemplate(items).popup({ window: win })
+    })
+  })
+}
+
 function createWindow() {
   const saved = loadState()
   const bounds = S.placeWindow(saved, screen.getAllDisplays().map((d) => d.workArea))
@@ -207,7 +259,7 @@ function createWindow() {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
-      webviewTag: false,
+      webviewTag: true,
       // No preload: the page gets no Node or Electron access.
     },
   })
@@ -223,17 +275,19 @@ function createWindow() {
   win.on('closed', () => { win = null })
 
   const wc = win.webContents
-  // Links that open a new window (PR links, the README) go to the default browser.
-  wc.setWindowOpenHandler(({ url }) => { openExternal(url); return { action: 'deny' } })
   // The window itself only ever shows the local server.
-  const guard = (e, url) => {
-    if (origin && S.isLocal(url, origin)) return
-    e.preventDefault()
-    openExternal(url)
+  const route = (url, features, event) => {
+    const action = S.routeLink(url, { origin, features })
+    if (action === 'local') return
+    event?.preventDefault()
+    if (action === 'panel') openPanel(url, 'link')
+    if (action === 'external') openExternal(url)
   }
+  wc.setWindowOpenHandler(({ url, features }) => { route(url, features); return { action: 'deny' } })
+  const guard = (e, url) => route(url, '', e)
   wc.on('will-navigate', guard)
   wc.on('will-redirect', guard)
-  wc.on('will-attach-webview', (e) => e.preventDefault())
+  attachBrowser(wc)
   wc.on('context-menu', (_e, p) => contextMenu(p))
 
   const ses = wc.session
@@ -257,7 +311,10 @@ function showWindow() {
 function contextMenu(p) {
   const items = []
   if (p.linkURL && S.isExternal(p.linkURL) && !S.isLocal(p.linkURL, origin)) {
-    items.push({ label: 'Open Link in Browser', click: () => openExternal(p.linkURL) })
+    if (S.routeLink(p.linkURL) === 'panel') {
+      items.push({ label: `Open Link in ${BRAND.name}`, click: () => openPanel(p.linkURL, 'link') })
+    }
+    items.push({ label: 'Open Link in Default Browser', click: () => openExternal(p.linkURL) })
     items.push({ label: 'Copy Link', click: () => clipboard.writeText(p.linkURL) })
   }
   if (p.isEditable) {

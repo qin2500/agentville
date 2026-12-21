@@ -186,9 +186,35 @@ async function waitReady(port, { ms = 120_000, every = 400, stop = () => false }
 function isLocal(url, origin) {
   try { return new URL(url).origin === origin } catch { return false }
 }
-/** True for links the default browser (or mail app) should open. */
+/** Only a web URL can stay in the app, even when another scheme inherits its origin. */
+function routeLink(url, { origin, features = '' } = {}) {
+  let target
+  try { target = new URL(url) } catch { return 'deny' }
+  if (target.protocol === 'mailto:' || target.protocol === 'tel:') return 'external'
+  if (target.protocol !== 'http:' && target.protocol !== 'https:') return 'deny'
+  if (target.origin === origin) return 'local'
+  return features.includes('va-external') ? 'external' : 'panel'
+}
+
+/** True for links the default browser (or mail or phone app) should open. */
 function isExternal(url) {
-  try { return ['http:', 'https:', 'mailto:'].includes(new URL(url).protocol) } catch { return false }
+  return routeLink(url, { features: 'va-external' }) === 'external'
+}
+
+const BROWSER_PARTITION = 'persist:va-browser'
+const BROWSER_PERMISSIONS = new Set(['fullscreen', 'clipboard-sanitized-write'])
+
+/**
+ * A browser-panel tab may show any web page except Agentville itself: a tab on the app's own origin could call the
+ * owner-only API (approvals) as if it were the page. `origin` is the local server's origin.
+ */
+function guestRoute(url, origin) {
+  const action = routeLink(url, { origin })
+  return action === 'local' ? 'deny' : action
+}
+
+function allowWebview({ src, partition }, origin) {
+  return partition === BROWSER_PARTITION && (src === 'about:blank' || guestRoute(src, origin) === 'panel')
 }
 
 /** Permissions the page may use: notifications, writing to the clipboard and full screen. */
@@ -213,5 +239,6 @@ function placeWindow(saved, displays, fallback = { width: 1440, height: 900 }) {
 
 module.exports = {
   BRAND, RESTART_EXIT, envKey, parsePort, resolveSettings, extraPath, augmentedPath, envPathOf, compareVersions,
-  findNode, probe, waitReady, isLocal, isExternal, ALLOWED_PERMISSIONS, placeWindow, readJSON,
+  findNode, probe, waitReady, isLocal, isExternal, routeLink, guestRoute, allowWebview, BROWSER_PARTITION, BROWSER_PERMISSIONS,
+  ALLOWED_PERMISSIONS, placeWindow, readJSON,
 }
