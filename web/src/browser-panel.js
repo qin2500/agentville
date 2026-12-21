@@ -46,21 +46,36 @@ export function createBrowserPanel({ fetchFn = fetch, toast } = {}) {
   const content = find('.browser-content');
   const canvas = find('canvas');
   const status = find('[role=status]');
-  let width = 520;
-  try { width = Number(localStorage.getItem('va.browser.width')) || width; } catch {}
+  // The width the owner chose (default 520 px). The panel shows it clamped so the village always keeps room: at most 60% of
+  // the window and never leaving the village under 360 px. A new key: widths saved by the first version (which could
+  // be dragged to 80% by accident while the layout was broken) are ignored.
+  const WIDTH_KEY = 'va.browser.w', DEFAULT_WIDTH = 520;
+  let wanted = DEFAULT_WIDTH, width = DEFAULT_WIDTH;
+  try { wanted = Number(localStorage.getItem(WIDTH_KEY)) || DEFAULT_WIDTH; } catch {}
+  const shown = (w) => Math.round(Math.max(320, Math.min(w, innerWidth * 0.6, innerWidth - 360)));
   function resize(value) {
-    width = Math.round(Math.min(innerWidth * 0.8, Math.max(320, value)));
+    wanted = value;
+    width = shown(value);
     document.getElementById('app').style.setProperty('--browser-w', width + 'px');
-    grip.setAttribute('aria-valuenow', Math.round(width));
+    grip.setAttribute('aria-valuenow', width);
   }
   function saveWidth() {
-    try { localStorage.setItem('va.browser.width', width); } catch {}
+    try { localStorage.setItem(WIDTH_KEY, String(width)); } catch {}
   }
-  resize(width);
-  window.addEventListener('resize', () => resize(width));
-  grip.onpointerdown = e => grip.setPointerCapture(e.pointerId);
-  grip.onpointermove = e => { if (grip.hasPointerCapture(e.pointerId)) resize(innerWidth - e.clientX); };
-  grip.onlostpointercapture = saveWidth;
+  resize(wanted);
+  window.addEventListener('resize', () => resize(wanted));
+  // Dragging the left edge resizes; it only starts once the pointer has really moved, so a click never jumps it.
+  let drag = null;
+  grip.onpointerdown = e => { drag = { x: e.clientX, moved: false }; grip.setPointerCapture(e.pointerId); };
+  grip.onpointermove = e => {
+    if (!drag || !grip.hasPointerCapture(e.pointerId)) return;
+    if (!drag.moved && Math.abs(e.clientX - drag.x) < 4) return;
+    drag.moved = true;
+    resize(innerWidth - e.clientX);
+  };
+  grip.onlostpointercapture = () => { if (drag?.moved) saveWidth(); drag = null; };
+  grip.ondblclick = () => { resize(DEFAULT_WIDTH); saveWidth(); };
+  grip.title = 'Drag to resize · double-click to reset';
   grip.onkeydown = e => {
     if (!['ArrowLeft', 'ArrowRight'].includes(e.key)) return;
     e.preventDefault();

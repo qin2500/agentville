@@ -84,6 +84,12 @@ test.describe('reusing a running server', () => {
       expect(w.panel).toBeGreaterThan(500); expect(w.panel).toBeLessThan(540)
       expect(w.main).toBeGreaterThan(w.win - w.panel - 20)
     }
+    // A huge width saved by the first version is ignored, and the panel never takes more than 60% of the window.
+    await page.evaluate(() => localStorage.setItem('va.browser.width', '5000'))
+    await page.evaluate(() => { const g = document.querySelector('.browser-grip'); g.dispatchEvent(new MouseEvent('dblclick', { bubbles: true })) })
+    { const w = await widths(); expect(w.panel).toBeLessThan(540) }
+    // A click on the resize edge without moving doesn't change the width.
+    { const g = await page.locator('.browser-grip').boundingBox(); await page.mouse.click(g.x + 2, g.y + 200); const w = await widths(); expect(w.panel).toBeLessThan(540) }
     // An agent's live view is a canvas the size of the agent's frames (here larger than the window): it must not widen the panel.
     await page.evaluate(() => { const c = document.querySelector('#browser-panel canvas'); c.hidden = false; c.width = 2400; c.height = 1500 })
     { const w = await widths(); expect(w.panel).toBeLessThan(540); expect(w.main).toBeGreaterThan(w.win - w.panel - 20) }
