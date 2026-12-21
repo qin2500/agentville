@@ -108,3 +108,41 @@ test('placeWindow keeps saved bounds on a display that exists, else only the siz
   assert.deepEqual(S.placeWindow({ x: 4000, y: 40, width: 1200, height: 800 }, displays), { width: 1200, height: 800 }) // display gone
   assert.deepEqual(S.placeWindow({ x: 0, y: 0, width: 50, height: 50 }, displays), { x: 0, y: 0, width: 480, height: 360 })
 })
+
+test('routeLink keeps the local origin, routes web links and blocks other schemes', () => {
+  const origin = 'http://127.0.0.1:5275'
+  const features = 'noopener,va-external,noreferrer'
+  assert.equal(S.routeLink(origin + '/?a', { origin, features }), 'local')
+  assert.equal(S.routeLink('http://127.0.0.1:5276/', { origin }), 'panel')
+  assert.equal(S.routeLink('https://example.org/'), 'panel')
+  for (const url of ['http://example.org/', 'https://example.org/', 'mailto:help', 'tel:123']) {
+    assert.equal(S.routeLink(url, { origin, features }), 'external')
+    assert.ok(S.isExternal(url))
+  }
+  for (const url of ['mailto:help', 'tel:123']) assert.equal(S.routeLink(url), 'external')
+  for (const url of ['blob:' + origin + '/id', 'file:///tmp/a', 'javascript:1', 'data:,x', 'about:blank', 'bad']) {
+    assert.equal(S.routeLink(url, { origin, features }), 'deny', url)
+  }
+})
+
+test('webviews require the browser partition and a web URL or blank page', () => {
+  const partition = 'persist:va-browser'
+  for (const src of ['about:blank', 'http://example.org/', 'https://example.org/']) {
+    assert.ok(S.allowWebview({ src, partition }))
+    assert.ok(!S.allowWebview({ src }))
+    assert.ok(!S.allowWebview({ src, partition: 'persist:other' }))
+  }
+  for (const src of ['file:///tmp/a', 'javascript:1', 'data:,x', 'mailto:help', 'tel:123', 'about:config', '']) {
+    assert.ok(!S.allowWebview({ src, partition }), src)
+  }
+  assert.deepEqual([...S.BROWSER_PERMISSIONS].sort(), ['clipboard-sanitized-write', 'fullscreen'])
+})
+
+test('a browser-panel tab never loads Agentville itself', () => {
+  const origin = 'http://127.0.0.1:5275'
+  assert.equal(S.guestRoute(origin + '/', origin), 'deny')
+  assert.equal(S.guestRoute(origin + '/api/agents', origin), 'deny')
+  assert.equal(S.guestRoute('http://127.0.0.1:3000/', origin), 'panel')
+  assert.ok(!S.allowWebview({ src: origin + '/', partition: 'persist:va-browser' }, origin))
+  assert.ok(S.allowWebview({ src: 'http://localhost:3000/', partition: 'persist:va-browser' }, origin))
+})
