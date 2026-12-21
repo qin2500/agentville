@@ -77,6 +77,9 @@ import { buildNote, notePrompt } from './handoff-note.mjs'
 import { readChanges } from './changes.mjs'
 import { createHandoffRefs } from './handoff-refs.mjs'
 import { ACCOUNT_ID_PATTERN } from './account-seat.mjs'
+import { createAgentBrowsers } from './agent-browsers.mjs'
+import { createBrowserRelay } from './browser-relay.mjs'
+import { createOpenQueue } from './browser-open.mjs'
 
 /** /api/accounts/<action or saved account id> (ids may carry an organization suffix, account-seat.mjs). */
 const ACCOUNT_ROUTE_RE = new RegExp(`^/api/accounts/(capture|add/start|add/finish|add/cancel|${ACCOUNT_ID_PATTERN})$`)
@@ -484,6 +487,36 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
       ...(f.limitStop && !a.limitStop && { limitStop: f.limitStop }), ...(f.handoffId && { handoffId: f.handoffId }),
       ...(f.runId && { runId: f.runId }), ...(f.sessionId && { sessionId: f.sessionId }), ...(f.transcriptFile && { transcriptFile: f.transcriptFile }), ...(f.liveSince && { liveSince: f.liveSince }) }
   }
+  // ---- the browser panel: agents' own browsers (agent-browsers.mjs), their live view (browser-relay.mjs), and URLs agents open (browser-open.mjs) ----
+  /** The agent a CLI session id belongs to, as the gateway resolves callers: its id, a fork's session, or its run/session id. */
+  const agentOfSession = (sid, agents) => {
+    if (typeof sid !== 'string' || !sid || sid.length > 200) return null
+    const id = resolveSession(sid, agents, (x) => forks.get(x)?.sid || null)
+      || agents.find((a) => privateFacts.get(a.id)?.runId === sid || privateFacts.get(a.id)?.sessionId === sid)?.id
+    return (id && agents.find((a) => a.id === id)) || null
+  }
+  const browserAgent = (sid) => { const a = agentOfSession(sid, lastAgents); return a ? { id: a.id, name: a.name || '' } : null }
+  const agentBrowsers = createAgentBrowsers({
+    exec: () => (isWin ? Promise.resolve('') : new Promise((resolve, reject) => execFile('ps', ['-ww', '-axo', 'pid=,ppid=,command='],
+      { timeout: 3000, maxBuffer: 8 * 1024 * 1024 }, (err, out) => (err ? reject(err) : resolve(out))))),
+    readFile: (file) => fsp.readFile(file, 'utf8'),
+    fetchJson: async (u) => {
+      const r = await fetch(u, { signal: AbortSignal.timeout(1500), redirect: 'error' })
+      if (!r.ok) throw new Error(`HTTP ${r.status}`)
+      return r.json()
+    },
+    sessionsDir: () => path.join(claude.home(), 'sessions'),
+  })
+  const listBrowsers = () => agentBrowsers.list(browserAgent)
+  let lastBrowsers = []
+  /** For the snapshot: never holds it up for more than a moment (a slow browser shows on the next poll). */
+  const browsersForSnapshot = () => Promise.race([
+    listBrowsers().then((b) => (lastBrowsers = b), () => lastBrowsers),
+    new Promise((r) => setTimeout(() => r(lastBrowsers), 250).unref?.()),
+  ])
+  const publicBrowsers = (list) => list.map((b) => ({ ...b, tabs: b.tabs.map(({ wsUrl: _w, ...t }) => t) }))
+  const browserRelay = createBrowserRelay({ browsers: { list: listBrowsers } })
+  const browserOpen = createOpenQueue({})
   // Claude binds its account module here; the other adapters only need the data folder.
   for (const p of providers()) {
     try { p.configure(p.id === 'claude' ? { dataDir, account } : { dataDir }) } catch (e) { logSafely(e) }
@@ -756,7 +789,7 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
       const m = instructionSizes.get(a.cwd)
       if (m?.over) instructions[a.project] = m
     }
-    return { serverTime: now, build: await pageBuild(), counts, agents, sources, warnings, fleet, open, projects, instructions, dock: dockState, loops: await loops.load(), helper: { enabled: (await helper.status()).enabled }, gateway: gatewaySummary(agents) }
+    return { serverTime: now, build: await pageBuild(), counts, agents, sources, warnings, fleet, open, projects, instructions, dock: dockState, loops: await loops.load(), helper: { enabled: (await helper.status()).enabled }, gateway: gatewaySummary(agents), browsers: publicBrowsers(await browsersForSnapshot()), browserOpen: browserOpen.list() }
   }
 
   function messageProblem(a) {
@@ -959,7 +992,26 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
         const info = terms.info()
         // A plain terminal with an agent inside it: that agent counts as "in the built-in terminal" too.
         const plainList = await plain.status(terms, snap.agents)
-        return send(res, 200, { ...snap, term: { ...info, plain: plainList, running: [...info.running, ...plainList.map((p) => p.agentId).filter(Boolean)] } })
+        return send(res, 200, { ...snap, browserOpen: browserOpen.list(), term: { ...info, plain: plainList, running: [...info.running, ...plainList.map((p) => p.agentId).filter(Boolean)] } })
+      }
+      // The browser panel. Agents and the page may queue a URL; only the page acknowledges one.
+      if (url.pathname === '/api/browsers' && req.method === 'GET') {
+        await snapshot() // the agents that own browsers
+        return send(res, 200, { browsers: publicBrowsers(await listBrowsers()) })
+      }
+      if (url.pathname === '/api/browser/open' && req.method === 'POST') {
+        if (!/^application\/json\b/.test(req.headers['content-type'] || '')) return send(res, 415, { error: 'Expected application/json' })
+        const body = await readBody(req)
+        const caller = typeof body?.session === 'string' && body.session ? agentOfSession(body.session, (await snapshot()).agents) : null
+        try {
+          return send(res, 200, browserOpen.add({ url: body?.url, agentId: caller?.id || null, agentName: caller?.name || null }))
+        } catch (err) { return send(res, 400, { error: err.message }) }
+      }
+      if (url.pathname === '/api/browser/open/ack' && req.method === 'POST') {
+        if (req.headers['x-agentville-ui'] !== '1') return send(res, 403, { error: 'Only the Agentville page can acknowledge an opened URL' })
+        if (!/^application\/json\b/.test(req.headers['content-type'] || '')) return send(res, 415, { error: 'Expected application/json' })
+        const body = await readBody(req)
+        return send(res, 200, { ok: typeof body?.id === 'string' && browserOpen.ack(body.id) })
       }
       if (url.pathname === '/api/notify' && req.method === 'POST') {
         if (!/^application\/json\b/.test(req.headers['content-type'] || '')) return send(res, 415, { error: 'Expected application/json' })
@@ -1967,10 +2019,10 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
   server.on('close', () => updater.stop())
   prPoll.start(30_000) // after the first scans have filled in the PRs; no-op when the interval is 0 (the default under test)
   server.on('close', () => prPoll.stop())
-  server.on('upgrade', (req, socket, head) => terms.upgrade(req, socket, head))
+  server.on('upgrade', (req, socket, head) => { if (!browserRelay.handleUpgrade(req, socket, head)) terms.upgrade(req, socket, head) })
   // Before close, not on 'close': open WebSockets would otherwise keep the server from closing.
   const close = server.close.bind(server)
-  server.close = (cb) => { terms.closeAll(); return close(cb) }
+  server.close = (cb) => { terms.closeAll(); browserRelay.closeAll(); return close(cb) }
   /**
    * Before the process exits (cli.mjs, on SIGINT/SIGTERM/SIGHUP): get Claude's login off a company seat, since nothing
    * watches it while the server is down. Bounded by `ms` so a slow network never holds the exit; never throws.
