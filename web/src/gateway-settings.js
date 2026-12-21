@@ -1,5 +1,5 @@
 // Settings > Gateway: the one agent the outside can see (server/gateway.mjs). It only receives; local agents
-// read its mailbox, and anything they want to send waits here until the owner approves it.
+// read its mailbox, and anything they want to send waits here for the owner (it sends by itself after autoSendSeconds unless held).
 import { esc } from './ui.js';
 import { pickerOptions } from './gateway-picker.js';
 
@@ -20,12 +20,12 @@ export function gatewaySettingsHTML(g, items = [], { busy = '', err = '', routes
   const recent = items.filter(o => o.status !== 'pending').slice(0, 3)
     .map(o => `<li>${esc(o.id)} · ${esc(o.kind === 'ask' ? `to ${o.to}` : `reply ${o.key}`)} · ${esc(o.status)}</li>`).join('');
   return `<h4>Gateway</h4><div class="acct-net gw">${errLine}<span>${esc(g.name)} · ${state} · ${g.unread || 0} unread · receives only</span>${open}
-    ${pending.length ? `<p>${pending.length} waiting for your approval. Nothing is sent until you approve it.</p>${rows}` : ''}
+    ${pending.length ? `<p>${pending.length} waiting for your approval. Unless you hold them, they send by themselves after the time set below.</p>${rows}` : ''}
     ${recent ? `<ul class="gw-recent">${recent}</ul>` : ''}${routes ? routesHTML(routes, busy) : ''}</div>`;
 }
 
 /** Routes: which agent handles what (hints for the judge), and how long the owner has before the judge's call is carried out. */
-function routesHTML({ routes = [], agents = [], autoMinutes = 5, all = false, chosen = '' }, busy) {
+function routesHTML({ routes = [], agents = [], autoMinutes = 5, autoSendSeconds = 15, all = false, chosen = '' }, busy) {
   const list = routes.map(r => `<li>${esc(r.agentName)}: ${esc(r.about)} <button class="linkbtn" type="button" data-gw="route-del" data-id="${esc(r.id)}" ${busy ? 'disabled' : ''}>Remove</button></li>`).join('');
   // The agents you use first; the rest behind "Show all agents…" (gateway-picker.js).
   const opts = pickerOptions(agents, { all, keep: [chosen] }).replace(`value="${esc(chosen)}"`, `value="${esc(chosen)}" selected`);
@@ -35,7 +35,9 @@ function routesHTML({ routes = [], agents = [], autoMinutes = 5, all = false, ch
       <input data-gw-field="about" maxlength="300" placeholder="What it handles, e.g. billing and invoices">
       <button class="linkbtn" type="button" data-gw="route-add" ${busy ? 'disabled' : ''}>Add</button></div>
     <label>If you don't answer within <input data-gw-field="auto" type="number" min="0" max="1440" value="${Number(autoMinutes) || 0}" style="width:4em"> minutes, the judge's call is carried out (0 = never).
-      <button class="linkbtn" type="button" data-gw="auto-save" ${busy ? 'disabled' : ''}>Save</button></label></div>`;
+      <button class="linkbtn" type="button" data-gw="auto-save" ${busy ? 'disabled' : ''}>Save</button></label>
+    <label>Messages your agents send go out by themselves if you don't answer within <input data-gw-field="autosend" type="number" min="0" max="3600" value="${Number(autoSendSeconds) || 0}" style="width:4em"> seconds (0 = always wait for you). Hold on the pop-up stops one; anything that looks like a password or key always waits.
+      <button class="linkbtn" type="button" data-gw="autosend-save" ${busy ? 'disabled' : ''}>Save</button></label></div>`;
 }
 
 /** Fill `el` (hidden when no gateway is set up) and wire it. `openPane(id, name)` shows the gateway's terminal. */
@@ -61,7 +63,7 @@ export async function mountGatewaySettings(el, openPane, fetchFn = (...a) => fet
       const r = await fetchFn('/api/gateway/status', { cache: 'no-store' }); g = r.ok ? await r.json() : null;
       if (g?.configured) {
         const o = await fetchFn('/api/gateway/outbox', { cache: 'no-store', headers: ui }); items = o.ok ? (await o.json()).items || [] : [];
-        const rr = await fetchFn('/api/gateway/routes', { cache: 'no-store' }); routes = rr.ok ? { ...(await rr.json()), autoMinutes: g.autoMinutes ?? routes?.autoMinutes ?? 5 } : null;
+        const rr = await fetchFn('/api/gateway/routes', { cache: 'no-store' }); routes = rr.ok ? { ...(await rr.json()), autoMinutes: g.autoMinutes ?? routes?.autoMinutes ?? 5, autoSendSeconds: g.autoSendSeconds ?? routes?.autoSendSeconds ?? 15 } : null;
       }
     } catch { g = null; }
     draw();
@@ -88,6 +90,11 @@ export async function mountGatewaySettings(el, openPane, fetchFn = (...a) => fet
           next.push({ agentId: opt.value, agentName: opt.dataset.name, about });
         }
         const r = await fetchFn('/api/gateway/routes', { method: 'POST', headers: ui, body: JSON.stringify({ routes: next }) });
+        const body = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error(body.error || `Server returned ${r.status}`);
+      } else if (b.dataset.gw === 'autosend-save') {
+        const n = Number(el.querySelector('[data-gw-field="autosend"]')?.value);
+        const r = await fetchFn('/api/gateway/route/settings', { method: 'POST', headers: ui, body: JSON.stringify({ autoSendSeconds: n }) });
         const body = await r.json().catch(() => ({}));
         if (!r.ok) throw new Error(body.error || `Server returned ${r.status}`);
       } else if (b.dataset.gw === 'auto-save') {

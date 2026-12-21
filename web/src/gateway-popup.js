@@ -4,6 +4,7 @@
 // Plus a top-bar "Messages" button and a desktop notification per new item.
 import { esc } from './ui.js';
 import { pickerOptions } from './gateway-picker.js';
+import { sendClock } from './gateway-popup-clock.js';
 
 function installStyle() {
   if (document.getElementById('gw-popup-style')) return;
@@ -102,7 +103,7 @@ export function createGatewayPopup({ fetchFn = (...a) => fetch(...a), toast, ope
         Notification.requestPermission()?.catch(() => {});
       } else if (Notification.permission === 'granted') {
         const title = incoming ? `Message from ${item.from}` : `${item.agentName} wants to send`;
-        const target = incoming ? verdictText(item).replace(/^Judge: /, 'judge: ') : destination(item);
+        const target = incoming ? verdictText(item).replace(/^Judge: /, 'judge: ') : `${destination(item)}${item.autoAt ? ' · sends by itself in a few seconds unless you hold it' : ''}`;
         const n = new Notification(title, { body: `${item.subject || ''} · ${target}`, tag: `va-gw:${id}` });
         n.onclick = () => { window.focus(); collapsed = false; sync(); };
       }
@@ -118,15 +119,30 @@ export function createGatewayPopup({ fetchFn = (...a) => fetch(...a), toast, ope
       <pre tabindex="0">${esc(item.body || '')}</pre>
       ${incoming ? `<label>Send to <select></select></label>
         <textarea rows="2" aria-label="Add a note for the agent (optional)" placeholder="Add a note for the agent (optional)"></textarea>
-        <small class="gw-clock"></small>` : ''}
+        <small class="gw-clock"></small>` : '<small class="gw-clock"></small>'}
       <div role="alert"></div>
       <div><button type="button" class="primary">${incoming ? 'Send to agent' : 'Approve and send'}</button>
-      ${incoming ? '<button type="button" class="ghost gw-keep" title="Keep it in the mailbox without sending it to an agent">Keep</button>' : ''}
+      ${incoming ? '<button type="button" class="ghost gw-keep" title="Keep it in the mailbox without sending it to an agent">Keep</button>' : '<button type="button" class="ghost gw-hold" title="Stop it sending by itself; it waits for you">Hold</button>'}
       <button type="button" class="ghost gw-reject">Reject</button></div>`;
     const select = el.querySelector('select'), note = el.querySelector('textarea');
     const send = el.querySelector('.primary'), reject = el.querySelector('.gw-reject'), keep = el.querySelector('.gw-keep');
     const error = el.querySelector('[role=alert]'), clock = el.querySelector('.gw-clock'), to = el.querySelector('.gw-to');
     const card = { el };
+    const hold = el.querySelector('.gw-hold');
+    if (!incoming) {
+      card.item = item;
+      card.tick = () => { clock.textContent = sendClock(card.item); if (hold) hold.hidden = !card.item.autoAt || card.item.held; };
+      if (hold) hold.onclick = async () => {
+        hold.disabled = true;
+        try {
+          const r = await fetchFn('/api/gateway/outbox/hold', { method: 'POST', headers: { 'content-type': 'application/json', 'X-Agentville-UI': '1' }, body: JSON.stringify({ id: item.id }) });
+          const result = await r.json().catch(() => ({}));
+          if (!r.ok || result.error) throw new Error(result.error || 'Hold failed');
+          card.item = { ...card.item, held: true, autoAt: null };
+          card.tick();
+        } catch (e) { error.textContent = e instanceof TypeError ? "The Agentville server isn't reachable." : e.message; hold.disabled = false; }
+      };
+    }
     if (incoming) {
       card.tick = () => { clock.textContent = countdown(card.deadline, item.decision); };
       select.onchange = () => {
@@ -198,7 +214,12 @@ export function createGatewayPopup({ fetchFn = (...a) => fetch(...a), toast, ope
             if (!first) notify(item, incoming, id);
           }
         }
-        if (!incoming) continue;
+        if (!incoming) {
+          const oc = cards.get(id);
+          oc.item = { ...item, held: item.held || oc.item?.held, autoAt: item.held || oc.item?.held ? null : item.autoAt };
+          oc.tick();
+          continue;
+        }
         const card = cards.get(id);
         card.deadline = item.deadline;
         card.tick();

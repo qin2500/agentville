@@ -157,7 +157,9 @@ export function createMailbox({ dataDir, now = Date.now }) {
     },
     list({ agentId } = {}) { prune(); return items.filter((o) => agentId === undefined || o.agentId === agentId).map((o) => ({ ...o })) },
     get(id) { prune(); const item = items.find((o) => o.id === id); return item ? { ...item } : null },
-    async decide(id, decision) { return ['approved', 'rejected'].includes(decision) ? update(id, 'pending', { status: decision, decidedAt: now() }) : null },
+    async decide(id, decision, { auto = false } = {}) { return ['approved', 'rejected'].includes(decision) ? update(id, 'pending', { status: decision, decidedAt: now(), ...(auto && { auto: true }) }) : null },
+    /** Stop a pending request from sending by itself; it then waits for the owner. */
+    async hold(id, why = 'owner') { return update(id, 'pending', { held: true, heldWhy: String(why).slice(0, 200) }) },
     async mark(id, status, extra = {}) {
       if (!['sent', 'failed'].includes(status)) return null
       const changes = { status }

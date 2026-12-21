@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // The gateway mailbox, for local agents (server/gateway-mail.mjs). No dependencies.
-// Messages from outside arrive in the mailbox; anything you send or reply waits for the owner's approval.
+// Messages from outside arrive in the mailbox; anything you send or reply waits for the owner, who can approve, hold or
+// reject it. If the owner doesn't answer within the time set in Agentville (15 s by default), it sends by itself.
 // Write what you send as the owner would. Don't say the owner approved it or that an agent sent it: the server refuses that.
 //   gateway.mjs inbox [--all]                                   unread messages (all with --all)
 //   gateway.mjs read <key>                                      one message, in full
@@ -67,7 +68,7 @@ if (cmd === 'inbox') {
     ? { session, kind: 'ask', to: target, body, subject: values.subject || '', tier: values.fyi ? 'fyi' : 'read_only_query' }
     : { session, kind: 'reply', key: target, body }
   const { id } = await call('outbox', request)
-  print(`Waiting for the owner's approval (${id}). Nothing is sent until they approve.`)
+  print(`Waiting for the owner (${id}). It sends by itself if they don't answer in time, so write it as you would send it.`)
 } else if (cmd === 'outbox') {
   const { items } = await call(`outbox?${query}`)
   if (!items.length) print('You have no requests.')
