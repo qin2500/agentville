@@ -547,9 +547,10 @@ li:hover > .openbtn, li:focus-within > .openbtn, .tw:hover > .openbtn, .tw:focus
 .acct-pill.q { color: var(--waiting); }
 .acct-pill.work { color: var(--text); }
 .acct-lr { white-space: nowrap; }
-.acct-ctl { margin-left: auto; flex: none; display: flex; align-items: center; gap: 2px; opacity: 0; transition: opacity .12s ease-out; }
-.acct-row:hover .acct-ctl, .acct-row:focus-within .acct-ctl, .acct-ctl:has([aria-expanded="true"]) { opacity: 1; }
-@media (hover: none) { .acct-ctl { opacity: 1; } }
+/* Hover toolbar: floats over the row's top-right corner so it never takes room from the name or pills. */
+.acct-ctl { position: absolute; top: 4px; right: 6px; z-index: 1; display: flex; align-items: center; gap: 2px; padding: 1px 2px; border-radius: var(--radius); background: var(--surface-2); box-shadow: 0 0 0 1px var(--line), 0 2px 6px rgb(0 0 0 / .25); opacity: 0; pointer-events: none; transition: opacity .12s ease-out; }
+.acct-row:hover .acct-ctl, .acct-row:focus-within .acct-ctl, .acct-ctl:has([aria-expanded="true"]) { opacity: 1; pointer-events: auto; }
+@media (hover: none) { .acct-ctl { position: static; margin-left: auto; padding: 0; background: none; box-shadow: none; opacity: 1; pointer-events: auto; } }
 .acct-sw { font: inherit; font-size: 11px; padding: 1px 7px; border: 1px solid var(--line); border-radius: var(--radius-pill); background: var(--surface); color: var(--text); cursor: pointer; }
 .acct-sw:hover, .acct-sw:focus-visible { background: var(--surface-3); }
 .acct-sw[disabled] { opacity: .5; cursor: default; }
