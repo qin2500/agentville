@@ -108,7 +108,9 @@ test('start runs a turn, records the conversation id, then resume passes --conve
   const st = runner.start({ cwd: dir, prompt: 'hello', model: 'gemini-x', name: 'n', accountEnv: { AGENTVILLE_AGENT_TOKEN: 'tok' } })
   assert.equal(st.state, 'running'); assert.ok(st.pid)
   if (!WIN) assert.equal(fs.statSync(path.join(runner.dirOf(st.runId), 'state.json')).mode & 0o777, 0o600)
-  const done = await waitFor(() => { const s = runner.refresh(st.runId); return s.state === 'idle' && s })
+  // The turn is idle as soon as the result event is in; the exit code lands when the process's exit event
+  // arrives, which under load can be a few polls later. Wait for both.
+  const done = await waitFor(() => { const s = runner.refresh(st.runId); return s.state === 'idle' && s.exitCode != null && s })
   assert.equal(done.lastMessage, 'hi'); assert.equal(done.exitCode, 0); assert.match(done.conversationId, /^conv-/)
   assert.equal(done.sessionId, done.conversationId); assert.equal(done.stats.total_tokens, 3)
   const first = calls()[0]

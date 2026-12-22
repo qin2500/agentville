@@ -15,7 +15,7 @@ import { createPermSwitch, withBypass, BYPASS } from '../server/permmode.mjs'
 const JOBS = ['aaaa0001', 'aaaa0002']
 const POOL_ENV = { ANTHROPIC_BASE_URL: 'https://gw.example', ANTHROPIC_AUTH_TOKEN: 'tok', KEEP: '1' }
 
-function setup({ check = (id, live) => ({ ok: live === id }), activity = () => 'idle', pool = false, flags = ['--model', 'claude-opus-5-5'], providerEnv = {}, permBusy, permBusyJob, accountsPatch = {} } = {}) {
+function setup({ check = (id, live) => ({ ok: live === id }), activity = () => 'idle', pool = false, stepped = false, flags = ['--model', 'claude-opus-5-5'], providerEnv = {}, permBusy, permBusyJob, accountsPatch = {} } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'village-acct-fix-'))
   const home = path.join(root, 'claude')
   fs.mkdirSync(path.join(home, 'sessions'), { recursive: true })
@@ -41,30 +41,51 @@ function setup({ check = (id, live) => ({ ok: live === id }), activity = () => '
     ...accountsPatch,
   }
   const clock = { t: 1_000_000 }
+  // `stepped`: the restart queue's sleep (its only use of `sleep`) waits until `step(n)` hands it passes, so the
+  // queue never runs ahead on the fake clock while the test awaits files of its own; `release()` lets it run free.
+  const gate = { left: 0, open: !stepped, wake: null, parked: null }
+  const park = () => new Promise((r) => { gate.wake = r; gate.parked?.() })
+  const sleep = async (ms) => {
+    while (!gate.open && !gate.left) await park()
+    if (!gate.open) gate.left--
+    clock.t += ms
+    await new Promise(setImmediate)
+  }
+  const wake = () => { const w = gate.wake; gate.wake = null; w?.() }
   const calls = []
   const run = async (bin, args) => { if (args[0] === 'respawn') calls.push(args); return { timedOut: false, code: 0, stdout: '', stderr: '' } }
   const dataDir = path.join(root, 'data')
   const account = createAccount({
     dataDir, claudeHome: () => home, accounts, run, bin: async () => '/fake/claude', blocked: () => '',
-    activity: async (short) => activity(short, clock.t), now: () => clock.t, sleep: async (ms) => { clock.t += ms; await new Promise(setImmediate) },
+    activity: async (short) => activity(short, clock.t), now: () => clock.t, sleep,
     idleMs: () => 600_000, everyMs: () => 3_000,
     ...(permBusy && { permBusy }), ...(permBusyJob && { permBusyJob }),
   })
   const agents = JOBS.map((j) => ({ id: `agent-${j}`, jobId: j, live: true, harness: 'claude-code', kind: 'job' }))
   const log = () => fs.readFileSync(path.join(dataDir, 'account-log.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l))
   const jobFile = (short) => path.join(home, 'jobs', short, 'state.json')
-  return { root, home, dataDir, account, agents, calls, clock, log, jobFile, state, slots, idOf: () => idOf(state.live) }
+  // Run `n` more queue passes; resolves once the queue waits for the next one, or has stopped.
+  const step = (n) => new Promise((resolve) => {
+    const done = () => { gate.parked = null; resolve() }
+    gate.left += n
+    gate.parked = () => { if (!gate.left) done() }
+    Promise.resolve(account.settled()).then(done)
+    wake()
+  })
+  const release = () => { gate.open = true; wake(); return account.settled() }
+  return { root, home, dataDir, account, agents, calls, clock, log, jobFile, state, slots, idOf: () => idOf(state.live), step, release }
 }
 
 /**
- * Let the background restart queue run `n` poll passes. The fake sleep advances the fake clock one
- * poll per pass, so a real-time wait would let a fast machine run past the 10-minute idle deadline
- * and give a held job up as "pending"; counting passes keeps the test independent of speed.
+ * Let the background restart queue (of a `stepped` setup) run exactly `n` poll passes. The fake sleep
+ * advances the fake clock one poll per pass; a queue left to run free would race the clock past the
+ * 10-minute idle deadline while the test awaits its own file reads (slow disks: CI) and give a held job
+ * up as "pending". Stepping makes the pass count exact on any machine.
  */
 async function polls(t, n = 5) {
-  const end = t.clock.t + n * 3_000
-  for (let i = 0; t.clock.t < end && i < 10_000; i++) await new Promise(setImmediate)
-  assert.ok(t.clock.t >= end, 'the restart queue kept polling')
+  const start = t.clock.t
+  await t.step(n)
+  assert.equal(t.clock.t - start, n * 3_000, 'the restart queue stopped polling')
 }
 
 test('B1: pruning never removes the newest set holding the pool settings while there is no stash', async () => {
@@ -135,7 +156,7 @@ test('#3: "login rejected" on a token not about to expire is revoked: rolled bac
 
 test('#2: respawnStale queues jobs that hit the limit soon after an account switch, once, idle-gated', async () => {
   let busy = new Set()
-  const t = setup({ activity: (short) => (busy.has(short) ? 'busy' : 'idle') })
+  const t = setup({ stepped: true, activity: (short) => (busy.has(short) ? 'busy' : 'idle') })
   assert.deepEqual((await t.account.respawnStale(['agent-aaaa0001'], t.agents)).queued, [], 'no switch yet')
   await t.account.switchTo({ to: 'B' }, t.agents, { auto: true })
   busy = new Set(JOBS) // both mid turn: nothing is cut off
@@ -150,7 +171,7 @@ test('#2: respawnStale queues jobs that hit the limit soon after an account swit
   assert.deepEqual(st.restarts.map((x) => x.id).sort(), ['aaaa0001', 'aaaa0002'])
   await polls(t)
   busy = new Set()
-  await t.account.settled()
+  await t.release()
   assert.deepEqual(t.calls.map((c) => c[1]).sort(), ['aaaa0001', 'aaaa0002'])
   assert.deepEqual((await t.account.respawnStale(['agent-aaaa0001'], agents)).queued, [], 'once per switch')
 
@@ -200,13 +221,13 @@ test('#7: an account switch or Undo is refused while a permission-mode switch ru
 
 test('#7: a queued restart waits while permmode is working on that job', async () => {
   let held = 'aaaa0001'
-  const t = setup({ pool: true, permBusyJob: (short) => short === held })
+  const t = setup({ pool: true, stepped: true, permBusyJob: (short) => short === held })
   const out = await t.account.switchTo({ to: 'personal' }, t.agents, { auto: true })
   assert.deepEqual(out.results.map((r) => [r.id, r.status]), [['aaaa0001', 'waiting'], ['aaaa0002', 'respawned']])
   await polls(t)
   assert.deepEqual(t.calls.map((c) => c[1]), ['aaaa0002'])
   held = null
-  await t.account.settled()
+  await t.release()
   assert.deepEqual(t.calls.map((c) => c[1]), ['aaaa0002', 'aaaa0001'])
 })
 
