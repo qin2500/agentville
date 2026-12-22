@@ -10,15 +10,19 @@
 //   tier 3 (8–12)  a fourth pier, a curved stone breakwater round the basin with a lighthouse at its tip
 //                  (it sweeps a beam at night) and a beacon on the east mole, a row of warehouses on the
 //                  quay, a crane on every pier, and a tug that escorts each departing ship out of the mouth;
-//   tier 4 (13+)   a fifth pier and longer piers (the basin and breakwater move out to sea), rowboats
-//                  pottering about the basin, and gulls wheeling overhead.
+//   tier 4 (13–20) a fifth pier and longer piers (the basin and breakwater move out to sea), rowboats
+//                  pottering about the basin, and gulls wheeling overhead;
+//   tier 5 (21–30), tier 6 (31–45), tier 7 (46+): the five piers keep lengthening (9, 12, then 15 berth
+//                  units a side against tier 4's 6) and the basin, breakwater and lighthouse move further
+//                  out each time, so a busy fleet's PRs berth instead of riding at anchor. The cove is not
+//                  widened: the port grows out to sea, never into the village.
 // Boats come in three classes by PR size (`size: { additions, deletions, files }`, missing = medium): a
 // dinghy (< 50 lines), a sloop, and a two-masted brig (> 500 lines or > 20 files) that needs a long
 // berth; brigs take the pier-head berths. PRs that find no berth ride at anchor outside.
 // Lifetime `level` (1–5) still adds its touches: lamps on the pier heads (2+), the warehouse (3+), the
 // crane (4+, tier 1; the quay has its own from tier 2) and the flag (5).
 //
-// world.js reserves the site (the cove is cut wide enough for tier 4, so the village never reshuffles
+// world.js reserves the site (the cove is cut wide enough for the five piers, so the village never reshuffles
 // when the tier changes) and calls this file for the art. Everything is drawn in code: models are flat
 // faces in world px (x east, y south, z up), rasterised pixel-exact into cached canvases like iso.js
 // does, so they stay crisp at every zoom. Static pieces are cached per site, tier and level.
@@ -30,7 +34,7 @@ import { createWalkers, line } from './dock-walk.js';
 export const clampLevel = l => Math.min(5, Math.max(1, Math.round(+l) || 1));
 const Q = typeof location !== 'undefined' ? new URLSearchParams(location.search) : new URLSearchParams();
 const DEMO = Q.get('dockdemo') === '1';
-const DEMO_N = (n => (Number.isFinite(n) ? Math.max(0, Math.min(40, n)) : 3))(Number.parseInt(Q.get('prs') ?? '3', 10));
+const DEMO_N = (n => (Number.isFinite(n) ? Math.max(0, Math.min(90, n)) : 3))(Number.parseInt(Q.get('prs') ?? '3', 10));
 const DEMO_LV = clampLevel(Q.get('level') ?? 4);
 const DEMO_TOTAL = (n => (Number.isFinite(n) ? Math.max(0, n) : 0))(Number.parseInt(Q.get('total') ?? '0', 10));
 
@@ -54,9 +58,11 @@ export function shipClass(size) {
 }
 
 // ---------- tiers ----------
-export const tierFor = n => (n <= 3 ? 1 : n <= 7 ? 2 : n <= 12 ? 3 : 4);
+export const MAX_TIER = 7;
+export const tierFor = n => (n <= 3 ? 1 : n <= 7 ? 2 : n <= 12 ? 3 : n <= 20 ? 4 : n <= 30 ? 5 : n <= 45 ? 6 : 7);
 // The harbour's size follows the project's lifetime: PRs ever sailed (`data.total`) reach these tiers and it
-// never shrinks. The PRs loading now can still grow it past that, and only decide how many berths are manned.
+// never shrinks. The PRs loading now can still grow it past that (tiers 5–7 come from the load alone, and shrink
+// back after SHRINK_MS), and only decide how many berths are manned.
 export const LIFETIME_TIER2 = 10, LIFETIME_TIER3 = 40, LIFETIME_TIER4 = 120;
 export const tierForTotal = t => (t >= LIFETIME_TIER4 ? 4 : t >= LIFETIME_TIER3 ? 3 : t >= LIFETIME_TIER2 ? 2 : 1);
 let held = { tier: 1, low: 0 };
@@ -71,7 +77,9 @@ export function harbourTier(data, now = Date.now()) {
 export const resetHarbourTier = () => { held = { tier: 1, low: 0 }; };
 
 // ---------- geometry ----------
-const LAYOUT = [null, { piers: [0], units: 4 }, { piers: [-1, 0, 1], units: 4 }, { piers: [-2, -1, 0, 1], units: 5 }, { piers: [-2, -1, 0, 1, 2], units: 6 }];
+const FIVE = [-2, -1, 0, 1, 2];
+const LAYOUT = [null, { piers: [0], units: 4 }, { piers: [-1, 0, 1], units: 4 }, { piers: [-2, -1, 0, 1], units: 5 }, { piers: FIVE, units: 6 },
+  { piers: FIVE, units: 9 }, { piers: FIVE, units: 12 }, { piers: FIVE, units: 15 }];
 const geoms = new Map();
 /**
  * Where everything stands, in world px. D is the site from layout(): `cx` the main pier's west tile
@@ -80,7 +88,7 @@ const geoms = new Map();
  * slot { lane, u0, cls } lies along its lane, bow out to sea.
  */
 export function harbourGeom(D, tier, level) {
-  const tr = Math.min(4, Math.max(1, tier | 0 || 1)), lv = clampLevel(level), key = `${D.cx},${D.foot},${tr},${lv}`;
+  const tr = Math.min(MAX_TIER, Math.max(1, tier | 0 || 1)), lv = clampLevel(level), key = `${D.cx},${D.foot},${tr},${lv}`;
   if (geoms.has(key)) return geoms.get(key);
   const Lt = LAYOUT[tr], OX = D.cx * T, Yf = D.foot * T, Ys = D.sea * T, QF = Ys + 32, quay = tr >= 2;
   const y0 = quay ? QF + 4 : Ys + 6, Y1 = y0 + Lt.units * U;

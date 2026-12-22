@@ -581,7 +581,7 @@ function dockShore(W) {
   for (const [x, y] of route(W, from, (x, y) => W.path.has(key(x, y)), [D.cx - 14, W.town[1], D.cx + 15, top], [D.cx, W.town[3]], W.inBlock)) W.path.add(key(x, y));
   for (let y = top; y <= D.foot; y++) { W.path.add(key(D.cx, y)); W.path.add(key(D.cx + 1, y)); }
   const b = W.bounds;
-  W.bounds = [Math.min(b[0], D.x0 - 4), b[1], Math.max(b[2], D.x1 + 5), Math.max(b[3], D.sea + 28)];
+  W.bounds = [Math.min(b[0], D.x0 - 4), b[1], Math.max(b[2], D.x1 + 5), Math.max(b[3], D.sea + 43)]; // room to pan to the tier-7 harbour's anchorage and outer buoys (dock-art.js)
 }
 // Plan prop kinds drawn with the R sprite table; every other kind is procedural art (props-art.js).
 const PROP_SPRITE = {

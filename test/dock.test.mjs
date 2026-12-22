@@ -106,3 +106,16 @@ test('harbour size follows lifetime total and never shrinks; load only grows it'
   assert.equal(harbourTier({ total: 0, loading: load(0) }, 2 + 11 * 60e3), 1)
   assert.equal(harbourTier({ total: 45, loading: load(0) }, 2 + 11 * 60e3), 3)
 })
+
+test('harbour tiers 5-7 follow a busy load: longer piers, and the lifetime floor still tops out at tier 4', async () => {
+  globalThis.matchMedia ??= () => ({ matches: false, addEventListener() {}, addListener() {} })
+  const { tierFor, harbourTier, resetHarbourTier, MAX_TIER } = await import('../web/src/dock-art.js')
+  assert.equal(MAX_TIER, 7)
+  assert.deepEqual([12, 13, 20, 21, 30, 31, 45, 46, 200].map(tierFor), [3, 4, 4, 5, 5, 6, 6, 7, 7])
+  const load = (n) => Array.from({ length: n }, (_, i) => ({ id: `#${i}` }))
+  resetHarbourTier()
+  assert.equal(harbourTier({ total: 5000, loading: load(3) }, 0), 4, 'history alone gives tier 4')
+  assert.equal(harbourTier({ total: 5000, loading: load(40) }, 1), 6, '40 loading: tier 6')
+  assert.equal(harbourTier({ total: 5000, loading: load(3) }, 2), 6, 'held while the load drops')
+  assert.equal(harbourTier({ total: 5000, loading: load(3) }, 2 + 11 * 60e3), 4, 'back to the lifetime tier after the hold')
+})

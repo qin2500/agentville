@@ -42,7 +42,7 @@ const lvl = (loading, extra = {}, prev = null, ctx = {}) => def.level({ prs: loa
 test('[har.tiers-1-4-by-prs-loading] classic oracle: tier by PRs loading at 3/4/7/8/12/13', { skip: !classic && 'classic dock-art.js not importable' }, () => {
   classic.resetHarbourTier();
   const t = n => { classic.resetHarbourTier(); return classic.harbourTier({ loading: Array(n).fill({}), total: 0 }, 0); };
-  assert.deepEqual([0, 1, 3, 4, 7, 8, 12, 13, 30].map(t), [1, 1, 1, 2, 2, 3, 3, 4, 4]);
+  assert.deepEqual([0, 1, 3, 4, 7, 8, 12, 13, 20, 21, 30, 31, 45, 46].map(t), [1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7]);
 });
 
 test('[har.shrink-hysteresis-10min] classic oracle: lifetime floor, grow at once, loading shrinks only after 10 min', { skip: !classic && 'classic dock-art.js not importable' }, () => {
