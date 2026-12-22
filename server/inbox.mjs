@@ -16,6 +16,7 @@ import net from 'node:net'
 import path from 'node:path'
 import crypto from 'node:crypto'
 import { readTail } from './fsutil.mjs'
+import { ownerOfTokens, routeOrRefuse } from './owner-registry.mjs'
 
 export const PEER_PROTOCOL = 1
 const CONNECT_MS = 3000
@@ -57,8 +58,18 @@ export function inboxProblem(inbox) {
 
 export const wrap = (text) => `<cross-session-message from-name="Agentville">\n${text}\n</cross-session-message>`
 
-/** Write one frame; resolves { ok, msgId } or { ok:false, detail }. Never retries. */
-export function deliver(inbox, text) {
+/**
+ * Write one frame; resolves { ok, msgId } or { ok:false, detail }. Never retries.
+ * A session another app owns (owner-registry.mjs, by `inbox.sid`) is never written to: the message goes to its owner
+ * (`intent: 'continue'` -> thread.continue, else thread.deliver) when it is connected, and is refused otherwise.
+ */
+export async function deliver(inbox, text, { intent = 'deliver' } = {}) {
+  const owned = ownerOfTokens([inbox?.sid])
+  if (owned) return routeOrRefuse(owned, intent === 'continue' ? 'thread.continue' : 'thread.deliver', { text })
+  return writeFrame(inbox, text)
+}
+
+function writeFrame(inbox, text) {
   const msgId = crypto.randomUUID()
   const frame = JSON.stringify({ type: 'user', message: { role: 'user', content: wrap(text) }, priority: 'next', msg_id: msgId }) + '\n'
   return new Promise((resolve) => {

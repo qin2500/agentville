@@ -47,6 +47,7 @@ import { writeAtomic } from './accounts.mjs'
 import { serializeLike } from './account.mjs'
 import { problem } from './usage-pause.mjs'
 import { selfId as ownSessionId } from './broadcast.mjs'
+import { ownerOfAgent } from './owner-registry.mjs'
 
 export const MIN_TOKENS = 150_000
 export const WARM_MS = 60 * 60e3
@@ -227,6 +228,8 @@ export function createSwitchCompact({
     if (p) return p
     if (agent.kind && agent.kind !== 'job') return 'not a job'
     if (agent.handoffId || skip(agent.id)) return 'handoff'
+    // Another app's session (owner-registry.mjs): its job file and transcript are never rewritten here.
+    if (ownerOfAgent(agent.id, j.short, j.state?.sessionId, j.state?.resumeSessionId)) return 'managed by Agentville Code'
     const st = j.state || {}
     const stopped = STOPPED_DETAIL.test(String(st.detail || '').trim())
     if (!stopped && (st.tempo === 'blocked' || st.state === 'blocked' || (typeof st.needs === 'string' && st.needs.trim()))) return 'asking'

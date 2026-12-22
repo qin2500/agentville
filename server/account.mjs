@@ -275,8 +275,10 @@ export function createAccount({
   accounts: injectedAccounts, run: runCmd = run, bin: findBin = claudeBin, blocked: isBlocked = switchingBlocked,
   activity, now: clock = Date.now, sleep: nap = sleep, idleMs = idleMaxMs, everyMs = pollMs,
   permBusy = () => false, permBusyJob = () => false, companyBlock = defaultCompanyBlock,
-  compactor: injectedCompactor, onProfile = async () => null, stopped,
+  compactor: injectedCompactor, onProfile = async () => null, stopped, onSwitched = () => {},
 }) {
+  // Told after a switch or an undo changed the login (t3-bridge.mjs: account.switched). Never waits, never throws.
+  const switched = (info) => { try { Promise.resolve(onSwitched({ at: clock(), ...info })).catch(() => {}) } catch { /* a listener's problem */ } }
   const stashFile = path.join(dataDir, 'pool-profile.json')
   const backupRoot = path.join(dataDir, 'account-backups')
   const plans = new Map()
@@ -1092,6 +1094,7 @@ export function createAccount({
       lastSwitch = { at: clock(), kind: toProfile === from ? 'account' : 'profile', target: expected, respawned: new Set(restartedHere), drift: null }
       busy = false
       drain(bin)
+      switched({ profile: toProfile, reason: 'switch' })
       return { to: body.to, restored: false, results, sessions, ...verified, compaction, ...(vpn && { vpn }) }
     } finally { busy = false }
   }
@@ -1131,6 +1134,7 @@ export function createAccount({
       const meta = await restore(path.join(backupRoot, sets.at(-1)))
       const profile = profileOf(await readSettings())
       await audit({ action: 'undo', backup: sets.at(-1), profile })
+      switched({ profile, reason: 'undo' })
       return { profile, restoredFrom: meta.reason }
     } finally { busy = false }
   }

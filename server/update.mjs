@@ -15,6 +15,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { execFile, spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
+import { releaseLock } from './engine.mjs'
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const API = 'https://api.github.com'
@@ -87,6 +88,7 @@ export function restartSelf(server) {
   }
   const tty = !!(process.stdout.isTTY || process.stdin.isTTY)
   const again = () => {
+    releaseLock() // the new copy takes the engine lock (engine.mjs) while this one may still be alive
     const child = spawn(process.execPath, [...process.execArgv, ...process.argv.slice(1)], {
       cwd: process.cwd(), env: process.env, detached: !tty, stdio: tty ? 'inherit' : ['ignore', 1, 2],
     })

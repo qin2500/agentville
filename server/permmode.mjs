@@ -14,6 +14,7 @@ import fsp from 'node:fs/promises'
 import path from 'node:path'
 import { claudeBin as findClaude, jobActivity, liveSince, run as runClaude, serializeLike, switchingBlocked, waitForIdle } from './account.mjs'
 import { writeAtomic } from './accounts.mjs'
+import { MANAGED, ownerOfTokens } from './owner-registry.mjs'
 
 export const BYPASS = 'bypassPermissions'
 const SHORT = /^[0-9a-f]{8}$/
@@ -120,6 +121,8 @@ export function createPermSwitch({
     const why = blocked()
     if (why) throw fail(501, why)
     if (!SHORT.test(short || '')) throw fail(409, 'Not a background job')
+    // Before its job file is touched: a session another app owns keeps its mode (owner-registry.mjs).
+    if (ownerOfTokens([short])) throw fail(409, MANAGED)
     if (reopened) throw fail(409, 'Open in a terminal: change its mode there')
     if (switching) throw fail(409, 'A mode switch is already running')
     if (busy()) throw fail(409, 'An account switch is running; try again when it finishes')

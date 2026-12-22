@@ -14,6 +14,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { execTarget } from './platform.mjs'
+import { MANAGED, ownerOfArgv, ownerOfCommandLine } from './owner-registry.mjs'
 
 /** PATHEXT entries to try on Windows, `.exe` first (a real binary beats its `.cmd` shim). */
 function winExts(env) {
@@ -101,6 +102,8 @@ export function terminalAppLaunch(cwd, argv) {
  */
 export function runAppleScript(launch, cwd, timeout = 15000) {
   if (process.platform === 'win32') return Promise.resolve({ ok: false, error: 'Not supported on Windows' })
+  // Never a window on a session another app owns (owner-registry.mjs): the command line names it.
+  if ((launch?.args || []).some((a) => ownerOfCommandLine(a))) return Promise.resolve({ ok: false, error: MANAGED })
   const app = launch.app || 'The terminal'
   return new Promise((resolve) => {
     execFile(launch.executable, launch.args, { cwd, timeout, maxBuffer: 16384 }, (err, stdout, stderr) => {
@@ -185,6 +188,7 @@ export async function openInTerminal(term, argv, cwd) {
     return { ok: false, error: 'Invalid launch command' }
   }
   if (!term) return { ok: false, error: 'No supported terminal' }
+  if (ownerOfArgv(argv)) return { ok: false, error: MANAGED }
   if (term.kind === 'ghostty-mac') return runAppleScript(ghosttyMacLaunch(term.bin, cwd, argv), cwd)
   if (term.kind === 'terminal-app') return runAppleScript(terminalAppLaunch(cwd, argv), cwd)
   if (term.kind === 'wt' || term.kind === 'cmd-start') {

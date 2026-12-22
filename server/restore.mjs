@@ -261,7 +261,7 @@ export function createRestore({ dataDir, claudeHome, execFile: execImpl = execFi
       if (!s?.sessionId || !alive(s.pid)) continue
       out.set(s.sessionId, {
         jobId: typeof s.jobId === 'string' ? s.jobId : null,
-        inbox: typeof s.messagingSocketPath === 'string' ? { sock: s.messagingSocketPath, proto: s.peerProtocol } : null,
+        inbox: typeof s.messagingSocketPath === 'string' ? { sock: s.messagingSocketPath, proto: s.peerProtocol, sid: s.sessionId } : null,
       })
     }
     return out
@@ -379,7 +379,7 @@ export function createRestore({ dataDir, claudeHome, execFile: execImpl = execFi
   function exec(bin, args, { cwd, env }) {
     return new Promise((resolve) => {
       launch(bin, args, { cwd, env, timeout: RUN_MS, maxBuffer: 256 * 1024 }, (err, stdout, stderr) => {
-        resolve({ code: err ? (typeof err.code === 'number' ? err.code : 1) : 0, timedOut: Boolean(err?.killed), unsafe: err?.code === 'ECMDUNSAFE', out: `${stdout || ''}\n${stderr || ''}` })
+        resolve({ code: err ? (typeof err.code === 'number' ? err.code : 1) : 0, timedOut: Boolean(err?.killed), unsafe: err?.code === 'ECMDUNSAFE', owned: err?.code === 'EOWNED' ? err.message : '', out: `${stdout || ''}\n${stderr || ''}` })
       }, execImpl)
     })
   }
@@ -393,7 +393,7 @@ export function createRestore({ dataDir, claudeHome, execFile: execImpl = execFi
       await sleep(250)
     }
   }
-  const failText = (what, r) => (r.unsafe ? `${what} refused: ${CMD_UNSAFE.charAt(0).toLowerCase()}${CMD_UNSAFE.slice(1)}` : r.timedOut ? `${what} timed out` : `${what} failed (exit ${r.code})`)
+  const failText = (what, r) => (r.owned ? r.owned : r.unsafe ? `${what} refused: ${CMD_UNSAFE.charAt(0).toLowerCase()}${CMD_UNSAFE.slice(1)}` : r.timedOut ? `${what} timed out` : `${what} failed (exit ${r.code})`)
 
   /**
    * Runs confirmed plans one at a time. Each result: `{ id, short, status: 'restored' | 'running' |

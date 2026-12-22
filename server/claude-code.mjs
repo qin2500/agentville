@@ -300,7 +300,8 @@ async function liveSessions() {
       status: typeof s.status === 'string' ? s.status : '',
       waitingFor: typeof s.waitingFor === 'string' ? s.waitingFor : '',
       cwd: typeof s.cwd === 'string' ? s.cwd : '', // a forked or compacted transcript can lack one
-      inbox: typeof s.messagingSocketPath === 'string' ? { sock: s.messagingSocketPath, proto: s.peerProtocol } : null,
+      // `sid`: the session it belongs to, so deliver() can tell when another app owns it (owner-registry.mjs).
+      inbox: typeof s.messagingSocketPath === 'string' ? { sock: s.messagingSocketPath, proto: s.peerProtocol, sid: s.sessionId } : null,
       // 'interactive' (a terminal) or 'bg' (a background job), and when it last started or changed status.
       kind: typeof s.kind === 'string' ? s.kind : '',
       activeAt: Math.max(stamp(s.statusUpdatedAt), stamp(s.startedAt)),

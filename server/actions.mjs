@@ -13,6 +13,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { findExecutable } from './terminal.mjs'
 import { cliDirs, execTarget, quoteForShell } from './platform.mjs'
+import { ownerOfArgv, routeOrRefuse } from './owner-registry.mjs'
 
 const HOME = os.homedir()
 const RUN_MS = 60_000
@@ -45,8 +46,20 @@ export const CMD_UNSAFE = "It can't be passed safely to claude.cmd: remove line 
  * Windows), hidden, never through a shell otherwise. Never throws: a refused argv (execTarget
  * throws on CR/LF/NUL and `%…%`) or a spawn that throws reaches `cb` as an error with code
  * 'ECMDUNSAFE' / its own code. `exec` is injectable for tests.
+ *
+ * Every `claude` run that acts on a session comes through here (actions, account-switch and permission-mode
+ * respawns, restore). One aimed at a session another app owns (owner-registry.mjs) never runs: `claude stop` goes to
+ * the owner as thread.stop when it is connected; everything else (respawn, resume, fork, attach) is refused. Either
+ * way `cb` gets code 'EOWNED' and the reason on failure, or success with empty output when the owner stopped it.
  */
 export function launch(bin, args, opts, cb, exec = execFile) {
+  const owned = ownerOfArgv(args)
+  if (owned) {
+    routeOrRefuse(owned, args[0] === 'stop' ? 'thread.stop' : null).then((r) => {
+      cb(r.ok ? null : Object.assign(new Error(r.detail), { code: 'EOWNED' }), '', '')
+    })
+    return null
+  }
   let t
   try { t = execTarget(bin, args) } catch {
     process.nextTick(() => cb(Object.assign(new Error(CMD_UNSAFE), { code: 'ECMDUNSAFE' }), '', ''))
@@ -196,6 +209,7 @@ export async function run(plan, { exec = execFile, bin: findBin = claudeBin } = 
       const out = `${stdout || ''}\n${stderr || ''}`
       const jobId = /(?:backgrounded ·|claude (?:attach|logs|stop))\s+([0-9a-f]{8})\b/.exec(out)?.[1] || (plan.kind === 'stop' ? plan.jobId : null)
       if (err?.code === 'ECMDUNSAFE') return resolve({ ok: false, error: CMD_UNSAFE })
+      if (err?.code === 'EOWNED') return resolve({ ok: false, error: err.message })
       if (err) return resolve({ ok: false, error: err.killed ? 'Claude Code took too long to answer' : `Claude Code exited with code ${typeof err.code === 'number' ? err.code : 1}` })
       resolve({ ok: true, jobId })
     }, exec)

@@ -1,0 +1,265 @@
+/**
+ * The bridge to Agentville Code (a T3 Code fork): a local-only WebSocket at /api/t3/bridge, on only with
+ * AGENTVILLE_ENGINE_BRIDGE=1. One peer at a time (a new connection replaces the old one).
+ *
+ * From the fork (JSON text frames):
+ *   { type: 'threads.replace', environmentId?, threads: [fact…] }       the full list (for that environment)
+ *   { type: 'threads.patch', environmentId?, upsert: [fact…], remove: [threadId…] }
+ *   { type: 'result', id, ok, detail? }                                   the answer to one request below
+ * To the fork:
+ *   { type: 'account.switched', at, profile, reason }
+ *   { type: 'thread.deliver' | 'thread.stop' | 'thread.continue', id, environmentId, threadId, providerThreadId, text? }
+ *
+ * A thread fact is metadata only, never conversation text. Anything not listed in cleanThread() is dropped:
+ *   { environmentId, threadId, providerThreadId, provider, providerInstance, title, projectPath, parentThreadId,
+ *     runStatus: 'running' | 'idle' | 'error', needsYou: null | 'approval' | 'question', settled, updatedAt }
+ * Each fact with a providerThreadId (the native session id) is registered as owned (owner-registry.mjs), which is
+ * permanent. A scanned agent with that native id is tagged `owner: 't3'`, `t3: { environmentId, threadId }`; a thread no
+ * scan sees becomes a synthetic agent (harness 't3', id `t3:<environmentId>:<threadId>`), bucketed per the plan:
+ * running -> building; approval or question -> stalled "Needs a click"; error -> stalled; turn ended and unsettled ->
+ * stalled "awaiting your reply"; settled -> resting.
+ */
+import crypto from 'node:crypto'
+import path from 'node:path'
+import { WebSocketServer } from 'ws'
+import { isLocalRequest } from './local-request.mjs'
+import { bridgeEnabled, nativeId } from './owner-registry.mjs'
+import { projectOf } from './fsutil.mjs'
+
+export const BRIDGE_PATH = '/api/t3/bridge'
+const MAX_FRAME = 4 * 1024 * 1024
+const MAX_THREADS = 5000
+export const REQUEST_MS = 15_000
+const KEY = /^[A-Za-z0-9][\w.:-]{0,127}$/
+const NATIVE = /^[A-Za-z0-9][\w.:-]{2,127}$/
+const STATUSES = new Set(['running', 'idle', 'error'])
+const NEEDS = new Set(['approval', 'question'])
+
+const oneLine = (v, max) => (typeof v === 'string' ? v.replace(/[\u0000-\u001f\u007f\u0085\u2028\u2029]+/g, ' ').trim().slice(0, max) : '')
+
+/** One thread fact from the fork -> the metadata we keep, or null. `environmentId` from the frame fills a gap. */
+export function cleanThread(t, environmentId = null) {
+  if (!t || typeof t !== 'object') return null
+  const env = typeof t.environmentId === 'string' && KEY.test(t.environmentId) ? t.environmentId : (typeof environmentId === 'string' && KEY.test(environmentId) ? environmentId : null)
+  const threadId = typeof t.threadId === 'string' && KEY.test(t.threadId) ? t.threadId : null
+  if (!env || !threadId) return null
+  const projectPath = typeof t.projectPath === 'string' && t.projectPath.length <= 1024 && path.isAbsolute(t.projectPath) && !/[\u0000-\u001f]/.test(t.projectPath) ? t.projectPath : null
+  return {
+    environmentId: env,
+    threadId,
+    providerThreadId: typeof t.providerThreadId === 'string' && NATIVE.test(t.providerThreadId) ? t.providerThreadId : null,
+    provider: typeof t.provider === 'string' && /^[a-z][\w-]{0,39}$/.test(t.provider) ? t.provider : null,
+    providerInstance: typeof t.providerInstance === 'string' && KEY.test(t.providerInstance) ? t.providerInstance : null,
+    title: oneLine(t.title, 120),
+    projectPath,
+    parentThreadId: typeof t.parentThreadId === 'string' && KEY.test(t.parentThreadId) ? t.parentThreadId : null,
+    runStatus: STATUSES.has(t.runStatus) ? t.runStatus : 'idle',
+    needsYou: NEEDS.has(t.needsYou) ? t.needsYou : null,
+    settled: t.settled === true,
+    updatedAt: Number.isFinite(t.updatedAt) && t.updatedAt > 0 ? t.updatedAt : 0,
+  }
+}
+
+export const syntheticId = (t) => `t3:${t.environmentId}:${t.threadId}`
+
+/** A thread no scan sees -> a fact for classify.mjs that lands in the plan's bucket. */
+export function syntheticFact(t, { parentId = null, now = Date.now() } = {}) {
+  const needs = Boolean(t.needsYou)
+  const lifecycle = t.runStatus === 'running' ? 'running' : t.runStatus === 'error' ? 'failed' : t.settled ? 'closed' : 'idle'
+  return {
+    id: syntheticId(t),
+    harness: 't3',
+    ...(['claude', 'codex', 'gemini'].includes(t.provider) && { provider: t.provider }),
+    kind: 'session',
+    name: t.title,
+    nickname: '',
+    title: t.title,
+    titleName: t.title,
+    project: projectOf(t.projectPath),
+    cwd: t.projectPath,
+    parentId,
+    live: t.runStatus === 'running' || needs,
+    lastActivityAt: t.updatedAt || now,
+    sizeBytes: 0,
+    lifecycle: needs ? 'idle' : lifecycle,
+    needsUser: needs,
+    needsUserSource: 'tool',
+    prompt: t.needsYou === 'approval' ? 'permission' : t.needsYou === 'question' ? 'question' : null,
+    errorReason: t.runStatus === 'error' && !needs ? 'Hit an error' : undefined,
+    prs: [],
+    resume: null,
+    owner: 't3',
+    t3: { environmentId: t.environmentId, threadId: t.threadId },
+  }
+}
+
+/** The tokens that name a scanned agent's session: its native id, its current transcript, its job, a reopened session. */
+export function tokensOf(f) {
+  return [...new Set([nativeId(f.id), f.fork?.sid, f.reopened, f.jobId, f.sessionId].filter((x) => typeof x === 'string' && x))]
+}
+
+export function createT3Bridge({ owners, enabled = bridgeEnabled(), log = (m) => console.warn(m), requestMs = REQUEST_MS } = {}) {
+  const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_FRAME, perMessageDeflate: false })
+  const threads = new Map() // `${environmentId}\u0000${threadId}` -> clean fact
+  const pending = new Map() // request id -> { resolve, timer }
+  let peer = null
+  let lastMergeKeys = new Map() // synthetic agent id -> thread (from the last merge)
+  const keyOf = (t) => `${t.environmentId}\u0000${t.threadId}`
+
+  const connected = () => Boolean(peer && peer.readyState === 1)
+  const sendPeer = (obj) => { if (!connected()) return false; try { peer.send(JSON.stringify(obj)); return true } catch { return false } }
+
+  function settleAll(detail) {
+    for (const [id, p] of pending) { clearTimeout(p.timer); p.resolve({ ok: false, detail }); pending.delete(id) }
+  }
+
+  function remember(t) {
+    if (!threads.has(keyOf(t)) && threads.size >= MAX_THREADS) return
+    threads.set(keyOf(t), t)
+    if (t.providerThreadId) owners.register(t.providerThreadId, { owner: 't3', environmentId: t.environmentId, threadId: t.threadId, provider: t.provider })
+  }
+
+  function onMessage(msg) {
+    if (!msg || typeof msg !== 'object') return
+    if (msg.type === 'threads.replace' && Array.isArray(msg.threads)) {
+      const env = typeof msg.environmentId === 'string' && KEY.test(msg.environmentId) ? msg.environmentId : null
+      for (const [k, t] of threads) if (!env || t.environmentId === env) threads.delete(k)
+      for (const raw of msg.threads.slice(0, MAX_THREADS)) { const t = cleanThread(raw, env); if (t) remember(t) }
+      return
+    }
+    if (msg.type === 'threads.patch') {
+      const env = typeof msg.environmentId === 'string' && KEY.test(msg.environmentId) ? msg.environmentId : null
+      for (const raw of Array.isArray(msg.upsert) ? msg.upsert.slice(0, MAX_THREADS) : []) { const t = cleanThread(raw, env); if (t) remember(t) }
+      for (const r of Array.isArray(msg.remove) ? msg.remove : []) {
+        const e = typeof r === 'object' && r ? r.environmentId : env
+        const id = typeof r === 'object' && r ? r.threadId : r
+        if (typeof e === 'string' && typeof id === 'string') threads.delete(`${e}\u0000${id}`)
+      }
+      return
+    }
+    if (msg.type === 'result' && typeof msg.id === 'string') {
+      const p = pending.get(msg.id)
+      if (!p) return
+      pending.delete(msg.id)
+      clearTimeout(p.timer)
+      p.resolve({ ok: msg.ok === true, detail: oneLine(msg.detail, 200) })
+    }
+  }
+
+  function attach(ws) {
+    if (peer) { const old = peer; peer = null; settleAll('Agentville Code reconnected'); try { old.close(4000, 'replaced') } catch { /* gone */ } }
+    peer = ws
+    ws.on('error', () => {})
+    ws.on('message', (data, isBinary) => {
+      if (isBinary || peer !== ws) return
+      let msg
+      try { msg = JSON.parse(String(data)) } catch { return }
+      try { onMessage(msg) } catch (e) { log(`[t3-bridge] bad message: ${e?.message || e}`) }
+    })
+    ws.on('close', () => {
+      if (peer !== ws) return
+      peer = null
+      settleAll('Agentville Code disconnected')
+      threads.clear() // ownership stays in the registry; only the live thread list goes
+    })
+  }
+
+  const reject = (socket, status, text) => {
+    try { socket.end(`HTTP/1.1 ${status} ${text}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`) } catch { /* gone */ }
+  }
+
+  /** The HTTP upgrade for BRIDGE_PATH (true when handled, accepted or refused); false for any other path. */
+  function handleUpgrade(req, socket, head) {
+    let url
+    try { url = new URL(req.url, 'http://local') } catch { return false }
+    if (url.pathname !== BRIDGE_PATH) return false
+    socket.on?.('error', () => {})
+    if (!enabled) { reject(socket, 404, 'Not Found'); return true }
+    if (!isLocalRequest(req)) { reject(socket, 403, 'Forbidden'); return true }
+    wss.handleUpgrade(req, socket, head, attach)
+    return true
+  }
+
+  /** owner-registry.mjs router: send one request; resolves { ok, detail } (or null when not connected). */
+  function request(kind, entry, payload = {}) {
+    if (!connected()) return null
+    const id = crypto.randomUUID()
+    const frame = { type: kind, id, environmentId: entry?.environmentId || null, threadId: entry?.threadId || null, providerThreadId: entry?.sid || null,
+      ...(typeof payload.text === 'string' && { text: payload.text }) }
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => { pending.delete(id); resolve({ ok: false, detail: 'Agentville Code did not answer' }) }, requestMs)
+      timer.unref?.()
+      pending.set(id, { resolve, timer })
+      if (!sendPeer(frame)) { clearTimeout(timer); pending.delete(id); resolve({ ok: false, detail: 'Agentville Code disconnected' }) }
+    })
+  }
+  owners.router = { request }
+
+  /**
+   * Scan facts in, synthetic facts out. Tags each scanned fact the bridge or the registry says is owned
+   * (`owner`, `t3`), records the aliases it learns (job short ids, continuations), and returns one synthetic fact per
+   * thread no scan sees.
+   */
+  function merge(facts, now = Date.now()) {
+    const byToken = new Map()
+    for (const f of facts) for (const tok of tokensOf(f)) if (!byToken.has(tok)) byToken.set(tok, f)
+    const agentOfThread = new Map() // thread key -> agent id
+    const unmatched = []
+    for (const t of threads.values()) {
+      const f = t.providerThreadId && byToken.get(t.providerThreadId)
+      if (!f) { unmatched.push(t); continue }
+      f.owner = 't3'
+      f.t3 = { environmentId: t.environmentId, threadId: t.threadId }
+      agentOfThread.set(keyOf(t), f.id)
+      owners.register(t.providerThreadId, { owner: 't3', environmentId: t.environmentId, threadId: t.threadId, provider: t.provider,
+        aliases: tokensOf(f).filter((x) => x !== t.providerThreadId) })
+    }
+    for (const f of facts) {
+      if (f.owner) continue
+      const e = owners.lookup(tokensOf(f))
+      if (e) { f.owner = e.owner || 't3'; f.t3 = { environmentId: e.environmentId, threadId: e.threadId } }
+    }
+    const parentOf = (t) => {
+      if (!t.parentThreadId) return null
+      const k = `${t.environmentId}\u0000${t.parentThreadId}`
+      return agentOfThread.get(k) || (threads.has(k) ? syntheticId(threads.get(k)) : null)
+    }
+    // A delegated child thread is a sub in its lead's yard.
+    for (const f of facts) {
+      if (!f.t3 || f.parentId) continue
+      const t = threads.get(`${f.t3.environmentId}\u0000${f.t3.threadId}`)
+      const p = t && parentOf(t)
+      if (p && p !== f.id) f.parentId = p
+    }
+    lastMergeKeys = new Map(unmatched.map((t) => [syntheticId(t), t]))
+    return unmatched.map((t) => syntheticFact(t, { parentId: parentOf(t), now }))
+  }
+
+  /** Copy `owner` and `t3` from the facts onto the built agents (classify.mjs lists its fields explicitly). */
+  function annotate(agents, facts) {
+    const byId = new Map(facts.filter((f) => f.owner).map((f) => [f.id, f]))
+    for (const a of agents) {
+      const f = byId.get(a.id)
+      if (f) { a.owner = f.owner; a.t3 = f.t3 || null }
+    }
+  }
+
+  /** A synthetic agent's hit for routeOrRefuse: { registry, entry } or null. */
+  function hitFor(agentId) {
+    const t = lastMergeKeys.get(agentId)
+    return t ? { registry: owners, entry: { sid: t.providerThreadId, environmentId: t.environmentId, threadId: t.threadId, owner: 't3' } } : null
+  }
+
+  return {
+    handleUpgrade,
+    request,
+    merge,
+    annotate,
+    hitFor,
+    connected,
+    accountSwitched: ({ at = Date.now(), profile = null, reason = 'switch' } = {}) => sendPeer({ type: 'account.switched', at, profile, reason }),
+    status: () => ({ enabled, connected: connected(), threads: threads.size, owned: owners.size() }),
+    threads: () => [...threads.values()],
+    closeAll() { settleAll('Agentville is closing'); if (peer) { try { peer.terminate() } catch { /* gone */ } peer = null }; owners.router = null },
+  }
+}

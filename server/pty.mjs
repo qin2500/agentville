@@ -24,6 +24,7 @@ import path from 'node:path'
 import { createRequire } from 'node:module'
 import { WebSocketServer } from 'ws'
 import { isLocalRequest } from './local-request.mjs'
+import { MANAGED, ownerOfArgv } from './owner-registry.mjs'
 import { createScreen, validSize, MIN_COLS } from './term-screen.mjs'
 
 const TICKET_MS = 30_000
@@ -112,6 +113,8 @@ export function createTerminals({ idleMs = IDLE_MS, endWaitMs = END_WAIT_MS, scr
       if (!Array.isArray(argv) || !argv.length || !path.isAbsolute(argv[0]) || !path.isAbsolute(cwd || '')) {
         throw Object.assign(new Error('Invalid launch command'), { status: 500 })
       }
+      // A session another app owns (owner-registry.mjs) is never resumed or attached here.
+      if (ownerOfArgv(argv)) throw Object.assign(new Error(MANAGED), { status: 409 })
       // Tests may only ever run a fake CLI from the directory they name.
       const fakes = process.env.AGENTVILLE_FAKE_BIN
       if (testing() && !(fakes && path.dirname(argv[0]) === path.resolve(fakes))) {
