@@ -109,6 +109,7 @@
 import fsp from 'node:fs/promises'
 import path from 'node:path'
 import { writeAtomic } from './accounts.mjs'
+import { pickReset } from './free-reset.mjs'
 import { project, projectWeekly, weeklyPerFive, binding, RATIO_PRIOR } from './projection.mjs'
 
 export const OUT_AT = 99 // % used: the account is really out (the only thing that moves us off a manual pick)
@@ -545,7 +546,7 @@ export function blockedUntil({ active, activeUsage, saved, usage, now, onWork = 
  * `restarted`: agent ids just restarted on a compacted session, nudged even if their limit stop is no longer recorded);
  * `holding()`: true while the fleet is paused for usage (usage-pause.mjs): no "continue" nudge and no stale-login respawn then.
  */
-export function createSampler({ dataDir, provider = 'claude', file: fileName = 'autoswitch.json', tuning = {}, account, agents, network, nudge = null, holding = () => false, now = Date.now, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) }) {
+export function createSampler({ dataDir, provider = 'claude', file: fileName = 'autoswitch.json', tuning = {}, account, agents, network, nudge = null, freeReset = null, holding = () => false, now = Date.now, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) }) {
   const file = path.join(dataDir, fileName)
   const T = { SWITCH_AT, ...tuning }
   const decideT = (o) => decide({ ...o, tuning })
@@ -917,7 +918,13 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     const usage = usageMap(all.accounts, company, at)
     const d = decideT({ ...base, usage, busy: account.isBusy() })
     if (d.waitUntil && state.waitUntil !== d.waitUntil) { state.waitUntil = d.waitUntil; state.waitSetAt = at; await save() }
-    if (d.why === NO_TARGET_WHY && hardOut(reserveFor(eff, u.id, base.lowPriority, company, base.reserves, seat.company), base.limitHit, tuning)) { // really out, and every other account is too: say so
+    const nowhere = d.why === NO_TARGET_WHY && hardOut(reserveFor(eff, u.id, base.lowPriority, company, base.reserves, seat.company), base.limitHit, tuning)
+    // Every account is out: spend a free reset (on this account or another) before the shared pool.
+    if ((nowhere || (d.action === 'switch' && d.to === 'pool')) && !account.isBusy()) {
+      const r = await resetFirst({ at, from: u.id, info, all, why: d.action === 'switch' ? d.why : 'limit', skip: resetSkip(company, base) })
+      if (r) return r
+    }
+    if (nowhere) { // really out, and every other account is too: say so
       return { ...d, blocked: { why: 'all accounts low', until: blockedUntil({ ...base, activeUsage: eff, usage }), account: u.id, accounts: saved.length } }
     }
     if (d.action !== 'switch') return d
@@ -954,6 +961,11 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
       if (d.action === 'switch') return autoSwitch(d, 'pool', at, { active: { id: 'pool' }, limitHit: [] }, all)
     }
     if (d.why !== 'on the pool: no account has room yet') return d
+    // On the pool with nowhere to go: a free reset (each account tried at most every RESET_RETRY_MS) gets off it.
+    if (!account.isBusy()) {
+      const r = await resetFirst({ at, from: 'pool', info: { active: { id: 'pool' }, limitHit: [] }, all: await account.accounts.usage(), why: 'off_pool', skip: resetSkip(company, base) })
+      if (r) return r
+    }
     const since = await account.lastChangeAt()
     const stops = (await agents()).filter((a) => a.live && a.bucket !== 'resting' && poolStop(a, since))
     if (!stops.length) return d
@@ -971,6 +983,39 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     if (at <= since) return false
     const started = a.liveSince || 0
     return !started || (started > since && at > started + RESTART_SETTLE_MS)
+  }
+
+  /** Accounts a free reset is never spent on: company seats (their own last-resort rules), quarantine ones on the work Wi-Fi. */
+  const resetSkip = (company, base) => new Set([...company, ...(base.onWork && base.quarantine ? base.quarantine : [])])
+  const resetTried = new Map() // account id -> when an automatic attempt there used nothing (free-reset.mjs RESET_RETRY_MS)
+
+  /**
+   * Every account is out: spend a free reset (free-reset.mjs pickReset: the grant ending soonest, on an account it
+   * refills) and go there, before the pool. At most two attempts per tick (each runs Claude Code for up to a minute).
+   * Returns the tick's result, or null when no reset was used (the caller goes on to the pool, or says blocked).
+   * `state.lastReset` records the latest attempt for the menu.
+   */
+  async function resetFirst({ at, from, info, all, why, skip }) {
+    if (!freeReset || provider !== 'claude') return null
+    const labels = new Map((await account.accounts.load()).map((a) => [a.id, a.label]))
+    for (let n = 0; n < 2; n++) {
+      const pick = pickReset({ accounts: all?.accounts || [], skip, tried: resetTried, now: at })
+      if (!pick) return null
+      let r
+      try { r = await freeReset.spend(pick.id, pick.grant.id) } catch (e) { r = { outcome: 'failed', message: e?.message || 'Failed' } }
+      const label = labels.get(pick.id) || ''
+      state.lastReset = { at, id: pick.id, label, grant: pick.grant.label, outcome: r.outcome, message: r.message, auto: true }
+      if (r.outcome !== 'used') { resetTried.set(pick.id, at); await save(); continue }
+      if (pick.id === from) { // the active account itself was refilled: stay
+        state.last = { at, from, to: from, fromLabel: label, toLabel: label, why: 'free_reset', note: `free reset used on ${label || 'this account'}` }
+        await save()
+        return { action: 'none', why: 'free reset used', result: state.last }
+      }
+      await save()
+      const fresh = await account.accounts.usage({ fresh: true })
+      return autoSwitch({ action: 'switch', to: pick.id, why, note: `free reset used on ${label || 'that account'}` }, from, at, info, fresh)
+    }
+    return null
   }
 
   /** Audit reason for the switch: 'projected' | 'out' | 'limit' | 'rebalance' (the 10 s network rule: 'quarantine' | 'prefer'). */
@@ -1099,7 +1144,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
   async function info() {
     await load()
     const tb = state.tooBig
-    return { provider, enabled: state.enabled, last: state.last || null, cooldownUntil: state.lastAutoAt ? state.lastAutoAt + COOLDOWN_MS : null,
+    return { provider, enabled: state.enabled, last: state.last || null, lastReset: state.lastReset || null, cooldownUntil: state.lastAutoAt ? state.lastAutoAt + COOLDOWN_MS : null,
       // too_big (the Keychain item is full) first; otherwise every account is out: { why, until (ms, or null when unknown) }.
       blocked: tb ? { reason: 'too_big', size: tb.size ?? headroom?.size ?? null, max: tb.max ?? headroom?.max ?? null }
         : state.stuck ? { why: state.stuck.why, until: state.stuck.until ?? null } : null,

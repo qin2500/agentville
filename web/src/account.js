@@ -8,6 +8,7 @@ import { icon, esc } from './ui.js';
 import { pauseToggleHTML } from './usage-pause.js';
 import { createAccountMenu } from './acctmenu.js';
 import { patchAccount, LOW_PRIORITY_TIP, RESERVE_TIP, needsSignIn } from './acct-items.js';
+import { kindLabel, remainingGrants, resetSummary } from './free-reset-view.js';
 import { resetGlow } from './reset-glow.js';
 import { accountTally, tallyHTML } from './acct-count.js';
 import { handoffsHTML, loadHandoffs, handoffAction } from './handoffs.js';
@@ -156,6 +157,8 @@ export function createAccount(app, { open: openAgent, termName }) {
   const glowText = g => g.reserved ? `10% kept for you · ${g.resetsAt ? `back in ${until(g.resetsAt)}` : 'back time unknown'}` : `${g.state === 'week' ? 'week' : '5-hour'} ${g.low ? 'almost out' : 'out'} · ${g.resetsAt ? `${g.low ? 'resets' : 'back'} in ${until(g.resetsAt)}` : g.low ? 'reset time unknown' : 'back time unknown'}`;
   const glowTip = g => g.low ? `${g.state === 'week' ? 'Weekly' : '5-hour'} limit almost reached; ${glowText(g)}. The tint fills as the window nears its reset.` : g.reserved ? `${glowText(g)}. Agentville stops using a low-priority account here so you always have some left.` : g.state === 'week' ? `Weekly limit reached; ${glowText(g)}. The tint fills as the week window nears its reset.` : `5-hour limit reached; ${glowText(g)}. The tint fills as the window nears its reset.`;
   function rowHTML({ id, name, tip, plan, active, switchBtn, actions, usage, edit, quarantine, lowPriority, weeklyReserve, company, menu, sub }) {
+    const reset = resetSummary(A.usage.get(id)?.resets);
+    const resetPill = reset ? `<span class="acct-pill reset${reset.urgent ? ' urgent' : ''}" title="${esc(reset.tip)}">${esc(reset.pill)}</span>` : '';
     const pills = `${plan ? `<span class="acct-pill">${esc(plan)}</span>` : ''}${company ? `<span class="acct-pill work" title="${esc(PILL_WORK)}">work</span>` : ''}${lowPriority ? `<span class="acct-pill lp" title="${esc(LOW_PRIORITY_TIP)}">Low priority</span>` : ''}${weeklyReserve > 0 ? `<span class="acct-pill rsv" title="${esc(RESERVE_TIP)}">Keeps ${weeklyReserve}%</span>` : ''}${quarantine ? `<span class="acct-pill q" title="${PILL_Q}">Quarantine</span>` : ''}`;
     const more = menu ? `<button class="acct-more" type="button" data-more="${esc(id)}" data-key="more:${esc(id)}" aria-haspopup="menu" aria-label="Actions for ${esc(name)}" title="Rename, quarantine, low priority, remove (or right-click)">⋯</button>` : '';
     const l2 = usage ? `<div class="acct-l2" data-usage="${esc(id)}">${usageHTML(id)}${company ? lastResortHTML(id) : ''}</div>` : sub || actions ? `<div class="acct-l2">${sub ? `<span class="acct-note">${esc(sub)}</span>` : ''}${actions || ''}</div>` : '';
@@ -167,7 +170,7 @@ export function createAccount(app, { open: openAgent, termName }) {
     const glowHint = glow ? `<span class="acct-back" title="${esc(glowTip(glow))}">${esc(glowText(glow))}</span>` : '';
     const label = menu ? ` data-acct-menu tabindex="0" data-key="row:${esc(id)}" aria-label="${esc(name)}${active ? ' (active)' : ''}: press the context menu key or Shift+F10 for actions"` : '';
     return `<li class="acct-row${active ? ' on' : ''}${switchBtn ? ' sw' : ''}" data-row="${esc(id)}"${glowAttr}${glow ? ` title="${esc(glowTip(glow))}"` : ''}${label}>
-      <div class="acct-l1"><span class="acct-dot${active ? ' on' : ''}" role="img" aria-label="${active ? 'Active' : 'Not active'}" title="${active ? 'Active' : 'Not active'}"></span><b class="acct-nm" title="${esc(tip || name)}">${esc(name)}</b>${pills}<span class="acct-ctl">${switchBtn || ''}${more}</span></div>
+      <div class="acct-l1"><span class="acct-dot${active ? ' on' : ''}" role="img" aria-label="${active ? 'Active' : 'Not active'}" title="${active ? 'Active' : 'Not active'}"></span><b class="acct-nm" title="${esc(tip || name)}">${esc(name)}</b>${pills}${resetPill}<span class="acct-ctl">${switchBtn || ''}${more}</span></div>
       ${l2.replace(/<\/div>$/, `${glowHint}</div>`)}${edit || ''}</li>`;
   }
   /** The reserve popup's value check: whole numbers 0..90 only. */
@@ -190,6 +193,12 @@ export function createAccount(app, { open: openAgent, termName }) {
         <span class="acct-rsv-q">${[10, 20, 30, 50].map(n => `<button class="ghost" type="button" data-am="reserve-set" data-n="${n}" data-id="${esc(a.id)}">${n}</button>`).join('')}</span>
         <p class="acct-rsv-hint" id="acct-rsv-hint" aria-live="polite">${esc(r.hint)}</p>
         <button class="primary" type="submit" data-key="reserve-save" ${r.ok ? '' : 'disabled'}>Save</button><button class="ghost" type="button" ${k('edit-cancel', a.id)}>Cancel</button></form>`;
+    }
+    if (A.edit.mode === 'free-reset') {
+      const grant = resetGrant(a.id);
+      if (!grant) return '';
+      return `<div class="acct-edit confirm"><p>Use a free reset on ${esc(a.label)}? ${esc(grant.label || kindLabel(grant.type))}. Claude Code will refill this account's limits. It only works while the account is at a usage limit; otherwise nothing is used.</p>
+        <button class="primary" type="button" ${k('free-reset-confirm', a.id)}>Use free reset</button><button class="ghost" type="button" ${k('edit-cancel', a.id)}>Cancel</button></div>`;
     }
     return `<div class="acct-edit confirm"><p>Remove ${esc(a.label)}? Agentville forgets its saved login; the account itself isn't affected.</p>
       <button class="primary danger" type="button" ${k('remove-confirm', a.id)}>Remove</button><button class="ghost" type="button" ${k('edit-cancel', a.id)}>Cancel</button></div>`;
@@ -432,6 +441,14 @@ export function createAccount(app, { open: openAgent, termName }) {
         return act('mark the network', () => send('POST', '/api/network/work', { work }), work ? 'Marked as the work Wi-Fi' : 'No longer marked as the work Wi-Fi')
           .then(() => pop.querySelector('[data-am="net-work"]')?.focus());
       }
+      case 'free-reset-confirm': {
+        if (A.working || !resetGrant(id)) return;
+        A.edit = null;
+        return act('free-reset', async () => {
+          const result = await json('/api/accounts/free-reset', { method: 'POST', headers: { 'content-type': 'application/json', 'x-agentville-ui': '1' }, body: JSON.stringify({ id }) });
+          app.toast(result.message);
+        }).then(() => loadUsage(true, true)).then(() => focusRow(id));
+      }
       case 'remove-confirm': return act('remove', async () => { await send('DELETE', `/api/accounts/${encodeURIComponent(id)}`); A.edit = null; A.usage.delete(id); }, 'Account removed')
         .then(() => pop.querySelector('[data-am="refresh"]')?.focus());
     }
@@ -451,13 +468,22 @@ export function createAccount(app, { open: openAgent, termName }) {
   /** Sign in again as a saved Claude account: the add flow, then the new login renews that account's saved one. */
   const relogin = (id) => act('add', async () => { A.addProvider = 'claude'; A.addInfo = await send('POST', '/api/accounts/add/start'); A.addLabel = ''; A.reloginId = id; }, 'Step 2: sign in again, then choose I\'ve logged in')
     .then(() => pop.querySelector('[data-am="finish"]')?.focus());
+  function resetGrant(id) {
+    if (A.list?.accounts.some(a => a.id === id && (!a.provider || a.provider === 'claude'))) {
+      return remainingGrants(A.usage.get(id)?.resets)[0];
+    }
+  }
   const rowMenu = createAccountMenu(pop, {
-    accountOf,
+    // The menu offers "Use free reset…" only for an account that has one (its latest usage reading says so).
+    accountOf: id => { const a = accountOf(id); return a && { ...a, freeReset: Boolean(resetGrant(id)) }; },
     pick(action, id) {
       const a = accountOf(id);
       if (!a) return;
       switch (action) {
         case 'rename': A.edit = { id, mode: 'rename', value: a.label || '' }; renderMenu(); return pop.querySelector('#acct-rename')?.select();
+        case 'free-reset':
+          if (A.working || !resetGrant(id)) return;
+          A.edit = { id, mode: action }; renderMenu(); return pop.querySelector('[data-am="free-reset-confirm"]')?.focus();
         case 'remove': A.edit = { id, mode: 'remove' }; renderMenu(); return pop.querySelector('[data-am="remove-confirm"]')?.focus();
         case 'reserve': A.edit = { id, mode: 'reserve', value: String(a.weeklyReserve || 0) }; renderMenu(); return pop.querySelector('#acct-reserve')?.select();
         case 'relogin': if (A.working || A.view === 'busy' || A.list?.adding) return; return relogin(id);

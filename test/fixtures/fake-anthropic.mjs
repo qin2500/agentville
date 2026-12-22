@@ -45,17 +45,19 @@ export async function fakeAnthropic(accounts) {
       const t = mint(k)
       return json(200, { access_token: t.at, refresh_token: t.rt, expires_in: 3600, token_type: 'Bearer' })
     }
-    requests.push({ path: req.url, account: key || null, beta: req.headers['anthropic-beta'] })
+    // The path is recorded without its query (tests match it exactly); the query and user agent separately.
+    const [route, query = ''] = req.url.split('?')
+    requests.push({ path: route, query, ua: req.headers['user-agent'], account: key || null, beta: req.headers['anthropic-beta'] })
     if (!key) return json(401, { error: { type: 'authentication_error', message: `bad token ${bearer}` } })
     const a = accounts[key]
-    if (req.url === '/api/oauth/profile') {
+    if (route === '/api/oauth/profile') {
       if (a.profileDelayMs) await new Promise((r) => setTimeout(r, a.profileDelayMs)) // a test holds a login check (and so a switch) open
     }
-    if (req.url === '/api/oauth/profile') {
+    if (route === '/api/oauth/profile') {
       const org = a.org ? { uuid: a.org.uuid, name: a.org.name, ...(a.org.type && { organization_type: a.org.type }) } : { uuid: 'org', name: 'Org' }
       return json(200, { account: { uuid: a.uuid || UUID[key], email: a.email, full_name: 'Test' }, organization: org })
     }
-    if (req.url === '/api/oauth/usage') {
+    if (route === '/api/oauth/usage') {
       if (a.status) return json(a.status, { error: 'nope' })
       return json(200, {
         // `five: null`: an account Anthropic has taken the 5-hour limit off.
@@ -64,6 +66,8 @@ export async function fakeAnthropic(accounts) {
         seven_day_opus: a.opus == null ? null : { utilization: a.opus, resets_at: new Date(Date.now() + 3 * 86400e3).toISOString() },
         // `extra`: the extra_usage object as Anthropic sends it, e.g. { is_enabled: false }.
         ...(a.extra && { extra_usage: a.extra }),
+        // `cedar`: the free-reset object (cedar_ember), sent only when asked for with ?cedar_ember=1 as Claude Code does.
+        ...(a.cedar !== undefined && /(^|&)cedar_ember=1(&|$)/.test(query) && { cedar_ember: a.cedar }),
       })
     }
     json(404, { error: 'not found' })

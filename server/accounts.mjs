@@ -215,7 +215,7 @@ export const credentialStore = (claudeHome) =>
   testing() || process.platform !== 'darwin' || process.env.AGENTVILLE_CREDENTIALS === 'file' ? fileStore(claudeHome) : keychainStore()
 
 /** One Anthropic call. Throws `fixed` errors only: no reply body or header ever leaves here. */
-async function call(url, { token, body, tokenCall = false, fetchImpl } = {}) {
+async function call(url, { token, body, tokenCall = false, fetchImpl, userAgent } = {}) {
   if (!fetchImpl && testing() && !(process.env.AGENTVILLE_ANTHROPIC_API && process.env.AGENTVILLE_OAUTH_TOKEN_URL)) throw Object.assign(fixed('Network is disabled in tests'), { network: true })
   let res
   try {
@@ -225,6 +225,7 @@ async function call(url, { token, body, tokenCall = false, fetchImpl } = {}) {
         accept: 'application/json',
         ...(token && { authorization: `Bearer ${token}`, 'anthropic-beta': 'oauth-2025-04-20' }),
         ...(body && { 'content-type': 'application/json' }),
+        ...(userAgent && { 'user-agent': userAgent }),
       },
       body: body && JSON.stringify(body),
       signal: AbortSignal.timeout(15_000),
@@ -271,18 +272,21 @@ export function usageReader(onReading, { fetchImpl, now: clock = Date.now } = {}
   const fallback = (error) => {
     const g = lastGood.get(key)
     if (!g) throw fixed(error)
-    return { fiveHour: g.fiveHour, weekly: g.weekly, windows: g.windows, ...(g.extraUsage && { extraUsage: g.extraUsage }), stale: true, asOf: g.at, checkedAt: g.at, receivedAt: g.at, note: error }
+    return { fiveHour: g.fiveHour, weekly: g.weekly, windows: g.windows, ...(g.extraUsage && { extraUsage: g.extraUsage }), ...(g.resets && { resets: g.resets }), stale: true, asOf: g.at, checkedAt: g.at, receivedAt: g.at, note: error }
   }
   // An account backed off while inactive may have just become the active one: the cap applies now.
   if (b && now < (active ? Math.min(b.until, b.at + ACTIVE_BACKOFF_CAP_MS) : b.until)) return fallback('Anthropic is rate-limiting usage checks')
   try {
-    const u = await call(`${apiBase()}/api/oauth/usage`, { token, fetchImpl })
+    // `cedar_ember=1` and Claude Code's user agent: only then does the reply carry the account's free resets
+    // (`cedar_ember`; any other client is told "ineligible: surface"). Same request Claude Code's /usage makes.
+    const u = await call(`${apiBase()}/api/oauth/usage?cedar_ember=1`, { token, fetchImpl, userAgent: CLI_USER_AGENT })
     backoff.delete(key)
     const weekly = usageWindow(u?.seven_day)
     // Anthropic drops the 5-hour limit from some accounts: a good reading (weekly present) with no
     // 5-hour window means there is no 5-hour limit, not missing data.
     const extraUsage = extraUsageOf(u) // a company seat is usable only while this says enabled: false (autoswitch.mjs)
-    const value = { fiveHour: usageWindow(u?.five_hour) || (weekly ? NO_LIMIT : null), weekly, windows: windowsOf(u), ...(extraUsage && { extraUsage }) }
+    const resets = resetsOf(u) // free limit resets (display, the reset action and the last step before the pool)
+    const value = { fiveHour: usageWindow(u?.five_hour) || (weekly ? NO_LIMIT : null), weekly, windows: windowsOf(u), ...(extraUsage && { extraUsage }), ...(resets && { resets }) }
     lastGood.set(key, { at: now, ...value })
     try { onReading?.({ account: key, active: Boolean(active), windows: usageWindows(u) }) } catch { /* research only */ }
     return { ...value, checkedAt: now, receivedAt: now }
@@ -295,6 +299,34 @@ export function usageReader(onReading, { fetchImpl, now: clock = Date.now } = {}
     return fallback(e.fixed)
   }
   }
+}
+
+/** The user agent Claude Code's own usage check sends; the usage reply lists free resets only for it. */
+export const CLI_USER_AGENT = 'claude-cli/2.1.354 (external, cli)'
+
+/**
+ * The free limit resets a usage reply lists (`cedar_ember`, asked for with `?cedar_ember=1`), or null when it lists
+ * none or says nothing readable: `{ atLimit, grants: [{ id, type, label, left, total, usableNow, needsLimit, endsAt,
+ * startsAt, clears, why }] }`. `type`: 'full' (5-hour and weekly), 'weekly', 'five_hour', 'fable', or what Anthropic
+ * sends; `endsAt`/`startsAt` in ms (null if absent); `clears`: the usage windows it refills; `why`: why it can't be used
+ * now. Only grants with resets left that have not ended are kept. Tolerates any shape; never throws.
+ */
+export function resetsOf(u, now = Date.now()) {
+  const c = u && typeof u === 'object' ? u.cedar_ember : null
+  if (!c || typeof c !== 'object' || c.eligible === false || !Array.isArray(c.grants)) return null
+  const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : 0)
+  const when = (v) => (typeof v === 'string' && Date.parse(v)) || null
+  const grants = c.grants.filter((g) => g && typeof g === 'object').map((g) => ({
+    id: typeof g.id === 'string' ? g.id : '',
+    type: typeof g.type === 'string' ? g.type : 'reset',
+    label: typeof g.label === 'string' ? g.label.slice(0, 120) : 'Limit reset',
+    left: num(g.resets_left), total: num(g.resets_total),
+    usableNow: g.usable_now === true, needsLimit: g.use_requires_limit === true,
+    endsAt: when(g.ends_at), startsAt: when(g.starts_at),
+    clears: Array.isArray(g.clears) ? g.clears.filter((x) => typeof x === 'string') : [],
+    why: typeof g.unavailable_reason === 'string' ? g.unavailable_reason : null,
+  })).filter((g) => g.left > 0 && !(g.endsAt && g.endsAt <= now))
+  return grants.length ? { atLimit: c.at_limit === true, grants } : null
 }
 
 /**
@@ -1025,5 +1057,9 @@ export function createAccounts({ dataDir, claudeHome, exclusive, poolState, onRe
   return {
     headroom, load, list, usage, cachedUsage, activeUsage, capture, addStart, addFinish, addCancel, rename, remove,
     readLive: () => live().read(), identify, syncSlot, activate, restoreLive, readOauthAccount, writeOauthAccount, checkActive, readingFor,
+    /** A saved account's own login (its slot's claudeAiOauth), or null: for running Claude Code under it (free-reset.mjs). */
+    slotLogin: async (id) => { guard(); return oauthOf(await readSlot(id)) },
+    /** Save a login Claude Code renewed while running under a saved account (refresh tokens rotate). */
+    saveSlotLogin: async (id, oauth) => { guard(); if (!ID_RE.test(id) || !oauth?.refreshToken) throw fail(400, 'Bad login'); await slotLock(() => writeSlot(id, oauth)); usageCache.delete(id) },
   }
 }

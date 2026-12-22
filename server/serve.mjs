@@ -39,7 +39,9 @@ import { createDock } from './dock.mjs'
 import { createPrPoll } from './prpoll.mjs'
 import crypto from 'node:crypto'
 import { createProjectStore } from './projects.mjs'
-import { createAccount } from './account.mjs'
+import { createAccount, claudeBin } from './account.mjs'
+import { spendReset } from './free-reset.mjs'
+import { useLimitReset } from './limit-reset.mjs'
 import { createPermSwitch } from './permmode.mjs'
 import { createRestore, restoreBlocked, MESSAGE as RESTORE_MESSAGE } from './restore.mjs'
 import { accountsBlocked } from './accounts.mjs'
@@ -82,7 +84,7 @@ import { createBrowserRelay } from './browser-relay.mjs'
 import { createOpenQueue } from './browser-open.mjs'
 
 /** /api/accounts/<action or saved account id> (ids may carry an organization suffix, account-seat.mjs). */
-const ACCOUNT_ROUTE_RE = new RegExp(`^/api/accounts/(capture|add/start|add/finish|add/cancel|${ACCOUNT_ID_PATTERN})$`)
+const ACCOUNT_ROUTE_RE = new RegExp(`^/api/accounts/(capture|free-reset|add/start|add/finish|add/cancel|${ACCOUNT_ID_PATTERN})$`)
 
 // The handoff engine (P12) is optional: a build without server/handoff.mjs runs with handoffs off.
 const handoffMod = await import('./handoff.mjs').catch((e) => {
@@ -467,7 +469,15 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
       .then((r) => { skillResults = r; console.log(summarizeSkills(r)) })
       .catch(logSafely)
   }
-  const sampler = createSampler({ dataDir, account, network,
+  // Spend one free limit reset on a saved account (the menu's "Use free reset…", and auto-switch before the pool).
+  // One at a time: each runs Claude Code under that account's login for up to a minute.
+  let resetChain = Promise.resolve()
+  const spendFreeReset = (id, grantId = '') => {
+    const run = resetChain.then(() => spendReset({ id, grantId, accounts: account.accounts, use: useLimitReset, bin: claudeBin }))
+    resetChain = run.catch(() => {})
+    return run
+  }
+  const sampler = createSampler({ dataDir, account, network, freeReset: { spend: spendFreeReset },
     // The scan's agents plus, privately, when each job's scheduler record last said the harness limit (claude-code.mjs).
     agents: async () => agentsOf('claude'),
     // A stale-login nudge skips agents in a non-terminal handoff (§3.6).
@@ -1472,6 +1482,12 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
         }
         const accounts = account.accounts
         if (req.method === 'POST' && what === 'capture') return send(res, 200, await accounts.capture(body))
+        if (req.method === 'POST' && what === 'free-reset') { // the owner's choice only: never an agent's
+          if (req.headers['x-agentville-ui'] !== '1') return send(res, 403, { error: 'Only the Agentville page can use a free reset' })
+          if (typeof body?.id !== 'string' || !body.id) return send(res, 400, { error: 'id is required' })
+          const r = await spendFreeReset(body.id, typeof body.grant === 'string' ? body.grant : '')
+          return send(res, 200, { outcome: r.outcome, message: r.message, ...(r.grant && { grant: { id: r.grant.id, label: r.grant.label } }) })
+        }
         if (req.method === 'POST' && what === 'add/finish') return send(res, 200, await accounts.addFinish(body))
         if (req.method === 'POST' && what === 'add/cancel') return send(res, 200, await accounts.addCancel())
         if (req.method === 'POST' && what === 'add/start') {
