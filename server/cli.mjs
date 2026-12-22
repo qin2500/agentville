@@ -4,10 +4,10 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
-import { adoptLegacyEnv, resolveDataDir } from './datadir.mjs'
+import { adoptLegacyEnv, defaultDataDir, resolveDataDir } from './datadir.mjs'
 import { execTarget } from './platform.mjs'
 import { bridgeEnabled } from './owner-registry.mjs'
-import { headless, startEngine } from './engine.mjs'
+import { headless, releaseCommand, startEngine } from './engine.mjs'
 
 // Before anything else loads: on an older Node the server would fail later with a cryptic error.
 const [major, minor] = process.versions.node.split('.').map(Number)
@@ -23,6 +23,15 @@ const port = rawPort === '' ? 5275 : /^\d+$/.test(rawPort.trim()) ? Number(rawPo
 if (!Number.isInteger(port) || port < 1 || port > 65535) {
   console.error(`AGENTVILLE_PORT must be a whole number from 1 to 65535 (got "${rawPort}").`)
   process.exit(1)
+}
+
+// `node server/cli.mjs engine release <id>`: give a session back from Agentville Code (engine.mjs), then exit.
+if (process.argv[2] === 'engine') {
+  const [cmd, id] = process.argv.slice(3)
+  const r = cmd === 'release' ? await releaseCommand({ id, dataDir: defaultDataDir(), port })
+    : { ok: false, message: 'Usage: node server/cli.mjs engine release <session id | job id | agent id>' }
+  ;(r.ok ? console.log : console.error)(r.message)
+  process.exit(r.ok ? 0 : 1)
 }
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')

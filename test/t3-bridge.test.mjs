@@ -17,7 +17,8 @@ const root = shortTmp('agv-t3-')
 const env = makeHome(path.join(root, 'fx'))
 const sockRoot = path.join(root, 's')
 fs.mkdirSync(sockRoot)
-Object.assign(process.env, env, { AGENTVILLE_FLEET_SOCKET_ROOT: sockRoot, AGENTVILLE_ENGINE_BRIDGE: '1' })
+const tokenFile = path.join(root, 'bridge.token')
+Object.assign(process.env, env, { AGENTVILLE_FLEET_SOCKET_ROOT: sockRoot, AGENTVILLE_ENGINE_BRIDGE: '1', AGENTVILLE_ENGINE_BRIDGE_TOKEN: tokenFile })
 delete process.env.AGENTVILLE_SELF_SESSION
 
 const { createServer, openCommand } = await import('../server/serve.mjs')
@@ -47,9 +48,11 @@ async function start(dir = dataDir) {
 const agents = async (base) => (await (await fetch(`${base}/api/agents`)).json()).agents
 const post = (base, p, body, headers = {}) => fetch(`${base}${p}`, { method: 'POST', headers: { 'content-type': 'application/json', origin: base, ...headers }, body: JSON.stringify(body) })
 
-/** The fork's side: a WebSocket that records requests and answers each with `answer(frame)` (default ok). */
-function fork(port, { answer = () => ({ ok: true }), headers } = {}) {
-  const ws = new WebSocket(`ws://127.0.0.1:${port}/api/t3/bridge`, { headers })
+/** The bridge token the engine made (engine.mjs bridgeToken), or '' before any engine with the bridge on started. */
+const token = () => { try { return fs.readFileSync(tokenFile, 'utf8').trim() } catch { return '' } }
+/** The fork's side: a WebSocket that records requests and answers each with `answer(frame)` (default ok). Presents the token. */
+function fork(port, { answer = () => ({ ok: true }), headers, auth = token() } = {}) {
+  const ws = new WebSocket(`ws://127.0.0.1:${port}/api/t3/bridge`, { headers: { ...(auth && { authorization: `Bearer ${auth}` }), ...headers } })
   const frames = []
   ws.on('message', (d) => {
     const f = JSON.parse(String(d))

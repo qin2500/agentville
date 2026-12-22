@@ -82,9 +82,9 @@ import { ACCOUNT_ID_PATTERN } from './account-seat.mjs'
 import { createAgentBrowsers } from './agent-browsers.mjs'
 import { createBrowserRelay } from './browser-relay.mjs'
 import { createOpenQueue } from './browser-open.mjs'
-import { createOwnerRegistry, MANAGED, ownerOfAgent, ownerOfArgv, routeOrRefuse } from './owner-registry.mjs'
-import { createT3Bridge } from './t3-bridge.mjs'
-import { engineInfo, headless } from './engine.mjs'
+import { BROKEN, createOwnerRegistry, MANAGED, ownerOfAgent, ownerOfArgv, routeOrRefuse } from './owner-registry.mjs'
+import { createT3Bridge, presentedToken, sameToken } from './t3-bridge.mjs'
+import { bridgeToken, bridgeTokenPath, engineInfo, headless } from './engine.mjs'
 
 /** /api/accounts/<action or saved account id> (ids may carry an organization suffix, account-seat.mjs). */
 const ACCOUNT_ROUTE_RE = new RegExp(`^/api/accounts/(capture|free-reset|add/start|add/finish|add/cancel|${ACCOUNT_ID_PATTERN})$`)
@@ -158,8 +158,9 @@ export { defaultDataDir }
 export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWaitMs, update = {}, staleOk = false, installBundledSkills = false, engine = {} } = {}) {
   // First: which sessions another app owns (owner-registry.mjs). Every nudger, delivery and spawn below asks it.
   const owners = createOwnerRegistry({ dataDir }).open()
-  // The Agentville Code bridge (t3-bridge.mjs): on only with AGENTVILLE_ENGINE_BRIDGE=1.
-  const t3 = createT3Bridge({ owners })
+  // The Agentville Code bridge (t3-bridge.mjs): on only with AGENTVILLE_ENGINE_BRIDGE=1. Token next to the engine lock.
+  const tokenFile = bridgeTokenPath(process.env, dataDir)
+  const t3 = createT3Bridge({ owners, tokenFile })
   const store = createStore(dataDir)
   const worldPlan = worldPlanRoute(createWorldPlan(dataDir)) // D5: GET/PUT /api/world-plan
   const loops = createLoops(dataDir)
@@ -255,9 +256,10 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
       || snap.agents.find((a) => a.name === route.agentName && isLead(a))
     let a = pick()
     if (!a) return { ok: false, detail: `no agent named ${route.agentName}` }
-    // Another app's session: the message goes to its owner, and it is never restarted from here.
-    const owned = await ownedDelivery(a.id, gatewayText(m, note))
-    if (owned) return owned.ok ? { ok: true, agentId: a.id } : { ok: false, agentId: a.id, detail: owned.detail }
+    // Another app's session: the message goes to its owner (pause and dry run apply, inside ownedDelivery), and it is
+    // never restarted from here.
+    const owned = await ownedDelivery(a.id, gatewayText(m, note), { source: 'gateway' })
+    if (owned) return owned.ok ? { ok: true, agentId: a.id } : { ok: false, agentId: a.id, detail: owned.skipped ? 'sending to agents is paused' : owned.detail }
     if (!a.live) {
       if (!a.jobId) return { ok: false, agentId: a.id, detail: 'not running, and not a background job Agentville can restart' }
       const bin = await findExecutable('claude', CLAUDE_DIRS)
@@ -737,6 +739,8 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
     handoffRefs.annotate(scanned)
     // Agentville Code's threads (t3-bridge.mjs): owned sessions tagged, threads no scan sees added as synthetic agents.
     scanned.push(...t3.merge(scanned, now))
+    // The owner list can't be read: every action on a session is refused (fails closed). Say so where the UI shows it.
+    if (owners.broken()) warnings.push(`${BROKEN}. Fix or move ${owners.file}, then restart Agentville.`)
     if (unreadable) warnings.push(`${unreadable} session file${unreadable === 1 ? '' : 's'} couldn't be read (check file permissions).`)
     if (!sources.claude && !sources.codex) warnings.push(`No agent data found. Looked for Claude Code in ${claude.home()} and Codex in ${codex.home()}.`)
     const dnsWarning = dnsHeal.warning()
@@ -870,13 +874,18 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
   /**
    * A message (or a "continue") for an agent another app owns (owner-registry.mjs): routed to the owner over the bridge
    * when it is connected, refused otherwise. null when nobody else owns it (the caller delivers as usual). Logged by id.
+   * Pause and dry run apply exactly as for any other session, before anything is routed: while sending is blocked
+   * -> { ok: false, detail: <why> }; in a dry run -> { ok: false, skipped: true, detail: 'Dry run' }.
    */
   async function ownedDelivery(id, text, { intent = 'deliver', source = 'message' } = {}) {
     const a = lastAgents.find((x) => x.id === id)
     const hit = t3.hitFor(id) || ownerOfAgent(id, forks.get(id)?.sid, a?.jobId, a?.reopened)
     if (!hit) return null
-    const r = await routeOrRefuse(hit, intent === 'continue' ? 'thread.continue' : 'thread.deliver', { text })
-    await logFleet({ at: Date.now(), action: 'owned-session', source, intent, results: [{ id, status: r.ok ? 'routed' : 'refused', ...(r.detail && { detail: r.detail }) }] })
+    const blocked = sendingBlocked()
+    const r = blocked ? { ok: false, routed: false, detail: blocked }
+      : dryRun() ? { ok: false, routed: false, skipped: true, detail: 'Dry run' }
+        : await routeOrRefuse(hit, intent === 'continue' ? 'thread.continue' : 'thread.deliver', { text })
+    await logFleet({ at: Date.now(), action: 'owned-session', source, intent, results: [{ id, status: r.ok ? 'routed' : r.skipped ? 'skipped' : 'refused', ...(r.detail && { detail: r.detail }) }] })
     return r
   }
   const logFleet = async (entry) => {
@@ -1039,7 +1048,20 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
       }
       if (!isLocalRequest(req)) return send(res, 403, { error: 'Local requests only' })
       if (url.pathname === '/api/engine' && req.method === 'GET') {
-        return send(res, 200, engineInfo({ port: server.address()?.port, startedAt, lock: engine.lock || null, bridge: t3.status() }))
+        return send(res, 200, engineInfo({ port: server.address()?.port, startedAt, lock: engine.lock || null, bridge: t3.status(), owners: owners.status() }))
+      }
+      // Give a session back to Agentville (`node server/cli.mjs engine release <id>`): needs the bridge token.
+      if (url.pathname === '/api/engine/release' && req.method === 'POST') {
+        if (!/^application\/json\b/.test(req.headers['content-type'] || '')) return send(res, 415, { error: 'Expected application/json' })
+        if (!sameToken(presentedToken(req), bridgeToken(tokenFile, { create: false }))) return send(res, 401, { error: 'The bridge token is missing or wrong' })
+        const body = await readBody(req)
+        const id = typeof body?.id === 'string' ? body.id.trim() : ''
+        if (!id) return send(res, 400, { error: 'id must be a session id, a job id or an agent id' })
+        if (owners.broken()) return send(res, 409, { error: BROKEN })
+        const sid = owners.release([id, id.slice(id.indexOf(':') + 1)])
+        if (!sid) return send(res, 404, { error: 'Not owned by Agentville Code' })
+        cached = null
+        return send(res, 200, { released: sid })
       }
       if (url.pathname === '/api/agents' && req.method === 'GET') {
         const snap = await snapshot()
@@ -1620,7 +1642,7 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
         const inbox = inboxes.get(plan.id)
         const owned = await ownedDelivery(plan.id, plan.text)
         let out
-        if (owned) out = owned.ok ? { id: plan.id, status: 'sent-unconfirmed', detail: 'Handed to Agentville Code' } : { id: plan.id, status: 'failed', detail: owned.detail }
+        if (owned) out = owned.ok ? { id: plan.id, status: 'sent-unconfirmed', detail: 'Handed to Agentville Code' } : { id: plan.id, status: owned.skipped ? 'skipped' : 'failed', detail: owned.detail }
         else if (!a?.live || !inbox) out = { id: plan.id, status: 'failed', detail: 'Session ended' }
         else if (inboxProblem(inbox)) out = { id: plan.id, status: 'failed', detail: inboxProblem(inbox) }
         else if (dryRun()) out = { id: plan.id, status: 'skipped', detail: 'Dry run' }
@@ -1683,7 +1705,7 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
             const why = !a ? 'No longer listed' : a.messageWhy || (a.self ? SELF_WHY : '')
             if (why) return { ok: false, detail: why }
             const owned = await ownedDelivery(id, plan.text, { source: 'broadcast' })
-            if (owned) return owned.ok ? { ok: true, file: null } : { ok: false, detail: owned.detail } // no receipt to watch: sent-unconfirmed
+            if (owned) return owned.ok ? { ok: true, file: null } : owned.skipped ? { skipped: true, detail: owned.detail } : { ok: false, detail: owned.detail } // no receipt to watch: sent-unconfirmed
             const inbox = inboxes.get(id)
             if (!inbox) return { ok: false, detail: 'Session ended' }
             const problem = inboxProblem(inbox)
@@ -1956,7 +1978,7 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
           const a = snap.agents.find((x) => x.id === t.id)
           const inbox = inboxes.get(t.id)
           const owned = await ownedDelivery(t.id, t.text, { intent: plan.action === 'continue' ? 'continue' : 'deliver', source: 'fleet' })
-          if (owned) return owned.ok ? { id: t.id, status: 'sent-unconfirmed', detail: 'Handed to Agentville Code' } : { id: t.id, status: 'failed', detail: owned.detail }
+          if (owned) return owned.ok ? { id: t.id, status: 'sent-unconfirmed', detail: 'Handed to Agentville Code' } : { id: t.id, status: owned.skipped ? 'skipped' : 'failed', detail: owned.detail }
           if (!a?.live || !inbox) return { id: t.id, status: 'failed', detail: 'Session ended' }
           const problem = inboxProblem(inbox)
           if (problem) return { id: t.id, status: 'failed', detail: problem }

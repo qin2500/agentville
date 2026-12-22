@@ -2,13 +2,22 @@
  * The bridge to Agentville Code (a T3 Code fork): a local-only WebSocket at /api/t3/bridge, on only with
  * AGENTVILLE_ENGINE_BRIDGE=1. One peer at a time (a new connection replaces the old one).
  *
+ * Auth: besides the Host/Origin checks (local-request.mjs), every connection presents the per-user bridge token
+ * (engine.mjs bridgeToken: a 0600 file, ~/.config/agentville/engine-bridge.token for the default data dir, created
+ * when missing) as `Authorization: Bearer <token>` (or `X-Agentville-Bridge-Token`). Without it the upgrade gets a
+ * 401 and a connected peer stays connected: only a client holding the token can replace it.
+ *
  * From the fork (JSON text frames):
  *   { type: 'threads.replace', environmentId?, threads: [fact…] }       the full list (for that environment)
  *   { type: 'threads.patch', environmentId?, upsert: [fact…], remove: [threadId…] }
  *   { type: 'result', id, ok, detail? }                                   the answer to one request below
+ *   { type: 'thread.release', id?, providerThreadId? | environmentId + threadId }
+ *       give a session back: its registry entry and aliases are dropped and the thread leaves the live list.
+ *       Reporting it again (a fact with its providerThreadId) owns it again.
  * To the fork:
  *   { type: 'account.switched', at, profile, reason }
  *   { type: 'thread.deliver' | 'thread.stop' | 'thread.continue', id, environmentId, threadId, providerThreadId, text? }
+ *   { type: 'release.result', id, ok, providerThreadId, detail? }       the answer to a thread.release
  *
  * A thread fact is metadata only, never conversation text. Anything not listed in cleanThread() is dropped:
  *   { environmentId, threadId, providerThreadId, provider, providerInstance, title, projectPath, parentThreadId,
@@ -24,6 +33,7 @@ import path from 'node:path'
 import { WebSocketServer } from 'ws'
 import { isLocalRequest } from './local-request.mjs'
 import { bridgeEnabled, nativeId } from './owner-registry.mjs'
+import { bridgeToken } from './engine.mjs'
 import { projectOf } from './fsutil.mjs'
 
 export const BRIDGE_PATH = '/api/t3/bridge'
@@ -98,7 +108,26 @@ export function tokensOf(f) {
   return [...new Set([nativeId(f.id), f.fork?.sid, f.reopened, f.jobId, f.sessionId].filter((x) => typeof x === 'string' && x))]
 }
 
-export function createT3Bridge({ owners, enabled = bridgeEnabled(), log = (m) => console.warn(m), requestMs = REQUEST_MS } = {}) {
+/** The token a request presents (Authorization: Bearer, or X-Agentville-Bridge-Token), or ''. */
+export function presentedToken(req) {
+  const h = req?.headers || {}
+  const bearer = /^Bearer\s+(\S+)\s*$/i.exec(String(h.authorization || ''))?.[1]
+  return bearer || (typeof h['x-agentville-bridge-token'] === 'string' ? h['x-agentville-bridge-token'].trim() : '')
+}
+/** Constant-time compare of two tokens (hashed first, so lengths don't leak either). */
+export function sameToken(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || !a || !b) return false
+  const h = (x) => crypto.createHash('sha256').update(x).digest()
+  return crypto.timingSafeEqual(h(a), h(b))
+}
+
+/**
+ * `tokenFile`: the bridge token (engine.mjs bridgeTokenPath). It is created when the bridge is on, read again at
+ * every connection (deleting it rotates it). With no token file path the bridge accepts nobody.
+ */
+export function createT3Bridge({ owners, enabled = bridgeEnabled(), tokenFile = null, log = (m) => console.warn(m), requestMs = REQUEST_MS } = {}) {
+  const tokenNow = () => (tokenFile ? bridgeToken(tokenFile) : null)
+  if (enabled) tokenNow() // made at startup, so the fork can read it before it first connects
   const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_FRAME, perMessageDeflate: false })
   const threads = new Map() // `${environmentId}\u0000${threadId}` -> clean fact
   const pending = new Map() // request id -> { resolve, timer }
@@ -135,6 +164,22 @@ export function createT3Bridge({ owners, enabled = bridgeEnabled(), log = (m) =>
         const id = typeof r === 'object' && r ? r.threadId : r
         if (typeof e === 'string' && typeof id === 'string') threads.delete(`${e}\u0000${id}`)
       }
+      return
+    }
+    if (msg.type === 'thread.release') {
+      const id = typeof msg.id === 'string' ? msg.id.slice(0, 128) : null
+      const env = typeof msg.environmentId === 'string' ? msg.environmentId : null
+      const tid = typeof msg.threadId === 'string' ? msg.threadId : null
+      let sid = typeof msg.providerThreadId === 'string' && NATIVE.test(msg.providerThreadId) ? msg.providerThreadId : null
+      if (!sid && env && tid) {
+        sid = threads.get(`${env}\u0000${tid}`)?.providerThreadId
+          || owners.entries().find((e) => e.environmentId === env && e.threadId === tid)?.sid || null
+      }
+      const released = sid ? owners.release([sid]) : null
+      if (released) for (const [k, t] of threads) if (t.providerThreadId === released || (env && tid && t.environmentId === env && t.threadId === tid)) threads.delete(k)
+      if (released) log(`[t3-bridge] released ${released}`)
+      sendPeer({ type: 'release.result', id, ok: Boolean(released), providerThreadId: released || sid || null,
+        ...(!released && { detail: owners.broken() ? 'The session list can\'t be read' : 'Not registered' }) })
       return
     }
     if (msg.type === 'result' && typeof msg.id === 'string') {
@@ -176,6 +221,7 @@ export function createT3Bridge({ owners, enabled = bridgeEnabled(), log = (m) =>
     socket.on?.('error', () => {})
     if (!enabled) { reject(socket, 404, 'Not Found'); return true }
     if (!isLocalRequest(req)) { reject(socket, 403, 'Forbidden'); return true }
+    if (!sameToken(presentedToken(req), tokenNow())) { reject(socket, 401, 'Unauthorized'); return true }
     wss.handleUpgrade(req, socket, head, attach)
     return true
   }

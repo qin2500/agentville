@@ -35,6 +35,7 @@ import { uuidOf } from './account-seat.mjs'
 // A namespace import: `companyBlock` is looked up when it is used (see companyGuard below).
 import * as autoswitchRules from './autoswitch.mjs'
 import { createSwitchCompact } from './switch-compact.mjs'
+import { MANAGED, ownerOfAgent, ownerOfTokens } from './owner-registry.mjs'
 
 /**
  * Settings env keys that make up the pool profile. Use isPoolEnvKey(key, value) for a real env
@@ -100,6 +101,8 @@ export const claudeBin = async () => process.env.AGENTVILLE_CLAUDE_BIN || findEx
 export function run(bin, args, timeout, exec = execFile) {
   return new Promise((resolve) => {
     launch(bin, args, { timeout, maxBuffer: 256 * 1024, env: process.env }, (err, stdout, stderr) => {
+      // A session another app owns (owner-registry.mjs): nothing ran; `owned` and the reason say so.
+      if (err?.code === 'EOWNED') return resolve({ code: 1, timedOut: false, owned: true, stdout: '', stderr: String(err.message || MANAGED) })
       resolve({ code: err ? (typeof err.code === 'number' ? err.code : 1) : 0, timedOut: Boolean(err?.killed), stdout: String(stdout || ''), stderr: String(stderr || '') })
     }, exec)
   })
@@ -110,6 +113,11 @@ export function serializeLike(original, value) {
   const indent = /^[{[]\r?\n([ \t]+)/.exec(original)?.[1]
   return JSON.stringify(value, null, indent) + (original.endsWith('\n') ? '\n' : '')
 }
+
+/** A background job another app owns (owner-registry.mjs), by its short id or either session id in its state. */
+export const ownedJob = (short, state = {}) => Boolean(ownerOfTokens([short, state?.sessionId, state?.resumeSessionId]))
+/** An agent from the scan another app owns. */
+const ownedAgentOf = (a) => Boolean(a && (a.owner || ownerOfAgent(a.id, a.jobId, a.reopened)))
 
 const modelOf = (flags) => {
   const i = (flags || []).indexOf('--model')
@@ -317,6 +325,9 @@ export function createAccount({
       if (!text) continue
       let state
       try { state = JSON.parse(text) } catch { continue }
+      // Another app's job is left out of every switch up front: its file is never backed up, stripped or restored,
+      // and it is never restarted (`managedJobs` lists the live ones for the results).
+      if (ownedJob(e.name, state)) continue
       if (!TERMINAL.includes(state.state) || live.has(e.name)) out.push({ short: e.name, file, text, state })
     }
     return out
@@ -347,10 +358,13 @@ export function createAccount({
     const liveIds = new Set(agents.filter((a) => a.jobId && a.live).map((a) => a.jobId))
     const live = allJobs.filter((j) => liveIds.has(j.short))
     const term = await openInTerminal(live)
-    const sessions = agents.filter((a) => a.harness === 'claude-code' && a.live && (a.kind === 'session' || term.has(a.jobId)))
+    const sessions = agents.filter((a) => a.harness === 'claude-code' && a.live && (a.kind === 'session' || term.has(a.jobId)) && !ownedAgentOf(a))
       .map((a) => ({ id: a.id, name: a.name, cwd: a.cwd, resume: a.resume, ...(term.has(a.jobId) && { note: 'Open in a terminal: restart it there' }) }))
     return { jobs: live.filter((j) => !term.has(j.short)), sessions }
   }
+
+  /** Live jobs another app owns: left out of the switch (activeJobs), shown as skipped. */
+  const managedJobs = (agents) => agents.filter((a) => a.jobId && a.live && ownedAgentOf(a)).map((a) => ({ id: a.jobId, name: a.name || a.jobId, status: 'skipped', detail: MANAGED }))
 
   const profileOf = (settings) => (isPoolEnv(settings.json?.env) ? 'pool' : 'personal')
 
@@ -396,6 +410,7 @@ export function createAccount({
     const plan = {
       jobs: jobs.map((j) => ({ id: j.short, name: byJob.get(j.short)?.name || j.state.name || j.short, live: Boolean(byJob.get(j.short)?.live), model: modelOf(j.state.respawnFlags) })),
       sessions,
+      managed: managedJobs(agents).map(({ id, name, detail }) => ({ id, name, detail })),
     }
     const confirm = crypto.randomUUID()
     for (const [k, v] of plans) if (Date.now() > v.expires) plans.delete(k)
@@ -742,11 +757,14 @@ export function createAccount({
 
   /** Respawn one job now. -> a result `{ id, status, detail? }`; a failure never throws. */
   async function respawn(bin, short) {
+    // Owned by another app since it was queued: never restarted (and its gateway mark is left alone).
+    if (ownerOfTokens([short])) return { id: short, status: 'skipped', detail: MANAGED }
     if (await clearGatewayMark(short)) await audit({ action: 'gateway-mark-cleared', job: short }).catch(() => {})
     respawning++
     let r
     try { r = await runCmd(bin, ['respawn', short], RESPAWN_MS) } finally { respawning-- }
     if (r.code === 0) return { id: short, status: 'respawned' }
+    if (r.owned) return { id: short, status: 'skipped', detail: r.stderr || MANAGED }
     if (/another terminal/i.test(`${r.stderr}\n${r.stdout}`)) return { id: short, status: 'skipped', detail: 'Open in a terminal: restart it there' }
     const line = stderrLine(r.stderr)
     const detail = r.timedOut ? 'Respawn timed out' : `Respawn failed (exit ${r.code})${line ? `: ${line}` : ''}`
@@ -1087,6 +1105,7 @@ export function createAccount({
       const results = jobs.map((j) => byId.get(j.short)
         || (restartQueue.has(j.short) ? { id: j.short, status: 'waiting', detail: `Busy: restarts at its next turn boundary (up to ${Math.round(idleMs() / 60_000)} min)` }
           : { id: j.short, status: 'unchanged', detail: 'Not restarted: it uses the new login on its next request' }))
+        .concat(managedJobs(agents).map(({ id, status, detail }) => ({ id, status, detail })))
       const compaction = compacted.map(({ id, agentId, status, before, after }) => ({ id, agentId, status, before, ...(after != null && { after }) }))
       await audit({ action: 'switch', from, to: toProfile, account: toAccount, ...meta, ...(defer && { restarts: 'deferred' }), ...verified, restored: false, results, ...(compaction.length && { compaction }) })
       lastAgents = agents

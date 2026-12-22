@@ -29,6 +29,12 @@ async function deadPid() {
   return c.pid
 }
 const testEnv = (extra = {}) => ({ ...process.env, AGENTVILLE_TEST: '1', ...extra })
+/** A live process of ours to stand in for a lock holder (it listens on nothing). Kill it when done. */
+async function liveChild() {
+  const c = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 120000)'], { stdio: 'ignore' })
+  await new Promise((r) => c.once('spawn', r))
+  return c
+}
 
 /** `node server/cli.mjs` in a fixture world with the bridge flag on, headless (no web build). */
 function spawnEngine({ port, dataDir, lock, extra = {} }) {
@@ -64,25 +70,26 @@ async function engineAt(port, until = () => true, ms = 15000) {
 test('lock: O_EXCL create, a live holder refuses, the same process re-enters, release removes only its own', async () => {
   const dir = tmp('agv-lock-')
   const file = path.join(dir, 'engine.lock')
+  const holder = await liveChild()
   try {
-    const a = acquireLock({ file, port: 1234, version: '9.9.9', owner: 'agentville' })
+    const a = await acquireLock({ file, port: 1234, version: '9.9.9', owner: 'agentville' })
     assert.equal(a.ok, true)
     const j = JSON.parse(fs.readFileSync(file, 'utf8'))
     assert.deepEqual(Object.keys(j).sort(), ['owner', 'pid', 'port', 'startedAt', 'version'])
     assert.equal(j.pid, process.pid)
     assert.equal(j.port, 1234)
-    assert.equal(acquireLock({ file, port: 1234 }).ok, true, 'the same process may take it again')
+    assert.equal((await acquireLock({ file, port: 1234 })).ok, true, 'the same process may take it again')
     assert.equal(releaseLock(), true)
     assert.ok(!fs.existsSync(file))
-    // Held by another live process (pid 1 answers EPERM to signal 0: alive).
-    fs.writeFileSync(file, JSON.stringify({ pid: 1, port: 5275, version: '0.1.0', owner: 'agentville', startedAt: 1 }))
-    const b = acquireLock({ file, port: 4321 })
+    // Held by another live process of ours, written after it started (an engine still starting: not listening yet).
+    fs.writeFileSync(file, JSON.stringify({ pid: holder.pid, port: 1, version: '0.1.0', owner: 'agentville', startedAt: Date.now() }))
+    const b = await acquireLock({ file, port: 4321 })
     assert.equal(b.ok, false)
     assert.equal(b.code, 'locked')
-    assert.equal(b.holder.pid, 1)
+    assert.equal(b.holder.pid, holder.pid)
     assert.equal(releaseLock(), false, 'never removes a lock it does not hold')
     assert.ok(fs.existsSync(file))
-  } finally { releaseLock(); fs.rmSync(dir, { recursive: true, force: true }) }
+  } finally { holder.kill(); releaseLock(); fs.rmSync(dir, { recursive: true, force: true }) }
 })
 
 test('stale lock: a dead pid is taken over; an unreadable fresh lock is respected, an old one is taken over', async () => {
@@ -92,21 +99,21 @@ test('stale lock: a dead pid is taken over; an unreadable fresh lock is respecte
     const pid = await deadPid()
     assert.equal(pidAlive(pid), false)
     fs.writeFileSync(file, JSON.stringify({ pid, port: 5275, version: '0.0.1', owner: 'agentville', startedAt: 1 }))
-    const r = acquireLock({ file, port: 5300 })
+    const r = await acquireLock({ file, port: 5300 })
     assert.equal(r.ok, true)
     assert.equal(r.tookOver.pid, pid)
     assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).pid, process.pid)
     releaseLock()
     fs.writeFileSync(file, '{"pid":') // being written right now
-    assert.equal(acquireLock({ file, port: 5300 }).ok, false)
+    assert.equal((await acquireLock({ file, port: 5300 })).ok, false)
     const old = new Date(Date.now() - 60_000)
     fs.utimesSync(file, old, old)
-    assert.equal(acquireLock({ file, port: 5300 }).ok, true)
+    assert.equal((await acquireLock({ file, port: 5300 })).ok, true)
   } finally { releaseLock(); fs.rmSync(dir, { recursive: true, force: true }) }
 })
 
-test('lock path: fixed per user outside tests (never the data dir); a test lock never reaches the real one', () => {
-  const real = lockPath({ AGENTVILLE_DATA_DIR: '/elsewhere', XDG_CONFIG_HOME: '/xdg', AGENTVILLE_ENGINE_LOCK: '/tmp/x.lock' }, '/elsewhere')
+test('lock path: per user for the default data dir; a test lock never reaches the real one', () => {
+  const real = lockPath({ AGENTVILLE_ENGINE_LOCK: '/tmp/x.lock' }, '/elsewhere')
   assert.equal(real, path.join(os.homedir(), '.config', 'agentville', 'engine.lock'))
   assert.equal(lockPath({ AGENTVILLE_TEST: '1', AGENTVILLE_ENGINE_LOCK: '/tmp/x.lock' }), '/tmp/x.lock')
   assert.equal(lockPath({ AGENTVILLE_TEST: '1' }, '/tmp/data'), path.join('/tmp/data', 'engine.lock'))
@@ -132,13 +139,14 @@ test('gate order: the lock comes before the data dir is even resolved; a high-wa
   const lock = path.join(dir, 'engine.lock')
   const data = path.join(dir, 'data')
   const port = await freePort()
+  const holder = await liveChild()
   try {
-    fs.writeFileSync(lock, JSON.stringify({ pid: 1, port: 5275, version: '0.1.0', owner: 'agentville', startedAt: 1 }))
+    fs.writeFileSync(lock, JSON.stringify({ pid: holder.pid, port: 5275, version: '0.1.0', owner: 'agentville', startedAt: Date.now() }))
     let resolved = 0
     const held = await gateEngine({ port, dataDir: () => { resolved++; return data }, env: testEnv({ AGENTVILLE_ENGINE_LOCK: lock }) })
     assert.equal(held.ok, false)
     assert.equal(held.refusal.code, 'locked')
-    assert.match(held.refusal.message, /Another Agentville engine is running \(pid 1, port 5275\)/)
+    assert.equal(held.refusal.message, `Another Agentville engine is running (pid ${holder.pid}, port 5275). Only one may run per user.`)
     assert.equal(resolved, 0, 'a refused engine never resolves (or migrates) its data dir')
     assert.ok(!fs.existsSync(data))
     fs.rmSync(lock)
@@ -159,7 +167,7 @@ test('gate order: the lock comes before the data dir is even resolved; a high-wa
     assert.equal(ok.ok, true)
     assert.equal(JSON.parse(fs.readFileSync(lock, 'utf8')).pid, process.pid)
     assert.equal(JSON.parse(fs.readFileSync(path.join(data, HIGH_WATER_FILE), 'utf8')).dataMajor, DATA_MAJOR)
-  } finally { releaseLock(); fs.rmSync(dir, { recursive: true, force: true }) }
+  } finally { holder.kill(); releaseLock(); fs.rmSync(dir, { recursive: true, force: true }) }
 })
 
 test('startEngine: refused, it waits without starting (no createServer), serves its reason, and starts once the lock is free', async () => {
@@ -167,9 +175,9 @@ test('startEngine: refused, it waits without starting (no createServer), serves 
   const lock = path.join(dir, 'engine.lock')
   const data = path.join(dir, 'data')
   const port = await freePort()
-  const holder = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore' })
+  const holder = await liveChild()
   try {
-    fs.writeFileSync(lock, JSON.stringify({ pid: holder.pid, port: 1, version: '0.1.0', owner: 'agentville', startedAt: 1 }))
+    fs.writeFileSync(lock, JSON.stringify({ pid: holder.pid, port: 1, version: '0.1.0', owner: 'agentville', startedAt: Date.now() }))
     const started = []
     const logs = []
     const run = startEngine({ port, dataDir: () => data, env: testEnv({ AGENTVILLE_ENGINE_LOCK: lock }), retryMs: 100, log: (m) => logs.push(m),

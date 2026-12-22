@@ -38,6 +38,7 @@ import fs from 'node:fs'
 import fsp from 'node:fs/promises'
 import path from 'node:path'
 import { writeAtomic } from './accounts.mjs'
+import { MANAGED, ownerOfAgent } from './owner-registry.mjs'
 
 export const STATES = ['planned', 'waiting_idle', 'noted', 'starting', 'started', 'stopping', 'done', 'failed', 'undone', 'cancelled']
 export const TERMINAL = new Set(['done', 'failed', 'undone', 'cancelled'])
@@ -82,6 +83,12 @@ export const providerOfAgentLocal = (a) => a?.provider || HARNESS_PROVIDER[a?.ha
 
 const isSub = (a) => a?.role === 'sub' || SUB_KINDS.has(a?.kind) || String(a?.id || '').includes(':sub:')
 const err = (message, status) => Object.assign(new Error(message), { status })
+/** Why a handoff of a session another app owns (owner-registry.mjs) is refused: it would start, then stop, its session here. */
+export const MANAGED_HANDOFF = `${MANAGED}: hand it off there`
+/** Does another app own this agent (the scan's tag, or the persisted registry by any of its ids)? */
+export const ownedAgent = (a) => Boolean(a && (a.owner || ownerOfAgent(a.id, a.jobId, a.reopened, a.sessionId)))
+const ownedRecord = (rec, live = null) => ownedAgent(live) || ownedAgent({ id: rec.from.agentId, jobId: rec.from.jobId, sessionId: rec.from.sid })
+
 const refOf = (r) => (r && typeof r === 'object' ? r.jobId || r.sessionId || r.runId || null : typeof r === 'string' ? r : null)
 
 /**
@@ -92,6 +99,7 @@ const refOf = (r) => (r && typeof r === 'object' ? r.jobId || r.sessionId || r.r
  */
 export function problem(a, { provider, since, selfId, providerOf = providerOfAgentLocal, handedOff = false } = {}) {
   if (!a || typeof a.id !== 'string' || !a.id) return 'unknown'
+  if (ownedAgent(a)) return 'managed by Agentville Code'
   if (providerOf(a) !== provider) return 'other provider'
   if (isSub(a)) return 'sub-agent'
   if (a.hidden) return 'hidden'
@@ -314,6 +322,8 @@ export function createHandoffs({
     for (;;) {
       const rec = db.records[hid]
       if (!rec || terminalFor(rec) || (rec.state === 'planned' && rec.awaiting)) return
+      // Owned by another app since the record was made: never start a new agent for it (nor stop it after).
+      if ((PRE_START.has(rec.state) || (rec.state === 'starting' && !rec.to.ref)) && ownedRecord(rec)) return cancel(rec, MANAGED_HANDOFF)
       if (PRE_START.has(rec.state)) {
         await stateNow()
         if (recovered(rec)) return cancel(rec, 'source recovered')
@@ -447,6 +457,8 @@ export function createHandoffs({
     }
     if (live && !live.live && live.bucket !== 'busy') return set(rec, { state: 'done' })
     if (rec.from.kind === 'session' && !rec.from.jobId) return set(rec, { state: 'done', note: 'close the old terminal' })
+    // Another app owns the old session now: its stop would be that app's thread.stop. Left running, never handed back.
+    if (ownedRecord(rec, live)) return set(rec, { state: 'done', warning: 'old agent still running', error: MANAGED_HANDOFF })
     await set(rec, { stopAttemptAt: now() })
     let ok = false
     try { ok = Boolean((await source.run(await source.stopPlan(fromAgent(rec, live))))?.ok) } catch { ok = false }
@@ -516,6 +528,7 @@ export function createHandoffs({
     if (isSub(a)) throw err('sub-agents are handed off with their lead', 409)
     if (a.hidden || a.self || (selfId && a.id === selfId)) throw err('this agent cannot be handed off', 409)
     if (a.neverStarted) throw err('this agent never started', 409)
+    if (ownedAgent(a)) throw err(MANAGED_HANDOFF, 409)
     const provider = providerOfAgent(a)
     const st = await stateNow()
     const c = await cfg()
@@ -597,6 +610,8 @@ export function createHandoffs({
     if (later) throw Object.assign(err(`undo the later handoff first (${later.id}: ${later.from.provider} -> ${later.to.provider}, ${later.state})`, 409), { laterId: later.id })
     const source = adapter(r.from.provider)
     const target = adapter(r.to.provider)
+    // The old session belongs to another app now: it can't be resumed from here, so the new agent isn't stopped either.
+    if (ownedRecord(r)) throw err(MANAGED_HANDOFF, 409)
     if (!source?.capabilities?.resume || typeof source.resumePlan !== 'function') throw err(`${source?.label || r.from.provider} agents can't be resumed`, 409)
     all ??= await list()
     if (stopNew && (r.to.agentId || r.to.ref)) {

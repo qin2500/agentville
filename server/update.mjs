@@ -69,24 +69,48 @@ function defaultNpm() {
  * From a terminal (`npm start`), a detached copy would outlive Ctrl-C and the shell, so the old
  * process stays as a thin parent instead: same terminal, Ctrl-C still stops both. Started in the
  * background (nohup, output to a log) the new copy is detached and writes to the same log. Under the
- * desktop app it just exits with DESKTOP_RESTART_EXIT and the app starts it again.
+ * desktop app it just exits with DESKTOP_RESTART_EXIT and the app starts it again; under launchd it just exits
+ * (LAUNCHD_RESTART_EXIT) and KeepAlive starts it again.
  */
 export function canRestartSelf() {
   return !testing(process.env) && /(^|[/\\])cli\.mjs$/.test(process.argv[1] || '')
 }
 /** Exit code that asks the desktop app (desktop/main.cjs) to start its server again. */
 export const DESKTOP_RESTART_EXIT = 75
+/** Exit code for a restart under launchd: non-zero, so KeepAlive restarts it whether or not it is { SuccessfulExit: false }. */
+export const LAUNCHD_RESTART_EXIT = 75
+
+/**
+ * Started by launchd (a LaunchAgent)? launchd sets XPC_SERVICE_NAME to the job's label and is the parent (pid 1).
+ * A shell under Terminal, iTerm or Ghostty also inherits XPC_SERVICE_NAME, but as "0" or "application.<app>…", and
+ * its parent is the shell; AGENTVILLE_LAUNCHD=1 says so explicitly.
+ */
+export function underLaunchd(env = process.env, { platform = process.platform, ppid = process.ppid } = {}) {
+  if (env.AGENTVILLE_LAUNCHD === '1') return true
+  if (platform !== 'darwin') return false
+  const label = env.XPC_SERVICE_NAME || ''
+  return ppid === 1 && label !== '' && label !== '0' && !label.startsWith('application.')
+}
+
+/** How restartSelf restarts: 'desktop' | 'launchd' (exit; launchd's KeepAlive starts it again) | 'tty' | 'detached'. */
+export function restartMode(env = process.env, { tty = !!(process.stdout.isTTY || process.stdin.isTTY), ...rest } = {}) {
+  if (env.AGENTVILLE_DESKTOP === '1') return 'desktop'
+  // Under launchd a detached copy would race the copy KeepAlive starts (and the old one's lock): just exit.
+  if (underLaunchd(env, rest)) return 'launchd'
+  return tty ? 'tty' : 'detached'
+}
 export function restartSelf(server) {
   if (!canRestartSelf()) return false
-  // Started by the desktop app: it owns the process, so let it do the restart (and reload its window).
-  if (process.env.AGENTVILLE_DESKTOP === '1') {
-    const bye = () => process.exit(DESKTOP_RESTART_EXIT)
+  const mode = restartMode()
+  // Started by the desktop app or launchd: it owns the process, so let it do the restart (the app reloads its window).
+  if (mode === 'desktop' || mode === 'launchd') {
+    const bye = () => { releaseLock(); process.exit(mode === 'desktop' ? DESKTOP_RESTART_EXIT : LAUNCHD_RESTART_EXIT) }
     setTimeout(bye, 5000) // open WebSockets (built-in terminals) can keep close() waiting
     server.close(bye)
     server.closeAllConnections?.()
     return true
   }
-  const tty = !!(process.stdout.isTTY || process.stdin.isTTY)
+  const tty = mode === 'tty'
   const again = () => {
     releaseLock() // the new copy takes the engine lock (engine.mjs) while this one may still be alive
     const child = spawn(process.execPath, [...process.execArgv, ...process.argv.slice(1)], {

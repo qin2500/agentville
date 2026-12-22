@@ -11,8 +11,12 @@
  * File: <dataDir>/engine-owners.json, mode 0600, written atomically:
  *   { "v": 1, "sessions": { "<native id>": { "owner": "t3", "environmentId", "threadId", "provider", "aliases": [], "at" } } }
  * `aliases` are other tokens that name the same session (a background job's short id, an older continuation's id).
- * The file is only ever written with AGENTVILLE_ENGINE_BRIDGE=1. It is always read, whatever the flag says.
- * An unreadable file fails closed: every session-targeted action is refused until it is fixed.
+ * Entries are only ever added with AGENTVILLE_ENGINE_BRIDGE=1. It is always read, whatever the flag says.
+ * The one way out is an explicit release (release() below: the bridge's thread.release, POST /api/engine/release and
+ * `node server/cli.mjs engine release <id>`), which drops an entry and its aliases; it works with the flag off too,
+ * since it only ever gives a session back.
+ * An unreadable file fails closed: every session-targeted action is refused until it is fixed, and the problem shows
+ * in the snapshot's warnings and in GET /api/engine (status()).
  */
 import fs from 'node:fs'
 import path from 'node:path'
@@ -94,9 +98,26 @@ export function createOwnerRegistry({ dataDir, enabled = bridgeEnabled(), now = 
     return true
   }
 
+  /**
+   * Give a session back: drop the entry any of `tokens` names (a native id or an alias), with all its aliases.
+   * -> the released native id, or null (not registered, or refused while the file is unreadable).
+   */
+  function release(tokens) {
+    if (broken) return null
+    const hit = lookup(Array.isArray(tokens) ? tokens : [tokens])
+    if (!hit) return null
+    for (const a of sessions.get(hit.sid)?.aliases || []) if (alias.get(a) === hit.sid) alias.delete(a)
+    sessions.delete(hit.sid)
+    try { save() } catch (e) { log(`[owners] couldn't save ${file}: ${e?.code || e?.message}`) }
+    return hit.sid
+  }
+
   const registry = {
     file,
     enabled,
+    release,
+    /** For GET /api/engine: { ok, sessions } or { ok: false, error, file } while the file can't be read. */
+    status: () => (broken ? { ok: false, error: BROKEN, file } : { ok: true, sessions: sessions.size }),
     router: null, // set by the bridge: { request(kind, entry, payload) -> Promise<{ok, detail}> | null when disconnected }
     broken: () => broken,
     size: () => sessions.size,
