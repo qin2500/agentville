@@ -539,10 +539,10 @@ li:hover > .openbtn, li:focus-within > .openbtn, .tw:hover > .openbtn, .tw:focus
 .acct-row.cm-target { background-color: var(--surface-3); border-color: var(--line); }
 .reduce-motion .acct-row[data-acct-menu] { transition: none; }
 @media (prefers-reduced-motion: reduce) { .acct-row[data-acct-menu] { transition: none; } }
-.acct-l1 { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.acct-l1 { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; min-width: 0; }
 .acct-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--surface-3); border: 1px solid var(--line); box-sizing: border-box; }
 .acct-dot.on { background: var(--building); border-color: var(--building); }
-.acct-nm { min-width: 0; flex: 0 1 auto; font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.acct-nm { min-width: 0; max-width: 100%; flex: 0 1 auto; font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .acct-pill { flex: none; font-size: 10px; font-weight: 600; line-height: 1; padding: 2px 5px; border-radius: var(--radius-pill); background: var(--surface-3); color: var(--text-muted); white-space: nowrap; }
 .acct-pill.q { color: var(--waiting); }
 .acct-pill.work { color: var(--text); }
