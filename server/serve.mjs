@@ -465,8 +465,14 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
   vpn.check().catch(logSafely)
   const account = createAccount({ dataDir, claudeHome: claude.home, onReading: research.usage, network,
     onProfile: (to) => vpn.onProfile(to),
-    // Agentville Code releases its sessions so their next turn starts on the new login (t3-bridge.mjs).
-    onSwitched: (info) => t3.accountSwitched(info),
+    // Agentville Code releases its sessions so their next turn starts on the new login (t3-bridge.mjs); its report is
+    // the switch result's `t3` list (F6). After a switch, its threads stopped on a usage limit get "continue" (F17).
+    onSwitched: async (info) => {
+      const report = await t3.accountSwitched(info)
+      if (info.reason === 'switch') continueT3(t3.limitStopped()).catch(logSafely)
+      return t3.switchResults(report)
+    },
+    t3Plan: () => t3.switchPlan(),
     // Switches refuse while a permission-mode switch runs; permSwitch is built just below, so ask it lazily.
     permBusy: () => typeof permSwitch?.isBusy === 'function' && permSwitch.isBusy(),
     permBusyJob: (short) => typeof permSwitch?.busyJob === 'function' && permSwitch.busyJob() === short,
@@ -873,6 +879,22 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
     return [...sent]
   }
   /**
+   * After a switch: Agentville Code's threads that stopped on the usage limit get one "continue" each (F17), which the
+   * fork turns into T3's own limit continuation. Same holds as nudgeAgents (pause, sending blocked, dry run, and
+   * ownedDelivery's checks). Returns the agent ids it reached.
+   */
+  async function continueT3(stopped) {
+    if (!stopped.length || usagePause.holding() || sendingBlocked() || dryRun()) return []
+    const sent = []
+    for (const { id } of stopped) {
+      if (handoffs?.inFlight(id)) continue
+      const r = await ownedDelivery(id, 'continue', { intent: 'continue', source: 'switch' })
+      if (r?.ok) sent.push(id)
+    }
+    if (sent.length) await logFleet({ at: Date.now(), action: 'continue', source: 'switch', results: sent.map((id) => ({ id, status: 'sent' })) })
+    return sent
+  }
+  /**
    * A message (or a "continue") for an agent another app owns (owner-registry.mjs): routed to the owner over the bridge
    * when it is connected, refused otherwise. null when nobody else owns it (the caller delivers as usual). Logged by id.
    * Pause and dry run apply exactly as for any other session, before anything is routed: while sending is blocked
@@ -888,6 +910,13 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
         : await routeOrRefuse(hit, intent === 'continue' ? 'thread.continue' : 'thread.deliver', { text })
     await logFleet({ at: Date.now(), action: 'owned-session', source, intent, results: [{ id, status: r.ok ? 'routed' : r.skipped ? 'skipped' : 'refused', ...(r.detail && { detail: r.detail }) }] })
     return r
+  }
+  /** Stop an Agentville Code thread (B3): thread.stop to the fork when it is connected, refused otherwise. */
+  async function ownedStop(id) {
+    const a = lastAgents.find((x) => x.id === id)
+    const hit = t3.hitFor(id) || ownerOfAgent(id, a?.jobId, a?.reopened)
+    if (!hit) return { ok: false, detail: 'No longer managed by Agentville Code' }
+    return routeOrRefuse(hit, 'thread.stop')
   }
   const logFleet = async (entry) => {
     await fsp.mkdir(dataDir, { recursive: true }).catch(() => {})
@@ -1861,6 +1890,14 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
         const body = await readBody(req)
         const snap = await snapshot()
         const a = typeof body?.id === 'string' ? snap.agents.find((x) => x.id === body.id) : null
+        // An Agentville Code thread: Stop goes to the fork as thread.stop (B3), never `claude stop`; Fork is refused (B4).
+        if (a && ['stop', 'fork'].includes(body?.kind) && (a.owner === 't3' || ownerOfAgent(a.id, a.jobId, a.reopened))) {
+          if (body.kind === 'fork') return send(res, 409, { error: MANAGED })
+          if (a.kind === 'job' && /^[0-9a-f]{8}$/.test(a.jobId || '')) { /* a job: its `claude stop` is routed by launch() */ } else {
+            const p = { kind: 'stop', provider: 'claude', owned: true, id: a.id, name: a.name, cwd: null }
+            return send(res, 200, { kind: 'stop', provider: 'claude', id: a.id, name: a.name, command: 'Stop the thread in Agentville Code', cwd: null, blocked: t3.connected() ? '' : `${MANAGED} (not connected)`, confirm: token(p) })
+          }
+        }
         // New agents: `provider` (default: defaultProvider, §5). Stop/fork: the agent's own provider.
         const provider = body?.kind === 'start' ? (typeof body.provider === 'string' && body.provider ? body.provider : providerSettings.defaultProvider())
           : a ? providerOfAgent(a) || 'claude' : 'claude'
@@ -1891,6 +1928,14 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
         // The plan names its provider (set at preview); a token from before providers is Claude's.
         const held = typeof body?.confirm === 'string' && oneOffs.get(body.confirm)
         const provider = held?.provider || 'claude'
+        if (held?.owned) { // an Agentville Code thread's Stop (preview above): nothing runs here
+          const plan = redeem(body?.confirm, ['stop'])
+          limit(runs, 10, 'starts and stops')
+          const r = await ownedStop(plan.id)
+          await logFleet({ at: Date.now(), action: 'stop', id: plan.id, owned: true, ok: r.ok, ...(r.detail && { error: r.detail }) })
+          cached = null
+          return send(res, r.ok ? 200 : 502, r.ok ? { ok: true, kind: 'stop', provider, jobId: null, id: plan.id, name: plan.name } : { error: r.detail })
+        }
         const blocked = await blockedFor(provider)
         if (blocked) return send(res, 501, { error: blocked })
         const plan = redeem(body?.confirm, ['start', 'stop', 'fork'])
@@ -2127,7 +2172,7 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
     Promise.resolve().then(() => sampler.park('shutdown')).catch(() => {}),
     new Promise((r) => setTimeout(r, ms).unref?.()),
   ]))
-  Object.assign(server, { beforeExit, owners, t3, ownedDelivery, sampler, samplers, providerSwitch, handoffs, providerSettings, launches, spend, terms, updater, subLimit, usagePause, limitResume, prewarm: () => snapshot().catch(() => {}) })
+  Object.assign(server, { beforeExit, owners, t3, ownedDelivery, continueT3, sampler, samplers, providerSwitch, handoffs, providerSettings, launches, spend, terms, updater, subLimit, usagePause, limitResume, prewarm: () => snapshot().catch(() => {}) })
   return server
 }
 

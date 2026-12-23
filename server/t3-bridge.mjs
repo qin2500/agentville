@@ -10,23 +10,31 @@
  * From the fork (JSON text frames):
  *   { type: 'threads.replace', environmentId?, threads: [fact…] }       the full list (for that environment)
  *   { type: 'threads.patch', environmentId?, upsert: [fact…], remove: [threadId…] }
- *   { type: 'result', id, ok, detail? }                                   the answer to one request below
+ *   { type: 'result', id, ok, detail?, threads? }                         the answer to one request below; to an
+ *       account.switched, `threads: [{ threadId, environmentId?, outcome: 'released' | 'waiting' }]` says what happened
+ *       to each Claude session on the switched login (released at once, or at its turn end)
  *   { type: 'thread.release', id?, providerThreadId? | environmentId + threadId }
  *       give a session back: its registry entry and aliases are dropped and the thread leaves the live list.
  *       Reporting it again (a fact with its providerThreadId) owns it again.
  * To the fork:
- *   { type: 'account.switched', at, profile, reason }
+ *   { type: 'account.switched', id, at, profile, reason }                answered by a `result` (the switch report, F6)
  *   { type: 'thread.deliver' | 'thread.stop' | 'thread.continue', id, environmentId, threadId, providerThreadId, text? }
  *   { type: 'release.result', id, ok, providerThreadId, detail? }       the answer to a thread.release
  *
  * A thread fact is metadata only, never conversation text. Anything not listed in cleanThread() is dropped:
  *   { environmentId, threadId, providerThreadId, provider, providerInstance, title, projectPath, parentThreadId,
- *     runStatus: 'running' | 'idle' | 'error', needsYou: null | 'approval' | 'question', settled, updatedAt }
+ *     runStatus: 'running' | 'idle' | 'error', needsYou: null | 'approval' | 'question', settled, updatedAt,
+ *     limitStopAt }    limitStopAt: when the thread stopped on a usage limit (epoch ms), 0 when it didn't
  * Each fact with a providerThreadId (the native session id) is registered as owned (owner-registry.mjs), which is
  * permanent. A scanned agent with that native id is tagged `owner: 't3'`, `t3: { environmentId, threadId }`; a thread no
  * scan sees becomes a synthetic agent (harness 't3', id `t3:<environmentId>:<threadId>`), bucketed per the plan:
  * running -> building; approval or question -> stalled "Needs a click"; error -> stalled; turn ended and unsettled ->
  * stalled "awaiting your reply"; settled -> resting.
+ *
+ * Account switches (F6, F17). A thread a scan matched is a Claude session on the login the engine switches (the
+ * default Claude home); a synthetic Claude thread lives in another home and is left alone. After a switch the fork
+ * releases those sessions (idle ones at once, busy ones at their turn end) and answers with what it did, which the
+ * switch result lists as `t3`. Matched threads stopped on a usage limit then get `thread.continue` (serve.mjs).
  */
 import crypto from 'node:crypto'
 import path from 'node:path'
@@ -40,6 +48,9 @@ export const BRIDGE_PATH = '/api/t3/bridge'
 const MAX_FRAME = 4 * 1024 * 1024
 const MAX_THREADS = 5000
 export const REQUEST_MS = 15_000
+/** How long a switch waits for the fork's report before it returns without one. */
+export const SWITCH_REPORT_MS = 5_000
+const OUTCOMES = new Set(['released', 'waiting'])
 const KEY = /^[A-Za-z0-9][\w.:-]{0,127}$/
 const NATIVE = /^[A-Za-z0-9][\w.:-]{2,127}$/
 const STATUSES = new Set(['running', 'idle', 'error'])
@@ -67,7 +78,21 @@ export function cleanThread(t, environmentId = null) {
     needsYou: NEEDS.has(t.needsYou) ? t.needsYou : null,
     settled: t.settled === true,
     updatedAt: Number.isFinite(t.updatedAt) && t.updatedAt > 0 ? t.updatedAt : 0,
+    limitStopAt: Number.isFinite(t.limitStopAt) && t.limitStopAt > 0 ? t.limitStopAt : 0,
   }
+}
+
+/** The fork's answer to account.switched -> [{ environmentId, threadId, outcome }] (anything else dropped). */
+export function cleanReport(threads, environmentId = null) {
+  if (!Array.isArray(threads)) return []
+  const out = []
+  for (const r of threads.slice(0, MAX_THREADS)) {
+    if (!r || typeof r !== 'object' || !OUTCOMES.has(r.outcome)) continue
+    const env = typeof r.environmentId === 'string' && KEY.test(r.environmentId) ? r.environmentId : environmentId
+    if (typeof r.threadId !== 'string' || !KEY.test(r.threadId)) continue
+    out.push({ environmentId: env, threadId: r.threadId, outcome: r.outcome })
+  }
+  return out
 }
 
 export const syntheticId = (t) => `t3:${t.environmentId}:${t.threadId}`
@@ -133,6 +158,7 @@ export function createT3Bridge({ owners, enabled = bridgeEnabled(), tokenFile = 
   const pending = new Map() // request id -> { resolve, timer }
   let peer = null
   let lastMergeKeys = new Map() // synthetic agent id -> thread (from the last merge)
+  let lastMatched = new Map() // thread key -> scanned agent id (from the last merge): Claude sessions in the scanned home
   const keyOf = (t) => `${t.environmentId}\u0000${t.threadId}`
 
   const connected = () => Boolean(peer && peer.readyState === 1)
@@ -187,7 +213,7 @@ export function createT3Bridge({ owners, enabled = bridgeEnabled(), tokenFile = 
       if (!p) return
       pending.delete(msg.id)
       clearTimeout(p.timer)
-      p.resolve({ ok: msg.ok === true, detail: oneLine(msg.detail, 200) })
+      p.resolve({ ok: msg.ok === true, detail: oneLine(msg.detail, 200), ...(p.report && { threads: cleanReport(msg.threads) }) })
     }
   }
 
@@ -278,6 +304,7 @@ export function createT3Bridge({ owners, enabled = bridgeEnabled(), tokenFile = 
       if (p && p !== f.id) f.parentId = p
     }
     lastMergeKeys = new Map(unmatched.map((t) => [syntheticId(t), t]))
+    lastMatched = agentOfThread
     return unmatched.map((t) => syntheticFact(t, { parentId: parentOf(t), now }))
   }
 
@@ -296,6 +323,45 @@ export function createT3Bridge({ owners, enabled = bridgeEnabled(), tokenFile = 
     return t ? { registry: owners, entry: { sid: t.providerThreadId, environmentId: t.environmentId, threadId: t.threadId, owner: 't3' } } : null
   }
 
+  /** Threads on the login a switch changes: Claude threads a scan matched (the default home). [{ id, thread }] */
+  const onSwitchedLogin = () => [...threads.values()].filter((t) => t.provider === 'claude' && lastMatched.has(keyOf(t)))
+    .map((t) => ({ id: lastMatched.get(keyOf(t)), thread: t }))
+
+  /**
+   * Tell the fork the login changed, and wait (up to `waitMs`) for what it did with each session.
+   * Resolves the report ({ ok, detail?, threads? }) or null when not connected or it didn't answer in time.
+   */
+  function accountSwitched({ at = Date.now(), profile = null, reason = 'switch' } = {}, { waitMs = SWITCH_REPORT_MS } = {}) {
+    if (!connected()) return Promise.resolve(null)
+    const id = crypto.randomUUID()
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => { pending.delete(id); resolve(null) }, waitMs)
+      timer.unref?.()
+      pending.set(id, { resolve, timer, report: true })
+      if (!sendPeer({ type: 'account.switched', id, at, profile, reason })) { clearTimeout(timer); pending.delete(id); resolve(null) }
+    })
+  }
+
+  /**
+   * The switch result's `t3` list (F6): each thread the fork reported, by agent id and name. Without a report (not
+   * connected, no answer) the threads on the switched login are listed as not yet confirmed.
+   */
+  function switchResults(report) {
+    const idOf = (t) => lastMatched.get(keyOf(t)) || syntheticId(t)
+    if (report?.threads) {
+      return report.threads.map((r) => {
+        const t = threads.get(`${r.environmentId}\u0000${r.threadId}`) || [...threads.values()].find((x) => x.threadId === r.threadId)
+        if (!t) return null
+        return { id: idOf(t), name: t.title, status: r.outcome,
+          detail: r.outcome === 'released' ? 'Agentville Code thread: its next turn starts on the new login'
+            : 'Agentville Code thread, busy: moves to the new login when its turn ends' }
+      }).filter(Boolean)
+    }
+    return onSwitchedLogin().map(({ id, thread: t }) => ({ id, name: t.title, status: 'skipped',
+      detail: connected() ? "Agentville Code didn't confirm it: it moves to the new login when its session restarts"
+        : "Agentville Code isn't connected: it moves to the new login when its session restarts" }))
+  }
+
   return {
     handleUpgrade,
     request,
@@ -303,7 +369,13 @@ export function createT3Bridge({ owners, enabled = bridgeEnabled(), tokenFile = 
     annotate,
     hitFor,
     connected,
-    accountSwitched: ({ at = Date.now(), profile = null, reason = 'switch' } = {}) => sendPeer({ type: 'account.switched', at, profile, reason }),
+    accountSwitched,
+    switchResults,
+    /** What a switch would do to the fork's threads (the switch plan, F6): [{ id, name, busy }]. */
+    switchPlan: () => onSwitchedLogin().map(({ id, thread: t }) => ({ id, name: t.title, busy: t.runStatus === 'running' })),
+    /** Threads on the switched login that stopped on a usage limit (F17): [{ id, threadId, limitStopAt }]. */
+    limitStopped: () => onSwitchedLogin().filter(({ thread: t }) => t.limitStopAt > 0)
+      .map(({ id, thread: t }) => ({ id, threadId: t.threadId, limitStopAt: t.limitStopAt })),
     status: () => ({ enabled, connected: connected(), threads: threads.size, owned: owners.size() }),
     threads: () => [...threads.values()],
     closeAll() { settleAll('Agentville is closing'); if (peer) { try { peer.terminate() } catch { /* gone */ } peer = null }; owners.router = null },

@@ -90,7 +90,7 @@ test.after(async () => {
 
 test('cleanThread: metadata only; ids, paths and enums checked; anything else dropped', () => {
   const t = cleanThread({ ...THREADS[0], environmentId: 'env-1', title: 'a\nb', projectPath: 'relative/path', runStatus: 'weird', needsYou: 'nope' })
-  assert.deepEqual(Object.keys(t).sort(), ['environmentId', 'needsYou', 'parentThreadId', 'projectPath', 'provider', 'providerInstance', 'providerThreadId', 'runStatus', 'settled', 'threadId', 'title', 'updatedAt'])
+  assert.deepEqual(Object.keys(t).sort(), ['environmentId', 'limitStopAt', 'needsYou', 'parentThreadId', 'projectPath', 'provider', 'providerInstance', 'providerThreadId', 'runStatus', 'settled', 'threadId', 'title', 'updatedAt'])
   assert.equal(t.title, 'a b')
   assert.equal(t.projectPath, null)
   assert.equal(t.runStatus, 'idle')
