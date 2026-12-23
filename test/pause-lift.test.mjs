@@ -60,7 +60,7 @@ scene('a job that keeps stopping on a week with a little room left: at most one 
   accounts: { A: acct({ five: 60, fiveIn: 40 * MIN, week: 96, weekIn: 2 * DAY, limitAt: 96 }), B: acct({ week: 100 }) }, text: LIMIT }, async (w) => {
   for (const a of w.agents) a.limitText = LIMIT
   const request = w.request
-  w.request = (a, used) => { const ok = request(a, used); if (a.limitText) a.limitText = LIMIT; return ok } // the harness never names the window
+  w.request = (...args) => { const [a] = args, ok = request(...args); if (a.limitText) a.limitText = LIMIT; return ok } // the harness never names the window
   await w.run(10 * H)
   assert.ok(w.continues('j1').length <= 2, `${w.continues('j1').length} in 10 hours`)
 })

@@ -522,6 +522,7 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
     agents: async () => agentsOf('claude'),
     // A stale-login nudge skips agents in a non-terminal handoff (§3.6).
     nudge: (ids, opts) => nudgeAgents(ids.filter((id) => !handoffs?.inFlight(id)), opts), holding: () => usagePause.holding(),
+    toldAt: (id) => limitResume.info().told[id] || 0,
     // The agent notice (notify.mjs) on these agents, e.g. "Login for … expired; switched to …" (a dead login, autoswitch.mjs).
     notice: async (ids, input) => {
       const done = []
@@ -903,12 +904,11 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
         const a = snap.agents.find((x) => x.id === id)
         const inbox = inboxes.get(id)
         if (!a?.live || !inbox || inboxProblem(inbox)) continue
-        if ((await deliver(inbox, 'continue', { intent: 'continue' })).ok) sent.add(id)
+        if ((await deliver(inbox, 'continue', { intent: 'continue' })).ok) { sent.add(id); await limitResume.noteSent([id], noted) } // from before the send: a stop after it is a new one
       }
       if (sent.size === ids.length) break
     }
     if (sent.size) await logFleet({ at: Date.now(), action: 'continue', source: 'autoswitch', results: [...sent].map((id) => ({ id, status: 'sent' })) })
-    if (sent.size) await limitResume.noteSent([...sent]) // limit-resume never repeats a "continue" sent here
     cached = null
     return [...sent]
   }

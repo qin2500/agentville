@@ -397,3 +397,32 @@ test("writeOauthAccount holds Claude Code's ~/.claude.json.lock: waits for it, t
     assert.ok(fs.existsSync(lock), "Claude's lock is never removed while fresh")
   } finally { t.done() }
 })
+
+test('activeUsage: `unreachable` marks an error that says nothing about the login; a refusal and an expired token are not that', async () => {
+  const now = Date.now(), live = (exp) => ({ live: JSON.stringify({ claudeAiOauth: oauth('A', 1, exp) }), slots: { A: JSON.stringify({ claudeAiOauth: oauth('A', 1, exp) }) } })
+  const read = async (exp, fetchOpts) => { const t = setup({ ...live(exp), fetchOpts }); try { return await t.accounts.activeUsage() } finally { t.done() } }
+  const ok = now + 3600e3
+  assert.equal((await read(ok, { mode: 'down' })).unreachable, true)
+  for (const status of [500, 503, 429, 404]) assert.equal((await read(ok, { usage: () => reply(status, {}) })).unreachable, true, `HTTP ${status}`)
+  assert.equal((await read(ok, { usage: () => ({ ...reply(200), json: async () => { throw new SyntaxError('<html>') } }) })).unreachable, true, 'a sign-in page')
+  for (const status of [401, 403]) assert.equal((await read(ok, { usage: () => reply(status, {}) })).unreachable, undefined, `HTTP ${status}`)
+  const expired = await read(now - 1, { mode: 'down' })
+  assert.deepEqual([expired.unreachable, expired.tokenExpiresAt], [undefined, now - 1], 'nothing was sent, so nothing is known about the network')
+  assert.equal((await read(ok, {})).unreachable, undefined)
+})
+
+test('reachable: Anthropic answering without a login, never a firewall, a sign-in page or an error page; no token is sent', async () => {
+  const html = (status) => ({ ...reply(status), json: async () => { throw new SyntaxError('<html>') } })
+  for (const [want, answer] of [[true, reply(401, { error: { type: 'authentication_error' } })], [true, html(401)], [true, reply(403, { type: 'error' })],
+    [false, html(403)], [false, html(200)], [false, html(302)], [false, reply(503, { type: 'error' })], [false, null]]) {
+    const seen = []
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'village-reach-'))
+    try {
+      const accounts = createAccounts({ dataDir: root, claudeHome: () => root, exclusive: (fn) => fn(), poolState: async () => ({ active: false, available: false }), store: { read: async () => JSON.stringify({ claudeAiOauth: oauth('A', 1, 9e15) }), write: async () => {} },
+        fetch: async (url, opts) => { seen.push({ url: String(url), headers: opts.headers }); if (!answer) throw new TypeError('fetch failed'); return answer } })
+      assert.equal(await accounts.reachable(), want, JSON.stringify(answer))
+      assert.equal(seen.length, 1)
+      assert.ok(!JSON.stringify(seen).includes(MARK))
+    } finally { fs.rmSync(root, { recursive: true, force: true }) }
+  }
+})

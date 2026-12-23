@@ -38,18 +38,19 @@ export function createWorld({ accounts, active = 'A', pool = 'none', agents = ['
   const reading = (id, live = false) => {
     const a = w.accounts[id]
     const none = { fiveHour: null, weekly: null }
+    if (!live && !w.offline && !a.dead) a.tokenAt = Math.max(a.tokenAt, w.t + H) // accounts.mjs renews an idle login that is about to expire
     if (live && a.tokenAt <= w.t) return { ...none, error: 'Token expired', tokenExpiresAt: a.tokenAt, ...(a.dead && { loginExpired: true }) }
-    if (w.offline) return { ...none, error: "Couldn't reach Anthropic", unreachable: true }
-    if (a.brokenIn && NOW + a.brokenIn <= w.t) return { ...none, error: 'Login expired', httpStatus: 403 } // a block, not a dead login
+    if (w.offline || a.erroring) return { ...none, error: "Couldn't reach Anthropic", unreachable: true } // `erroring`: a 5xx for this account only
+    if (a.brokenIn && NOW + a.brokenIn <= w.t) return { ...none, error: 'Login expired' } // a block, not a dead login
     if (a.dead) return { ...none, error: 'Login expired', loginExpired: true }
     const u = w.windows(id)
     return { ...u, windows: [{ key: 'five_hour', ...u.fiveHour }, { key: 'seven_day', ...u.weekly }], extraUsage: { enabled: false }, ...(a.resets && { resets: a.resets }), checkedAt: w.t, receivedAt: w.t }
   }
 
-  const stop = (a, limitText) => { Object.assign(a, { bucket: 'stalled', limitStopAt: w.t, limitText }); return false }
-  /** One request by agent `a`, using `used` % of the 5-hour window. -> whether it went through. */
-  w.request = (a, used = 0) => {
-    a.lastActivityAt = w.t
+  const stop = (a, limitText) => { Object.assign(a, { bucket: 'stalled', limitStopAt: a.lastActivityAt, limitText }); return false }
+  /** One request by agent `a`, using `used` % of the 5-hour window, answered after `ms`. -> whether it went through. */
+  w.request = (a, used = 0, ms = 0) => {
+    a.lastActivityAt = w.t + ms
     if (w.offline) { Object.assign(a, { bucket: 'stalled', failedAt: w.t }); return false } // an API error, not a limit stop
     if (w.active === 'pool') { if (w.pool !== 'up') return stop(a, SESSION) } else {
       const x = w.accounts[w.active]
@@ -67,7 +68,7 @@ export function createWorld({ accounts, active = 'A', pool = 'none', agents = ['
   const deliver = async (id, body) => {
     const a = w.agents.find((x) => x.id === id)
     w.sent.push({ id, text: body, at: w.t, stopAt: a.limitStopAt })
-    if (body === RESUME_TEXT) w.request(a)
+    if (body === RESUME_TEXT) w.request(a, 0, 1000)
     else a.waiting = true
     if (body === RESUME_TEXT) a.waiting = false
     return true
@@ -77,9 +78,10 @@ export function createWorld({ accounts, active = 'A', pool = 'none', agents = ['
     profile: async () => (w.active === 'pool' ? 'pool' : 'personal'), lastChangeAt: async () => w.changedAt, isBusy: () => false, poolAvailable: () => w.pool !== 'none',
     async switchTo({ to }, _scan, meta) {
       audit({ at: w.t, from: w.active, to })
-      w.switches.push({ from: w.active, to, at: w.t, why: meta?.why?.reason, offline: w.offline })
+      w.switches.push({ from: w.active, to, at: w.t, why: meta?.why?.reason, offline: w.offline, usage: Object.fromEntries(Object.keys(w.accounts).map((id) => [id, w.windows(id)])) })
+      if (to !== 'pool') w.accounts[to].tokenAt = Math.max(w.accounts[to].tokenAt, w.t + TOKEN_MS) // renewed before the switch
       w.active = to; w.changedAt = w.t
-      for (const a of w.agents) a.liveSince = w.t // urgent switches restart the running jobs
+      for (const a of w.agents) a.liveSince = w.t + 1000 // urgent switches restart the running jobs, just after the change
       return { restored: false, results: [], verified: true }
     },
     accounts: {
@@ -96,7 +98,7 @@ export function createWorld({ accounts, active = 'A', pool = 'none', agents = ['
   w.start = () => {
     const scan = async () => w.agents.map((a) => ({ ...a }))
     w.sampler = createSampler({ dataDir, account, network: null, agents: scan, now, sleep, freeReset: freeReset && { spend: (id) => freeReset(w, id) },
-      holding: () => w.pause.holding(), notice: async (ids) => ids,
+      holding: () => w.pause.holding(), toldAt: (id) => w.lr.info().told[id] || 0, notice: async (ids) => ids,
       nudge: async (ids) => { if (w.pause.holding()) return []; for (const id of ids) { await w.lr.noteSent([id]); await deliver(id, RESUME_TEXT) } return ids } })
     const canRequest = async () => roomNow({ profile: await account.profile(), reading: w.sampler.reading(), changedAt: w.changedAt })
     const blocked = async () => (await w.sampler.info()).blocked
