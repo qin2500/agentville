@@ -7,15 +7,25 @@ export function remainingGrants(resets, now = Date.now()) {
   return (resets?.grants || []).filter(g => g.left > 0 && (g.endsAt == null || g.endsAt > now));
 }
 
+export const CLAUDE_USAGE_URL = 'https://claude.ai/settings/usage';
+
+/** Where a reset is spent: Claude Code's /limit-reset only works at a limit ('code'); below it, claude.ai ('web'). */
+export function resetRoute(reading) {
+  const full = w => !!w && !w.none && w.used >= 100;
+  return reading?.resets?.atLimit || full(reading?.fiveHour) || full(reading?.weekly) ? 'code' : 'web';
+}
+
+export const WATCH_TEXT = { watching: 'Watching for the free reset…', used: 'Free reset used', 'not-seen': 'Not seen yet — check claude.ai' };
+
 const day = new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric' });
 
-/** Short pill text for when the soonest grant runs out: "until Dec 25", or "5h left" / "40m left" inside a day. */
+/** Short pill text for when the soonest grant runs out: "until Dec 25", or "ends in 5h" / "ends in 40m" inside a day. */
 export function expiresText(endsAt, now = Date.now()) {
   if (endsAt == null) return '';
   const ms = endsAt - now;
   if (ms <= 0) return '';
-  if (ms < 3600e3) return `${Math.max(1, Math.floor(ms / 60e3))}m left`;
-  if (ms < 24 * 3600e3) return `${Math.floor(ms / 3600e3)}h left`;
+  if (ms < 3600e3) return `ends in ${Math.max(1, Math.floor(ms / 60e3))}m`;
+  if (ms < 24 * 3600e3) return `ends in ${Math.floor(ms / 3600e3)}h`;
   return `until ${day.format(endsAt)}`;
 }
 

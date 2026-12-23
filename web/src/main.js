@@ -313,6 +313,26 @@ app.clearNotice = id => {  // eslint: ui.js clearNotice(id) is the POST
   clearNotice(id);
 };
 
+// ---------- account notice ----------
+// A free reset about to end (server/free-reset-web.mjs): the Account button is marked until its menu is opened.
+let accountNotice = null, accountNoticeAt = 0;
+function showAccountNotice(n) {
+  accountNotice = n && n.at > accountNoticeAt ? n : null;
+  $('btn-account').classList.toggle('has-notice', !!accountNotice);
+  if (!accountNotice || accountNotice.at === S.toldNoticeAt) return;
+  S.toldNoticeAt = accountNotice.at;
+  toast(accountNotice.message, { label: 'Accounts', run: () => { if (openPop !== 'account') togglePop('account'); } }, 60_000);
+}
+/** The Account menu takes the notice as it opens: shown there, and cleared like an agent's. */
+app.takeAccountNotice = () => {
+  const n = accountNotice;
+  if (!n) return null;
+  accountNoticeAt = n.at; accountNotice = null;
+  $('btn-account').classList.remove('has-notice');
+  clearNotice('agentville:free-reset');
+  return n;
+};
+
 // ---------- data ----------
 /**
  * A new build of the page (deployed while this window stayed open): reload into it by itself, once nobody is
@@ -363,6 +383,7 @@ function ingest(data) {
   notifyPrompts(prevStalled != null);
   notifyChanges();
   try { gatewayPopup().update(data.gateway || null, data.gateway?.agents || []); } catch (e) { console.warn('gateway pop-up', e); }
+  showAccountNotice(data.accountNotice);
   try { browserPanel.update(data); } catch (e) { console.warn('browser panel', e); }
   const stalled = visibleCount(data, 'stalled');
   if (prevStalled != null && stalled !== prevStalled) {

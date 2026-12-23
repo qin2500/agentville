@@ -949,6 +949,7 @@ body.village-only .main > .village { position: fixed !important; inset: 0 !impor
 body:has(.app.reduce-motion) .zenpill { transition: none; }
 
 /* A notice the agent pushed for you: teal letter, above every status (never red, amber, purple, blue or green). */
+#btn-account.has-notice { color: var(--notice); border-color: var(--notice); background: var(--notice-bg); }
 .row.has-notice, .row.has-notice[aria-current="true"] { background: var(--notice-bg); border-left-color: var(--notice); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--notice) 55%, transparent); }
 .row.has-notice .l2, .row.has-notice .l2 svg, .row.read-notice .l2 svg { color: var(--notice); }
 .row.has-notice .l2 { font-weight: 600; }

@@ -8,7 +8,7 @@ import { icon, esc } from './ui.js';
 import { pauseToggleHTML } from './usage-pause.js';
 import { createAccountMenu } from './acctmenu.js';
 import { patchAccount, LOW_PRIORITY_TIP, RESERVE_TIP, needsSignIn } from './acct-items.js';
-import { kindLabel, remainingGrants, resetSummary } from './free-reset-view.js';
+import { CLAUDE_USAGE_URL, WATCH_TEXT, kindLabel, remainingGrants, resetRoute, resetSummary } from './free-reset-view.js';
 import { resetGlow } from './reset-glow.js';
 import { accountTally, tallyHTML } from './acct-count.js';
 import { handoffsHTML, loadHandoffs, handoffAction } from './handoffs.js';
@@ -163,6 +163,8 @@ export function createAccount(app, { open: openAgent, termName }) {
     const more = menu ? `<button class="acct-more" type="button" data-more="${esc(id)}" data-key="more:${esc(id)}" aria-haspopup="menu" aria-label="Actions for ${esc(name)}" title="Rename, quarantine, low priority, remove (or right-click)">⋯</button>` : '';
     const l2 = usage ? `<div class="acct-l2" data-usage="${esc(id)}">${usageHTML(id)}${company ? lastResortHTML(id) : ''}</div>` : sub || actions ? `<div class="acct-l2">${sub ? `<span class="acct-note">${esc(sub)}</span>` : ''}${actions || ''}</div>` : '';
     const u = usage ? A.usage.get(id) : null;
+    const watched = WATCH_TEXT[A.list?.resetWatch?.[id]?.state];
+    const watchLine = watched ? `<div class="acct-l2"><span class="acct-note" role="status">${esc(watched)}</span></div>` : '';
     const glow = u && !active ? resetGlow(u, undefined, { lowPriority: !!lowPriority && !company }) : null;
     // Whole-row tint: green for the active account, a soft blue for one that has usage to switch to.
     const fill = active ? 'active' : u && !u.error && !glow ? 'ready' : '';
@@ -171,7 +173,7 @@ export function createAccount(app, { open: openAgent, termName }) {
     const label = menu ? ` data-acct-menu tabindex="0" data-key="row:${esc(id)}" aria-label="${esc(name)}${active ? ' (active)' : ''}: press the context menu key or Shift+F10 for actions"` : '';
     return `<li class="acct-row${active ? ' on' : ''}${switchBtn ? ' sw' : ''}" data-row="${esc(id)}"${glowAttr}${glow ? ` title="${esc(glowTip(glow))}"` : ''}${label}>
       <div class="acct-l1"><span class="acct-dot${active ? ' on' : ''}" role="img" aria-label="${active ? 'Active' : 'Not active'}" title="${active ? 'Active' : 'Not active'}"></span><b class="acct-nm" title="${esc(tip || name)}">${esc(name)}</b>${pills}${resetPill}<span class="acct-ctl">${switchBtn || ''}${more}</span></div>
-      ${l2.replace(/<\/div>$/, `${glowHint}</div>`)}${edit || ''}</li>`;
+      ${l2.replace(/<\/div>$/, `${glowHint}</div>`)}${watchLine}${edit || ''}</li>`;
   }
   /** The reserve popup's value check: whole numbers 0..90 only. */
   function reserveState(v) {
@@ -197,6 +199,12 @@ export function createAccount(app, { open: openAgent, termName }) {
     if (A.edit.mode === 'free-reset') {
       const grant = resetGrant(a.id);
       if (!grant) return '';
+      if (resetRoute(A.usage.get(a.id)) === 'web') {
+        // The desktop app opens links in its browser panel; there the system browser is offered too.
+        const mine = /Electron/.test(navigator.userAgent) ? `<button class="linkbtn" type="button" ${k('free-reset-mine', a.id)}>Open in my browser</button>` : '';
+        return `<div class="acct-edit confirm"><p>Open claude.ai signed in as ${esc(a.label)}, go to Settings → Usage, and click the free reset. Agentville will check it went through.</p>
+        <button class="primary" type="button" ${k('free-reset-web', a.id)}>Open claude.ai</button>${mine}<button class="ghost" type="button" ${k('edit-cancel', a.id)}>Cancel</button></div>`;
+      }
       return `<div class="acct-edit confirm"><p>Use a free reset on ${esc(a.label)}? ${esc(grant.label || kindLabel(grant.type))}. Claude Code will refill this account's limits. It only works while the account is at a usage limit; otherwise nothing is used.</p>
         <button class="primary" type="button" ${k('free-reset-confirm', a.id)}>Use free reset</button><button class="ghost" type="button" ${k('edit-cancel', a.id)}>Cancel</button></div>`;
     }
@@ -286,7 +294,7 @@ export function createAccount(app, { open: openAgent, termName }) {
         <button class="ghost sm acct-ovf" type="button" ${k('toggle-more')} aria-expanded="${A.footMore}" aria-label="More account settings" title="More settings">⋯</button></div>
       ${A.footMore ? `<div class="acct-ovf-panel">${pause || '<p class="acct-note">No more settings available.</p>'}</div>` : ''}`;
     return `<div class="acctmenu">
-      <div class="acct-head"><h4 id="acct-menu-h">Accounts</h4>${autoToggleHTML()}<button class="linkbtn" type="button" ${k('refresh')} ${A.usageBusy ? 'disabled aria-busy="true"' : ''} aria-label="Refresh usage">${A.usageBusy ? 'Checking…' : '↻ Refresh'}</button>${L ? tallyHTML(accountTally(L.accounts, A.usage)) : ''}</div>
+      ${A.notice ? `<p class="acct-warn" role="status">${esc(A.notice)}</p>` : ''}<div class="acct-head"><h4 id="acct-menu-h">Accounts</h4>${autoToggleHTML()}<button class="linkbtn" type="button" ${k('refresh')} ${A.usageBusy ? 'disabled aria-busy="true"' : ''} aria-label="Refresh usage">${A.usageBusy ? 'Checking…' : '↻ Refresh'}</button>${L ? tallyHTML(accountTally(L.accounts, A.usage)) : ''}</div>
       ${L?.network ? networkHTML(L.network, busy) : ''}
       ${L?.network?.current.work && accountOf(cur)?.quarantine ? `<p class="acct-warn" role="alert"><b>${esc(nameOf(cur))} is a quarantine account and you're on the work Wi-Fi.</b> No regular account has room to switch to. Switch to one as soon as it frees up, or add one.</p>` : ''}
       ${headroomHTML()}
@@ -340,6 +348,7 @@ export function createAccount(app, { open: openAgent, termName }) {
   let live = 0;
   function fillMenu(el) {
     A.menuErr = '';
+    A.notice = app.takeAccountNotice?.()?.message || '';
     el.innerHTML = menuHTML();
     loadList().then(() => { renderMenu(); return loadUsage(false); });
     clearInterval(live);
@@ -448,6 +457,13 @@ export function createAccount(app, { open: openAgent, termName }) {
           const result = await json('/api/accounts/free-reset', { method: 'POST', headers: { 'content-type': 'application/json', 'x-agentville-ui': '1' }, body: JSON.stringify({ id }) });
           app.toast(result.message);
         }).then(() => loadUsage(true, true)).then(() => focusRow(id));
+      }
+      case 'free-reset-web': case 'free-reset-mine': {
+        // Opened first, inside the click, so it is not blocked as a pop-up.
+        window.open(CLAUDE_USAGE_URL, '_blank', t.dataset.am === 'free-reset-mine' ? 'va-external' : 'noopener');
+        A.edit = null;
+        return act('check the free reset', () => json('/api/accounts/free-reset-web', { method: 'POST', headers: { 'content-type': 'application/json', 'x-agentville-ui': '1' }, body: JSON.stringify({ id }) }))
+          .then(() => focusRow(id));
       }
       case 'remove-confirm': return act('remove', async () => { await send('DELETE', `/api/accounts/${encodeURIComponent(id)}`); A.edit = null; A.usage.delete(id); }, 'Account removed')
         .then(() => pop.querySelector('[data-am="refresh"]')?.focus());

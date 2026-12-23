@@ -24,7 +24,7 @@ test('several grants sum remaining uses and pick the earliest deadline', () => {
   const s = summary({ ...grant, left: 2, total: 3, usableNow: false, endsAt: now + 72 * hour },
     { ...grant, endsAt: now + hour }, grant);
   assert.equal(s.count, 4);
-  assert.equal(s.pill, '4 free resets · 1h left');
+  assert.equal(s.pill, '4 free resets · ends in 1h');
   assert.equal(s.soonest, now + hour);
   assert.equal(s.usable, true);
   assert.equal(s.tip.split('\n').length, 4);
@@ -55,9 +55,9 @@ test('reset kinds have readable labels and a fallback', () => {
 
 test('the pill shows when the soonest reset runs out', () => {
   assert.equal(summary({ ...grant, endsAt: new Date(2026, 11, 25, 23, 59).getTime() }).pill, 'Free reset · until Dec 25');
-  assert.equal(summary({ ...grant, endsAt: now + 5 * hour + 59 * 60e3 }).pill, 'Free reset · 5h left');
-  assert.equal(expiresText(now + 40 * 60e3, now), '40m left');
-  assert.equal(expiresText(now + 10e3, now), '1m left');
+  assert.equal(summary({ ...grant, endsAt: now + 5 * hour + 59 * 60e3 }).pill, 'Free reset · ends in 5h');
+  assert.equal(expiresText(now + 40 * 60e3, now), 'ends in 40m');
+  assert.equal(expiresText(now + 10e3, now), 'ends in 1m');
   assert.equal(expiresText(now - 1, now), '');
   assert.equal(expiresText(null, now), '');
 });

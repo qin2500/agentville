@@ -9,7 +9,7 @@ export const RESERVE_TIP = 'Keep this much of the weekly limit for yourself: Age
 
 /** The menu for one saved account: Rename, Quarantine, Low priority, Reserve, Sign in again (Claude accounts), a separator, then Remove (never for the signed-in account). */
 /** The row menu's "Use free reset…" hint. */
-export const FREE_RESET_TIP = 'Spend one of this account\'s free limit resets now, through Claude Code. It only goes through while the account is at a usage limit; otherwise nothing is used.';
+export const FREE_RESET_TIP = 'Spend one of this account\'s free limit resets: through Claude Code at a usage limit, otherwise on claude.ai.';
 export function accountMenuItems(a) {
   const items = [
     { act: 'rename', label: 'Rename', popup: true },
