@@ -877,15 +877,14 @@ export function createAccounts({ dataDir, claudeHome, exclusive, poolState, onRe
   }
 
   /**
-   * Whether Anthropic answers right now: one call without any login, which it refuses (a 401, or any JSON). For the
+   * Whether Anthropic answers right now: one call without any login, which it refuses with a 401. For the
    * sampler while the live token is past its expiry, when nothing else on the active account would show a dead network.
    */
   async function reachable() {
     if (!fetchImpl && testing() && !process.env.AGENTVILLE_ANTHROPIC_API) return false // as call(): no network in tests
     try {
       const res = await (fetchImpl || fetch)(`${apiBase()}/api/oauth/usage`, { headers: { accept: 'application/json' }, redirect: 'manual', signal: AbortSignal.timeout(15_000) })
-      if (res.status >= 500) return false
-      return res.status === 401 || typeof (await res.json()) === 'object' // a firewall or a Wi-Fi sign-in page answers in HTML
+      return res.status === 401 // not a 403: a regional, VPN or firewall block, which may answer in JSON too
     } catch { return false }
   }
 

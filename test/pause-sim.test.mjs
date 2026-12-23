@@ -3,7 +3,8 @@
 //   1. no switch, and no way into the pool, without a real reason: never while the network is down, never for a login
 //      called dead (none is), and into the pool only when no account can run;
 //   2. at most one "continue" per limit stop;
-//   3. no pause goes on while an account has room, and no job stays stopped then.
+//   3. the pool counts as out only after a job really stopped on it;
+//   4. no pause goes on while an account has room, and no job stays stopped then.
 // PAUSE_SIM_SEEDS and PAUSE_SIM_DAYS make it longer. A failure names its seed.
 import test from 'node:test'
 import assert from 'node:assert/strict'
@@ -27,7 +28,7 @@ async function simulate(seed) {
   const random = randomFrom(seed), between = (lo, hi) => lo + random() * (hi - lo)
   const ids = ['A', 'B', 'C'].slice(0, 1 + Math.floor(random() * 3))
   const accounts = Object.fromEntries(ids.map((id) => [id, acct({ five: between(0, 100), fiveIn: between(0, 5) * H, week: between(30, 99), weekIn: between(0.1, 6) * DAY, limitAt: between(97, 100), tokenIn: between(0, 8) * H })]))
-  const w = createWorld({ accounts, pool: random() < 0.6 ? 'up' : 'none', agents: ['j1', 'j2', 'j3', 'j4'], stopped: [], burn: between(0.1, 0.5) })
+  const w = createWorld({ accounts, pool: random() < 0.6 ? 'up' : 'none', agents: ['j1', 'j2', 'j3', 'j4'], stopped: [], burn: between(0.1, 0.5), turn: () => (random() < 0.3 ? 0 : between(0, 12) * MIN) })
   const hasPool = w.pool !== 'none'
   const stats = { pauses: 0, continues: 0, switches: 0 }
   const told = new Set()
@@ -63,6 +64,7 @@ async function simulate(seed) {
       }
       seenSent = w.sent.length
 
+      if (w.poolOutAt() > w.poolStopAt) fail(`the pool counts as out since a stop that was not on it (${w.poolOutAt()} > ${w.poolStopAt})`)
       const paused = w.state() !== 'running'
       if (paused && !wasPaused) stats.pauses++
       wasPaused = paused

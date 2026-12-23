@@ -130,13 +130,13 @@ scene('a 403 on the active account past its reset: another account that comes ba
   lifted(w)
 })
 
-scene('the same with no job stopped, only the reading saying out', { accounts: { A: acct({ fiveIn: 40 * MIN, brokenIn: 20 * MIN }), B: acct({ fiveIn: 2 * H }) }, stopped: [] }, async (w) => {
+scene('the same with no job stopped, only the reading saying out', { accounts: { A: acct({ fiveIn: 40 * MIN, brokenIn: 20 * MIN, limitAt: 200 }), B: acct({ fiveIn: 2 * H }) }, stopped: [] }, async (w) => {
   await w.run(2 * H + 5 * MIN)
   assert.deepEqual(targets(w), ['B'])
   lifted(w)
 })
 
-scene('review 1: a 5xx on the active account past its reset is no reason to leave it', { accounts: { A: acct({ fiveIn: 40 * MIN }), B: acct({ fiveIn: H }) }, stopped: [] }, async (w) => {
+scene('review 1: a 5xx on the active account past its reset is no reason to leave it', { accounts: { A: acct({ fiveIn: 40 * MIN, limitAt: 200 }), B: acct({ fiveIn: H }) }, stopped: [] }, async (w) => {
   await w.run(20 * MIN)
   w.accounts.A.erroring = true
   await w.run(50 * MIN)
@@ -261,6 +261,109 @@ scene('switched to a pool that is out before any job had stopped: their first st
   assert.ok(w.agents.every((x) => x.bucket === 'building'))
 })
 
+// Planned ahead of the limit: every job is busy, waits for its restart, and stops on the old account meanwhile. The restart
+// then carries that stop over with a new time, which says nothing about the pool.
+const busy = { accounts: { A: acct({ five: 94, fiveIn: 2 * H, limitAt: 99 }), B: acct() }, agents: ['j1', 'j2', 'j3', 'j4'], stopped: [], burn: 0.5, turn: () => 4 * MIN }
+scene('review 6: jobs stopping on the old account while they wait for their restart: a healthy pool is not out, each gets one "continue"', { ...busy, pool: 'up' }, async (w) => {
+  await w.run(20 * MIN)
+  assert.deepEqual(targets(w), ['pool'])
+  assert.notEqual(w.switches[0].why, 'limit')
+  assert.equal(w.poolOutAt(), 0)
+  lifted(w)
+  assert.ok(w.sent.some((m) => m.at - m.stopAt > MIN), 'the carried ones only once their restart has settled')
+  assert.equal(w.sent.filter((m) => m.text !== RESUME_TEXT).length, 0, 'never paused')
+  await w.run(80 * MIN)
+  assert.deepEqual(targets(w), ['pool'])
+  lifted(w)
+})
+
+scene('the same with a pool that is out: noticed after that "continue", and the pause lifts at the reset', { ...busy, pool: 'out' }, async (w) => {
+  await w.run(20 * MIN)
+  assert.deepEqual(targets(w), ['pool'])
+  assert.equal(w.state(), 'paused')
+  w.burn = 0
+  await w.run(2 * H)
+  assert.deepEqual(targets(w), ['pool', 'A'])
+  assert.ok(w.agents.every((x) => x.bucket === 'building'))
+})
+
+for (const [what, flags, tries] of [['does not react', { deaf: true }, 1], ['cannot be reached', { unreachable: true }, 3], ['has not been restarted yet', { held: true }, 0]]) {
+  scene(`the same with a job that ${what}: ${tries} of these messages`, { ...busy, agents: ['j1'], pool: 'up' }, async (w) => {
+    while (w.active !== 'pool') await w.minute()
+    assert.equal(w.agents[0].limitStopAt, 0)
+    Object.assign(w.agents[0], flags)
+    const before = w.sent.length
+    await w.run(H)
+    assert.ok(w.agents[0].limitStopAt > 0)
+    assert.equal(w.sent.length - before, tries)
+    assert.equal(w.state(), 'running')
+  })
+}
+
+scene('review 6, the other way: a job still on the pool that is out says nothing about the account just switched to', {
+  accounts: { A: acct({ five: 0, fiveIn: 5 * H, week: 30 }), B: acct({ week: 100 }) }, active: 'pool', pool: 'up', agents: ['j1', 'j2', 'j3', 'j4'], stopped: [], burn: 0.1, turn: (a) => (a.name === 'j1' ? 0 : 6 * MIN) }, async (w) => {
+  while (w.active !== 'A') await w.minute()
+  w.pool = 'out'
+  await w.run(H)
+  assert.deepEqual(targets(w), ['A'])
+  assert.equal(w.state(), 'running')
+  assert.ok(w.agents.every((x) => x.bucket === 'building'))
+  for (const a of w.agents) assert.ok(w.continues(a.jobId).length <= 1)
+})
+
+scene('off the pool, a terminal session that is never restarted: its limit stop counts once the reading agrees', {
+  accounts: { A: acct({ five: 90, fiveIn: 40 * MIN, week: 30, limitAt: 96 }), B: acct({ week: 100 }) }, active: 'pool', pool: 'out', burn: 1 }, async (w) => {
+  while (w.active !== 'A') await w.minute() // A is near its limit, but the pool is out
+  for (const a of w.agents) { Object.assign(a, { liveSince: NOW - 6 * H, on: null }); w.request(a) }
+  await w.run(6 * MIN)
+  assert.equal(w.active, 'A')
+  assert.equal(w.windows('A').fiveHour.used, 96)
+  assert.equal(w.state(), 'paused')
+})
+
+scene('the old stop written again just after the "continue", by a job slow to start: a healthy pool is not out', {
+  accounts: { A: acct(), B: acct() }, pool: 'up', carryMs: 40e3 }, async (w) => {
+  for (const a of w.agents) a.deaf = true
+  while (w.active !== 'pool') await w.minute()
+  await w.minute()
+  assert.ok(w.agents.every((a) => a.limitStopAt > w.changedAt + 35e3))
+  assert.equal(w.poolOutAt(), 0)
+  for (const a of w.agents) { a.deaf = false; w.request(a) }
+  await w.run(5 * MIN)
+  assert.equal(w.poolOutAt(), 0)
+  assert.equal(w.sent.filter((m) => m.text !== RESUME_TEXT).length, 0)
+})
+
+scene('off the pool onto an account whose own limit is hit: still noticed', { accounts: { A: acct({ five: 0, fiveIn: 5 * H, week: 30 }), B: acct({ five: 0 }) }, active: 'pool', pool: 'up', stopped: [], burn: 1 }, async (w) => {
+  while (w.active !== 'A' && w.active !== 'B') await w.minute()
+  const first = w.active
+  await w.run(5 * MIN)
+  w.accounts[first].limitAt = 0
+  await w.run(5 * MIN)
+  assert.notEqual(w.active, first)
+})
+
+scene('the same with auto-switch turned off on the pool: nothing is sent', { ...busy, pool: 'up' }, async (w) => {
+  while (w.active !== 'pool') await w.minute()
+  await w.sampler.setEnabled(false)
+  const before = w.sent.length // the switch's own "continue"
+  await w.run(20 * MIN)
+  assert.ok(w.agents.some((x) => x.limitStopAt), 'some still wait')
+  assert.equal(w.sent.length, before)
+})
+
+scene('a pool that counts as out, and one of its stopped jobs works on it again: not out any more, everyone goes on', { accounts: { A: acct({ week: 100 }), B: acct({ week: 100 }) }, active: 'pool', pool: 'out', agents: ['j1', 'j2', 'j3'] }, async (w) => {
+  await w.run(30 * MIN)
+  assert.equal(w.state(), 'paused')
+  assert.ok(w.poolOutAt() > 0)
+  w.pool = 'up'
+  w.request(w.agents[0]) // the user tried it
+  await w.run(5 * MIN)
+  assert.equal(w.poolOutAt(), 0)
+  assert.equal(w.state(), 'running')
+  assert.ok(w.agents.every((x) => x.bucket === 'building'))
+})
+
 scene('review 4: a pool known to be out is not entered again as nearly empty accounts run out', {
   accounts: { A: acct({ week: 100, five: 30 }), B: acct({ week: 95.5, five: 0 }), C: acct({ week: 95.5, five: 0 }) }, active: 'pool', pool: 'out', burn: 0.5 }, async (w) => {
   await w.run(6 * H)
@@ -291,7 +394,7 @@ scene('review 5: a limit of one model does not mean the pool is out', { accounts
 })
 
 scene('the pool is out: agents busy with a long step meanwhile do not lift the pause', { accounts: { A: acct({ week: 100 }), B: acct({ week: 100 }) }, active: 'pool', pool: 'out', agents: ['j1', 'j2', 'j3'], stopped: ['j1', 'j2'] }, async (w) => {
-  w.agents[2].lastActivityAt = NOW - 10 * MIN
+  Object.assign(w.agents[2], { lastActivityAt: NOW - 10 * MIN, deaf: true })
   await w.run(6 * MIN)
   assert.equal(w.state(), 'paused')
   for (let i = 0; i < 30; i++) { w.agents[2].lastActivityAt = w.t; await w.run(MIN) }

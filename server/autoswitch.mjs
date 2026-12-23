@@ -348,13 +348,15 @@ export function parkTarget({ active, saved, usage, company = new Set(), onWork =
  * Until 2026-12-03 the pool was never chosen automatically (pool switches broke sessions on 2026-11-18).
  */
 export const AUTO_POOL = true
-/** A limit stop this soon after a process start is the respawn carrying the old stop forward (poolStop). */
+/** A limit stop this soon after a process start is the respawn carrying the old stop forward (stopSince). */
 export const RESTART_SETTLE_MS = 60_000
 export const POOL_RETRY_MS = 30 * 60e3
 /** The pool counts as out this long (one 5-hour window) after its last limit stop: it has no reading that could say it is back. */
 export const POOL_STOP_MS = 5 * 3600e3
 /** A stop on the pool counts at once when every agent on it has stopped; else after this long, if no other worked since. */
 export const POOL_DOUBT_MS = 5 * 60e3
+/** How often tryStopped asks one agent per start (the first may not be delivered). */
+export const POOL_TRIES = 3
 export const POOL_NOTE = 'pool: every account is out; it is left once one has plenty of room'
 export const OFF_POOL_NOTE = 'off the shared pool: an account has room again'
 export const NO_TARGET_WHY = 'every account is out and the pool is not available'
@@ -673,6 +675,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
   let latest = null // the latest reading { id, saved, at, fiveHour, weekly, error? }
   let running = null
   let lastTickAt = 0
+  const poolTried = new Map() // agent id -> { start, n } (tryStopped)
   let lastGood = null // the last good reading of the active account, as state.outRead
   const isHolding = () => { try { return Boolean(holding()) } catch { return false } }
 
@@ -1021,7 +1024,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     // the last change. They count as evidence that the active login is dead only once the credential cache has let go
     // of the previous login (a refusal sooner went out on that one), and only while the active reading isn't a fresh
     // good one (a good reading means this login works). A process restarted since then counts only once its restart
-    // has settled (a respawn carries the old stop forward with a fresh time, as poolStop says). The rest are the old
+    // has settled (a respawn carries the old stop forward with a fresh time, as stopSince says). The rest are the old
     // login's, handled like stale limit stops.
     const authStops = scan.filter((a) => a.live && a.bucket !== 'resting' && (a.authStopAt || 0) > since)
     const readGood = !u.error && !u.stale
@@ -1092,6 +1095,9 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
       if (at - since >= CRED_CACHE_MS) await staleLogin([...limitAgents, ...staleAuth], since, at, u.id)
       limitAgents = []
     }
+    // Off the pool: a job still waiting for its restart runs on the pool, and its restart carries that stop over. While the
+    // account has room, only a stop that is surely on it counts (stopSince, the other way round).
+    if (change?.viaPool && !(eff?.fiveHour?.used >= T.SWITCH_AT) && !(eff?.weekly?.used >= T.SWITCH_AT)) limitAgents = limitAgents.filter((a) => stopSince(a, since))
     // Stopped before the account's own reset: history. While it counted, one such job kept the whole fleet paused after the
     // reset (2026-12-23). Only a good reading can say so, or the kept one of an account taken to have room again.
     if (readGood || assumed) {
@@ -1186,16 +1192,19 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
 
   /**
    * On the pool since `since`: is it out? Its plain limit stops under POOL_STOP_MS old say so, unless another agent that
-   * runs on it has worked since the stop, or may still show that it does (POOL_DOUBT_MS: a long turn). Once out it stays out until those stops are gone (the agents work again) or too
-   * old: a long tool run of a paused agent is not the pool working. `state.poolOutAt`: its last limit stop.
+   * runs on it has worked since the stop, or may still show that it does (POOL_DOUBT_MS: a long turn). Once out, only a
+   * stopped agent that works on it again (`state.poolOutBy`) shows that it is back, or the stops getting too old: a long
+   * tool run of an agent that never stopped does not. `state.poolOutAt`: its last limit stop.
    */
   async function poolIsOut(scan, since, at) {
     const live = scan.filter((a) => a.live && a.bucket !== 'resting')
-    const stops = live.filter((a) => poolStop(a, since) && at - a.limitStopAt < POOL_STOP_MS && !limitModel(a.limitText))
+    const stops = live.filter((a) => stopSince(a, since) && at - a.limitStopAt < POOL_STOP_MS && !limitModel(a.limitText))
     const works = (a) => live.some((b) => b.id !== a.id && !b.limitStopAt && b.liveSince > since && (b.lastActivityAt > a.limitStopAt || at - a.limitStopAt < POOL_DOUBT_MS))
-    const out = stops.length > 0 && (state.poolOutAt > since || stops.some((a) => !works(a)))
+    const was = state.poolOutAt > since
+    const back = was && live.some((b) => state.poolOutBy?.includes(b.id) && !b.limitStopAt && b.lastActivityAt > state.poolOutAt)
+    const out = stops.length > 0 && ((was && !back) || stops.some((a) => !works(a)))
     const next = out ? Math.max(...stops.map((a) => a.limitStopAt)) : undefined
-    if (state.poolOutAt !== next) { state.poolOutAt = next; await save() }
+    if (state.poolOutAt !== next) { state.poolOutAt = next; state.poolOutBy = out ? stops.map((a) => a.id) : undefined; await save() }
     return out
   }
 
@@ -1208,7 +1217,8 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     const list = await account.accounts.load(), saved = list.map((a) => a.id)
     const company = companyOf(list, provider)
     const net = network ? (await network.status()).current : { work: false }
-    const poolOut = await poolIsOut(await agents(), await account.lastChangeAt(), at)
+    const scan = await agents(), since = await account.lastChangeAt()
+    const poolOut = await poolIsOut(scan, since, at)
     const base = { enabled: state.enabled, active: 'pool', saved, activeUsage: null, poolOut, limitHit: false, busy: account.isBusy(), lastAutoAt: state.lastAutoAt, retryAt: state.retryAt || 0,
       poolAvailable: true, now: at, onWork: net.work, quarantine: new Set(list.filter((a) => a.quarantine).map((a) => a.id)), lowPriority: lowOf(list), reserves: reservesOf(list), company, activeCompany: false }
     let usage = usageMap((await account.accounts.usage()).accounts, company, at)
@@ -1226,26 +1236,38 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
       const r = await resetFirst({ at, from: 'pool', info: { active: { id: 'pool' }, limitHit: [] }, all: await account.accounts.usage(), why: 'off_pool', skip: resetSkip(company, base) })
       if (r) return r
     }
-    if (!poolOut) return d
+    if (!poolOut) { await tryStopped(scan, since, at); return d }
     return { ...d, blocked: { why: 'all accounts low', until: blockedUntil({ ...base, active: null, usage }), account: 'pool', accounts: saved.length } }
   }
 
   /**
-   * Did agent `a` stop on the limit while running on the pool (switched to at `since`)? Its process must have started
-   * after the switch (an agent not yet restarted still runs on the old login, so its stops say nothing about the pool),
+   * Did agent `a` stop on the limit while running on what was switched to at `since` (to or from the pool)? Its process must have started
+   * after the switch (an agent not yet restarted still runs on the old login, so its stops say nothing about the new one),
    * and the stop must come after the restart settled: a respawn rewrites the job's state, carrying the old limit
    * message forward with a fresh time. Sooner than that, a stop after a "continue" sent since the start (`toldAt`) is new, once it
-   * has lasted as long: the pool was out already, and nothing else would ever notice. So is the stop of an agent that had
-   * none at the switch (`state.poolCarry`): it had nothing to carry. An agent whose start time is unknown
-   * counts on its stop time alone.
+   * has lasted as long: the pool (say) was out already. Any other early stop can't be told apart: tryStopped asks the agent.
+   * An agent whose start time is unknown counts on its stop time alone.
    */
-  const poolStop = (a, since) => {
+  const stopSince = (a, since) => {
     const at = a.limitStopAt || 0
     if (at <= since) return false
     const started = a.liveSince || 0
     const again = toldAt(a.id) >= started && at >= toldAt(a.id) && now() - at > RESTART_SETTLE_MS
-    const none = state.poolCarry?.for === since && !state.poolCarry.ids.includes(a.id)
-    return !started || (started > since && (at > started + RESTART_SETTLE_MS || again || none))
+    return !started || (started > since && (at > started + RESTART_SETTLE_MS || again))
+  }
+
+  /**
+   * Agents on the pool whose stop came too soon after their restart to judge (stopSince), a minute later still stopped: one
+   * "continue" each per start. Carried over from the old account, they go on; if the pool is out, they stop again and count.
+   */
+  async function tryStopped(scan, since, at) {
+    if (!nudge || isHolding()) return
+    const ids = scan.filter((a) => a.live && a.bucket !== 'resting' && a.limitStopAt > since && a.liveSince > since && !stopSince(a, since)
+      && !(toldAt(a.id) >= a.liveSince) && at - a.limitStopAt > RESTART_SETTLE_MS
+      && !(poolTried.get(a.id)?.start === a.liveSince && poolTried.get(a.id).n >= POOL_TRIES)).map((a) => a.id)
+    if (!ids.length) return
+    for (const a of scan) if (ids.includes(a.id)) poolTried.set(a.id, { start: a.liveSince, n: poolTried.get(a.id)?.start === a.liveSince ? poolTried.get(a.id).n + 1 : 1 })
+    try { await nudge(ids) } catch { /* the next tick tries again */ }
   }
 
   /** Accounts a free reset is never spent on: company seats (their own last-resort rules), quarantine ones on the work Wi-Fi. */
@@ -1308,7 +1330,6 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
       const scan = await agents()
       const out = await account.switchTo({ to: d.to }, scan, { auto: true, why, reason: d.optional ? 'rebalance' : d.why === 'off_pool' ? 'off_pool' : 'out' })
       failed = Boolean(out.restored) // rolled back: the account did not change
-      if (!failed && d.to === 'pool') state.poolCarry = { for: await account.lastChangeAt(), ids: scan.filter((a) => a.limitStopAt).map((a) => a.id) } // read by poolStop
       // The switch's own check refused the target's login and put everything back: skip it, try the next one.
       // Only a revoked login: any other failed check may pass, and skipping a healthy account would push the fleet on.
       if (failed && out.verified === false && out.revoked && d.to !== 'pool') targetFailed = { expired: true }

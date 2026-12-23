@@ -411,9 +411,9 @@ test('activeUsage: `unreachable` marks an error that says nothing about the logi
   assert.equal((await read(ok, {})).unreachable, undefined)
 })
 
-test('reachable: Anthropic answering without a login, never a firewall, a sign-in page or an error page; no token is sent', async () => {
+test('reachable: Anthropic refusing a call without a login (401), never a regional or VPN block, a firewall, a sign-in page or an error page; no token is sent', async () => {
   const html = (status) => ({ ...reply(status), json: async () => { throw new SyntaxError('<html>') } })
-  for (const [want, answer] of [[true, reply(401, { error: { type: 'authentication_error' } })], [true, html(401)], [true, reply(403, { type: 'error' })],
+  for (const [want, answer] of [[true, reply(401, { error: { type: 'authentication_error' } })], [true, html(401)], [false, reply(403, { type: 'error' })], [false, reply(200, {})],
     [false, html(403)], [false, html(200)], [false, html(302)], [false, reply(503, { type: 'error' })], [false, null]]) {
     const seen = []
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'village-reach-'))

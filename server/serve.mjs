@@ -713,12 +713,13 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
     deliverTo: async (id, text) => {
       if (sendingBlocked() || dryRun()) return false
       const intent = text === RESUME_TEXT ? 'continue' : 'deliver'
-      const owned = await ownedDelivery(id, text, { intent, source: 'usage-pause' })
-      const inbox = owned ? null : inboxes.get(id)
-      if (!owned && (!inbox || inboxProblem(inbox))) return false
-      const ok = owned ? owned.ok : (await deliver(inbox, text, { intent })).ok
-      if (ok && text === RESUME_TEXT) limitResume.noteSent([id]) // a "continue": limit-resume never repeats it
-      return ok
+      const send = async () => {
+        const owned = await ownedDelivery(id, text, { intent, source: 'usage-pause' })
+        const inbox = owned ? null : inboxes.get(id)
+        if (!owned && (!inbox || inboxProblem(inbox))) return false
+        return owned ? owned.ok : (await deliver(inbox, text, { intent })).ok
+      }
+      return text === RESUME_TEXT ? limitResume.noting(id, send) : send() // a "continue": limit-resume never repeats it
     },
     log: (entry) => logFleet(entry) })
   // The safety net (limit-resume.mjs): once usage is back, a live top-level Claude agent still stopped on the limit

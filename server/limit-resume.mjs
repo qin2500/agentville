@@ -121,6 +121,15 @@ export function createLimitResume({ dataDir, agents, canRequest, readingAt = () 
     await save().catch(() => {})
   }
 
+  /** Send agent `id` a "continue" with `send()`, noted from before it: a stop after that is a new one. -> whether it went out. */
+  async function noting(id, send) {
+    const prev = state.told[id] || 0, at = now()
+    await noteSent([id], at)
+    let ok = false
+    try { ok = Boolean(await send()) } finally { if (!ok) await unnote(id, at, prev) }
+    return ok
+  }
+
   async function tickOnce() {
     if (!state.enabled || isHolding()) return []
     const t = now()
@@ -174,5 +183,5 @@ export function createLimitResume({ dataDir, agents, canRequest, readingAt = () 
     await save()
     return info()
   }
-  return { tick, noteSent, unnote, info, setEnabled }
+  return { tick, noteSent, unnote, noting, info, setEnabled }
 }

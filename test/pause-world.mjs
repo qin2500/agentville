@@ -19,11 +19,13 @@ export const acct = (o = {}) => ({ five: 100, fiveIn: 4 * H, week: 40, weekIn: 4
  * `accounts`: id -> acct(). A window whose reset has passed reads as Anthropic sends it: 0 %, no reset time, and opens
  * again at the next use. `burn`: % of the 5-hour window each working agent uses per minute (a tenth of it of the week).
  * `limitAt`: the % at which the harness stops a job (it can say so before the reading reaches 100).
+ * `turn`: how long a busy job's turn still runs when a switch wants to restart it (it stays on the old login until then).
+ * `carryMs`: how long after a restart the old stop is written again.
  * `tokenIn`: the active login's token expires then. `pool`: 'none' | 'up' | 'out'. `stopped`: agents that start stopped.
  */
-export function createWorld({ accounts, active = 'A', pool = 'none', agents = ['j1', 'j2'], stopped = agents, text = SESSION, burn = 0, freeReset = null, auto = true } = {}) {
+export function createWorld({ accounts, active = 'A', pool = 'none', agents = ['j1', 'j2'], stopped = agents, text = SESSION, burn = 0, turn = () => 0, carryMs = 3000, freeReset = null, auto = true } = {}) {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'village-pause-lift-'))
-  const w = { t: NOW, active, pool, sent: [], switches: [], changedAt: NOW - 7 * H, accounts: {}, offline: false, burn, dataDir }
+  const w = { t: NOW, active, pool, sent: [], switches: [], changedAt: NOW - 7 * H, accounts: {}, offline: false, burn, dataDir, poolStopAt: 0 }
   for (const [id, a] of Object.entries(accounts)) w.accounts[id] = { limitAt: 100, ...a, fiveAt: NOW + a.fiveIn, weekAt: NOW + a.weekIn, tokenAt: NOW + (a.tokenIn ?? 365 * DAY) }
   const logFile = path.join(dataDir, 'account-log.jsonl')
   const audit = (e) => fs.appendFileSync(logFile, JSON.stringify({ action: 'switch', auto: true, restored: false, ...e }) + '\n')
@@ -51,9 +53,10 @@ export function createWorld({ accounts, active = 'A', pool = 'none', agents = ['
   /** One request by agent `a`, using `used` % of the 5-hour window, answered after `ms`. -> whether it went through. */
   w.request = (a, used = 0, ms = 0) => {
     a.lastActivityAt = w.t + ms
+    const on = a.on || w.active // a job still waiting for its restart runs on the old login
     if (w.offline) { Object.assign(a, { bucket: 'stalled', failedAt: w.t }); return false } // an API error, not a limit stop
-    if (w.active === 'pool') { if (w.pool !== 'up') return stop(a, SESSION) } else {
-      const x = w.accounts[w.active]
+    if (on === 'pool') { if (w.pool !== 'up') { w.poolStopAt = a.lastActivityAt; return stop(a, SESSION) } } else {
+      const x = w.accounts[on]
       if (x.dead || (x.revoked && x.tokenAt <= w.t)) { x.dead = true; Object.assign(a, { bucket: 'stalled', authStopAt: w.t }); return false }
       if (x.tokenAt <= w.t) x.tokenAt = w.t + TOKEN_MS // Claude Code renews it with the request
       if (x.weekAt <= w.t) Object.assign(x, { week: 0, weekAt: w.t + 7 * DAY })
@@ -65,12 +68,15 @@ export function createWorld({ accounts, active = 'A', pool = 'none', agents = ['
     Object.assign(a, { bucket: 'building', limitStopAt: 0, limitText: '', authStopAt: 0, failedAt: 0 })
     return true
   }
+  /** The job's process starts again. Its scheduler record is rewritten, so an old limit stop comes back with a new time. */
+  const restart = (a) => { a.on = null; a.liveSince = w.t + 1000; if (a.limitStopAt) a.limitStopAt = w.t + carryMs }
   const deliver = async (id, body) => {
     const a = w.agents.find((x) => x.id === id)
     w.sent.push({ id, text: body, at: w.t, stopAt: a.limitStopAt })
-    if (body === RESUME_TEXT) w.request(a, 0, 1000)
-    else a.waiting = true
-    if (body === RESUME_TEXT) a.waiting = false
+    if (a.unreachable) return false
+    if (a.deaf) return true // in a long tool step: it reads its messages after that
+    w.request(a, 0, 1000) // either text makes the job answer
+    a.waiting = body !== RESUME_TEXT
     return true
   }
 
@@ -80,8 +86,11 @@ export function createWorld({ accounts, active = 'A', pool = 'none', agents = ['
       audit({ at: w.t, from: w.active, to })
       w.switches.push({ from: w.active, to, at: w.t, why: meta?.why?.reason, offline: w.offline, usage: Object.fromEntries(Object.keys(w.accounts).map((id) => [id, w.windows(id)])) })
       if (to !== 'pool') w.accounts[to].tokenAt = Math.max(w.accounts[to].tokenAt, w.t + TOKEN_MS) // renewed before the switch
+      const from = w.active
       w.active = to; w.changedAt = w.t
-      for (const a of w.agents) a.liveSince = w.t + 1000 // urgent switches restart the running jobs, just after the change
+      // To or from the pool every job restarts: a stopped one now, a busy one when its turn ends (account.mjs restartQueue).
+      // Between two accounts nothing restarts: a job uses the new login on its next request.
+      if (from === 'pool' || to === 'pool') for (const a of w.agents) { a.on ||= from; a.restartAt = w.t + turn(a); if (a.bucket !== 'building' || a.waiting || a.restartAt <= w.t) restart(a) }
       return { restored: false, results: [], verified: true }
     },
     accounts: {
@@ -99,17 +108,18 @@ export function createWorld({ accounts, active = 'A', pool = 'none', agents = ['
     const scan = async () => w.agents.map((a) => ({ ...a }))
     w.sampler = createSampler({ dataDir, account, network: null, agents: scan, now, sleep, freeReset: freeReset && { spend: (id) => freeReset(w, id) },
       holding: () => w.pause.holding(), toldAt: (id) => w.lr.info().told[id] || 0, notice: async (ids) => ids,
-      nudge: async (ids) => { if (w.pause.holding()) return []; for (const id of ids) { await w.lr.noteSent([id]); await deliver(id, RESUME_TEXT) } return ids } })
+      nudge: async (ids) => { if (w.pause.holding()) return []; const ok = []; for (const id of ids) if (await w.lr.noting(id, () => deliver(id, RESUME_TEXT))) ok.push(id); return ok } })
     const canRequest = async () => roomNow({ profile: await account.profile(), reading: w.sampler.reading(), changedAt: w.changedAt })
     const blocked = async () => (await w.sampler.info()).blocked
     w.pause = createUsagePause({ dataDir, agents: scan, blocked, canRequest, now, sleep,
-      deliverTo: async (id, body) => { if (body === RESUME_TEXT) await w.lr.noteSent([id]); return deliver(id, body) } })
+      deliverTo: (id, body) => (body === RESUME_TEXT ? w.lr.noting(id, () => deliver(id, body)) : deliver(id, body)) })
     w.lr = createLimitResume({ dataDir, agents: scan, blocked, canRequest, now, sleep, deliverTo: deliver,
       readingAt: () => w.sampler.reading()?.at || 0, changedAt: () => w.changedAt, holding: () => w.pause.holding() })
   }
   w.start()
   w.minute = async () => {
     const at = w.t
+    for (const a of w.agents) if (a.on && !a.held && (a.restartAt <= w.t || a.bucket !== 'building')) restart(a) // `held`: its restart is put off
     if (w.burn) for (const a of w.agents) if (a.bucket === 'building' && !a.waiting) w.request(a, w.burn)
     await w.sampler.sample()
     await w.pause.tick()
@@ -117,6 +127,8 @@ export function createWorld({ accounts, active = 'A', pool = 'none', agents = ['
     w.t = Math.max(w.t, at + MIN)
   }
   w.run = async (ms) => { for (const end = w.t + ms; w.t < end;) await w.minute() }
+  /** When the sampler last saw the pool out (autoswitch.json), 0 when it doesn't count as out. */
+  w.poolOutAt = () => { try { return JSON.parse(fs.readFileSync(path.join(dataDir, 'autoswitch.json'), 'utf8')).poolOutAt || 0 } catch { return 0 } }
   w.state = () => w.pause.info().state
   w.continues = (id) => w.sent.filter((m) => m.id === `claude-code:${id}` && m.text === RESUME_TEXT)
   w.done = () => fs.rmSync(dataDir, { recursive: true, force: true })

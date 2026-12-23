@@ -158,7 +158,7 @@ scene('auto-switch off: never a switch, whoever comes back', { accounts: { A: ac
 scene('a new limit stop after the reset still counts', { accounts: { A: acct({ fiveIn: 40 * MIN }), B: acct() } }, async (w) => {
   await w.run(45 * MIN)
   lifted(w)
-  Object.assign(w.accounts.A, { five: 97, fiveAt: w.t + 5 * H }) // the harness says out before the reading does
+  Object.assign(w.accounts.A, { five: 97, limitAt: 97, fiveAt: w.t + 5 * H }) // the harness says out before the reading does
   Object.assign(w.agents[0], { bucket: 'stalled', limitStopAt: w.t, limitText: SESSION })
   await w.run(5 * MIN)
   assert.equal(w.state(), 'paused')

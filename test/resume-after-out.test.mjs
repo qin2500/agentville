@@ -70,7 +70,7 @@ function world({ withHandoffs = false, mode = 'auto' } = {}) {
     dataDir: w.dataDir, agents: async () => w.agents.map((a) => ({ ...a })), blocked: async () => w.blocked,
     canRequest: async () => w.room, now: () => w.t, sleep: async (ms) => { w.t += ms },
     covered: (id) => Boolean(w.handoffs?.covers(id)), owner,
-    deliverTo: async (id, text) => { const ok = await inbox(id, text); if (ok && text === RESUME_TEXT) await w.lr.noteSent([id]); return ok },
+    deliverTo: async (id, text) => { return text === RESUME_TEXT ? w.lr.noting(id, () => inbox(id, text)) : inbox(id, text) },
   })
   w.lr = createLimitResume({
     dataDir: w.dataDir, agents: async () => w.agents.map((a) => ({ ...a })), canRequest: async () => w.room,

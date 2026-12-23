@@ -147,3 +147,16 @@ test('restart: state survives, never sent twice (also when the restart falls bet
   assert.equal(w.count('claude-code:b'), 1)
   assert.ok(JSON.parse(fs.readFileSync(path.join(dataDir, 'limit-resume.json'), 'utf8')).told['claude-code:b'] > 0)
 })
+
+test('noting: a "continue" counts from before its send, so a stop during a slow one is new; one that failed is taken back', async () => {
+  const w = rig({ agents: [job('claude-code:a')] })
+  const lr = w.make(), started = w.t
+  assert.equal(await lr.noting('claude-code:a', async () => { w.t += 20_000; w.agents[0].limitStopAt = w.t - 5000; return true }), true)
+  assert.equal(lr.info().told['claude-code:a'], started)
+  assert.equal(stoppedAgents(w.agents, { told: lr.info().told, now: w.t }).length, 1, 'the stop is newer than the "continue"')
+  w.t += MIN
+  assert.equal(await lr.noting('claude-code:a', async () => false), false)
+  assert.equal(lr.info().told['claude-code:a'], started, 'as before')
+  await assert.rejects(lr.noting('claude-code:b', async () => { throw new Error('x') }))
+  assert.equal(lr.info().told['claude-code:b'], undefined)
+})
