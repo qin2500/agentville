@@ -22,6 +22,7 @@ import { ACTIONS, createFleetStore, currentPending, preview, continuable } from 
 import { awaitReceipts, deliver, dryRun, inboxProblem, sendingBlocked, wrap } from './inbox.mjs'
 import { createObservers, observerPrompt, observerMessage, recentContext, searchContext, TOOL as OBSERVER_TOOL } from './observers.mjs'
 import { createGateway, TOOL as GATEWAY_TOOL } from './gateway.mjs'
+import { createGatewayKeeper, CHECK_MS as GATEWAY_KEEP_MS } from './gateway-keeper.mjs'
 import { approvalNote, APPROVAL_NOTE_ERROR } from './approval-note.mjs'
 import { autoSendSeconds as autoSendOf, autoAt, dueNow, MAX_SECONDS as AUTO_SEND_MAX } from './auto-send.mjs'
 import { createMailbox } from './gateway-mail.mjs'
@@ -2091,6 +2092,12 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
     const oEvery = setInterval(() => autoSendOutbox(), 2000)
     gFirst.unref(); gEvery.unref(); oEvery.unref()
     server.on('close', () => { clearTimeout(gFirst); clearInterval(gEvery); clearInterval(oEvery) })
+    // The gateway's session stays running while Agentville runs (gateway-keeper.mjs): checked once a minute.
+    const gatewayKeeper = createGatewayKeeper({ gateway, sessionOf: gatewaySession, log: (m) => console.log(m) })
+    const kFirst = setTimeout(() => { gatewayKeeper.tick().catch(logSafely) }, 20_000)
+    const kEvery = setInterval(() => { gatewayKeeper.tick().catch(logSafely) }, GATEWAY_KEEP_MS)
+    kFirst.unref(); kEvery.unref()
+    server.on('close', () => { clearTimeout(kFirst); clearInterval(kEvery) })
     // DNS self-heal (dns-heal.mjs): once a minute, on a real server only (not tests).
     const dnsEvery = setInterval(() => { dnsHeal.check().catch(logSafely) }, 60_000)
     dnsEvery.unref()

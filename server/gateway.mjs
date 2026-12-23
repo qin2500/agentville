@@ -54,7 +54,8 @@ function parseConfig(raw) {
         // Optional: a read-only tool that lists the gateway's recent exchanges, and the owner's handle on the network.
         ...(typeof sd.historyTool === 'string' && typeof sd.self === 'string' && { historyTool: sd.historyTool, self: sd.self }) }
     : null
-  return { home, name, workdir, ...(tool && { tool }), ...(claude && { claude }), ...(inboundTags.length && { inboundTags }), ...(sender && { sender }) }
+  // Optional: false stops Agentville from restarting the gateway's session when it stops (gateway-keeper.mjs).
+  return { home, name, workdir, ...(raw.keepAlive === false && { keepAlive: false }), ...(tool && { tool }), ...(claude && { claude }), ...(inboundTags.length && { inboundTags }), ...(sender && { sender }) }
 }
 
 async function writeAtomic(file, content, mode) {
