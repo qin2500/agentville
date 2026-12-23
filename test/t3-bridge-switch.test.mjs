@@ -24,7 +24,7 @@ delete process.env.AGENTVILLE_SELF_SESSION
 const { createServer } = await import('../server/serve.mjs')
 const { createAccount } = await import('../server/account.mjs')
 const { cleanThread, cleanReport } = await import('../server/t3-bridge.mjs')
-const { MANAGED } = await import('../server/owner-registry.mjs')
+const { MANAGED, BROKEN, OWNERS_FILE } = await import('../server/owner-registry.mjs')
 
 const C = (k) => `claude-code:${IDS[k]}`
 const T = (id) => `t3:env-1:${id}`
@@ -95,6 +95,8 @@ test('F6: the plan and the result list the Claude threads on the switched login,
   const report = await A.server.t3.accountSwitched({ profile: 'personal', reason: 'switch' })
   const f = peer.frames.find((x) => x.type === 'account.switched')
   assert.equal(typeof f.id, 'string')
+  assert.ok(Number.isSafeInteger(f.seq) && f.seq > 0)
+  assert.deepEqual(A.server.t3.lastSwitch(), { seq: f.seq, at: f.at, profile: 'personal', reason: 'switch', acked: true }, 'answered: not sent again')
   assert.deepEqual([f.profile, f.reason], ['personal', 'switch'])
   assert.equal(report.ok, true)
   const rows = A.server.t3.switchResults(report)
@@ -127,16 +129,27 @@ test('F6: no answer from the fork lists the threads as unconfirmed, after a boun
   await until(async () => (await agents(A.base)).some((a) => a.id === T('th-replay')))
 })
 
-test('F17: after a switch, matched threads stopped on a usage limit get one thread.continue; other homes are left alone', async () => {
-  assert.deepEqual(A.server.t3.limitStopped().map((x) => [x.id, x.threadId]), [[C('soloError'), 'th-limit']])
+test('F17: a limit-stopped thread carries limitStopAt like a job, and gets exactly one "continue" from the nudge and limit-resume together', async () => {
+  // The switch itself sends no "continue" (the old third path is gone).
   peer.frames.length = 0
-  const sent = await A.server.continueT3(A.server.t3.limitStopped())
-  assert.deepEqual(sent, [C('soloError')])
+  await A.server.t3.accountSwitched({ profile: 'personal', reason: 'switch' })
+  assert.deepEqual(peer.frames.filter((f) => f.type === 'thread.continue'), [])
+  // The matched session's agent has the thread's stop, so limit-resume and the auto-switch nudge both see it.
+  const limited = (await A.server.limitResumeAgents()).find((a) => a.id === C('soloError'))
+  assert.ok(limited?.limitStopAt > 0, 'the T3 stop reached the scanned agent')
+  assert.ok(!(await A.server.limitResumeAgents()).some((a) => a.id === C('soloTurn') && a.limitStopAt), 'only stopped threads')
+  const before = A.server.limitResume.info().told[C('soloError')] || 0
+  const nudged = await A.server.nudgeAgents([C('soloError')])
+  assert.deepEqual(nudged, [C('soloError')])
+  // limit-resume now knows it was told, so its own pass leaves it alone, whatever else it checks.
+  assert.ok(A.server.limitResume.info().told[C('soloError')] > before)
+  const { stoppedAgents } = await import('../server/limit-resume.mjs')
+  assert.deepEqual(stoppedAgents(await A.server.limitResumeAgents(), { told: A.server.limitResume.info().told }).map((a) => a.id), [])
+  await A.server.limitResume.tick()
   const conts = peer.frames.filter((f) => f.type === 'thread.continue')
-  assert.deepEqual(conts.map((f) => [f.threadId, f.providerThreadId, f.text]), [['th-limit', IDS.soloError, 'continue']])
-  const log = fs.readFileSync(path.join(root, 'data', 'fleet-log.jsonl'), 'utf8')
-  assert.match(log, /"action":"continue","source":"switch"/)
-  assert.deepEqual(await A.server.continueT3([]), [])
+  assert.deepEqual(conts.map((f) => [f.threadId, f.providerThreadId, f.text]), [['th-limit', IDS.soloError, 'continue']], 'one delivery in all')
+  // A thread in another Claude home is not the switched login: never given the stop.
+  assert.ok(!(await A.server.limitResumeAgents()).some((a) => a.t3?.threadId === 'th-home' && a.limitStopAt))
 })
 
 test('B3/B4: Stop on a thread goes to the fork as thread.stop; Fork is refused; nothing runs', async () => {
@@ -225,4 +238,84 @@ test('account.mjs: the plan carries t3Plan(), a switch result carries what onSwi
     assert.equal(undone, 'returned')
     assert.equal(told.at(-1).reason, 'undo')
   } finally { fs.rmSync(dir, { recursive: true, force: true }) }
+})
+
+async function start(dataDir) {
+  const server = createServer({ dataDir })
+  await new Promise((r) => server.listen(0, '127.0.0.1', r))
+  const port = server.address().port
+  return { server, port, base: `http://127.0.0.1:${port}`, close: () => { server.t3.closeAll(); return new Promise((r) => server.close(r)) } }
+}
+const fleetLog = (dataDir) => { try { return fs.readFileSync(path.join(dataDir, 'fleet-log.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l)) } catch { return [] } }
+const switchedFrames = (p) => p.frames.filter((f) => f.type === 'account.switched')
+
+test('a switch while the fork is away is sent when it connects, once; seq grows and a stale one is never sent', async () => {
+  const dir = path.join(root, 'data-away')
+  const B = await start(dir)
+  try {
+    const a = await B.server.t3.accountSwitched({ profile: 'personal', reason: 'switch' })
+    assert.equal(a, null, 'nobody to tell')
+    const rec = B.server.t3.lastSwitch()
+    assert.equal(rec.acked, false)
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, 't3-switch.json'), 'utf8')), rec, 'kept on disk')
+    const later = fork(B.port, { report: () => ({ ok: true, threads: [{ threadId: 'th-solo', outcome: 'released' }] }) })
+    await later.opened
+    later.send({ type: 'threads.replace', environmentId: 'env-1', threads: THREADS })
+    assert.ok(await until(() => B.server.t3.lastSwitch().acked))
+    assert.deepEqual(switchedFrames(later).map((f) => [f.seq, f.at, f.profile, f.reason]), [[rec.seq, rec.at, 'personal', 'switch']])
+    assert.ok(await until(() => fleetLog(dir).some((e) => e.action === 'account-switch' && e.source === 'reconnect')))
+    // Answered: a reconnect sends nothing.
+    await later.close()
+    const again = fork(B.port, { report: () => ({ ok: true, threads: [] }) })
+    await again.opened
+    await sleep(200)
+    assert.deepEqual(switchedFrames(again), [])
+    // Each change gets the next seq; a call for an older change sends nothing once a newer one is recorded.
+    const { seq: s1 } = B.server.t3.noteSwitch({ profile: 'personal', reason: 'switch' })
+    const { seq: s2 } = B.server.t3.noteSwitch({ profile: 'pool', reason: 'undo' })
+    assert.equal(s2, s1 + 1)
+    assert.equal(await B.server.t3.accountSwitched({ profile: 'personal', reason: 'switch', seq: s1 }), null)
+    assert.ok(await B.server.t3.accountSwitched({ profile: 'pool', reason: 'undo', seq: s2 }))
+    assert.deepEqual(switchedFrames(again).map((f) => [f.seq, f.reason]), [[s2, 'undo']])
+    await again.close()
+  } finally { await B.close() }
+})
+
+test('a switch recorded before Agentville stopped (between the login write and the notice) reaches the fork after a restart', async () => {
+  const dir = path.join(root, 'data-crash')
+  const B = await start(dir)
+  // account.mjs records the change as soon as the new login is confirmed; the process dies before onSwitched.
+  const { seq } = B.server.t3.noteSwitch({ profile: 'personal', reason: 'switch' })
+  await B.close()
+  const C = await start(dir)
+  try {
+    assert.deepEqual(C.server.t3.lastSwitch()?.seq, seq)
+    const p = fork(C.port, { report: () => ({ ok: true, threads: [] }) })
+    await p.opened
+    assert.ok(await until(() => C.server.t3.lastSwitch().acked))
+    assert.deepEqual(switchedFrames(p).map((f) => f.seq), [seq])
+    await p.close()
+  } finally { await C.close() }
+})
+
+test('the fork giving up on a busy session (its turn never ended) is logged against that thread', async () => {
+  peer.send({ type: 'switch.gaveUp', environmentId: 'env-1', threadIds: ['th-lead', 'unknown', 'bad id!'] })
+  const entry = await until(() => fleetLog(path.join(root, 'data')).find((e) => e.action === 'account-switch' && e.source === 'agentville-code'))
+  assert.ok(entry)
+  assert.deepEqual(entry.results.map((r) => [r.id, r.status]), [[C('leadBuilding'), 'skipped']])
+  assert.match(entry.results[0].detail, /only when its session restarts/)
+})
+
+test('an unreadable owner list: Stop and Fork previews say so, and never claim the session for Agentville Code', async () => {
+  const dir = path.join(root, 'data-broken')
+  fs.mkdirSync(dir, { recursive: true })
+  fs.writeFileSync(path.join(dir, OWNERS_FILE), '{"v":1,"sessions":')
+  const B = await start(dir)
+  try {
+    for (const kind of ['stop', 'fork']) {
+      // Not one of the other test server's threads (every open owner list is asked).
+      const r = await post(B.base, '/api/act/preview', { kind, id: C('soloWaiting') })
+      assert.deepEqual([r.status, (await r.json()).error], [409, BROKEN])
+    }
+  } finally { await B.close() }
 })

@@ -163,7 +163,9 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
   const owners = createOwnerRegistry({ dataDir }).open()
   // The Agentville Code bridge (t3-bridge.mjs): on only with AGENTVILLE_ENGINE_BRIDGE=1. Token next to the engine lock.
   const tokenFile = bridgeTokenPath(process.env, dataDir)
-  const t3 = createT3Bridge({ owners, tokenFile })
+  // The last login change waits in t3-switch.json until the fork answers it; late reports go to the fleet log.
+  const t3 = createT3Bridge({ owners, tokenFile, stateFile: path.join(dataDir, 't3-switch.json'),
+    onSwitchNote: (entry) => { logFleet({ at: Date.now(), ...entry }).catch(logSafely) } })
   const store = createStore(dataDir)
   const worldPlan = worldPlanRoute(createWorldPlan(dataDir)) // D5: GET/PUT /api/world-plan
   const loops = createLoops(dataDir)
@@ -468,12 +470,10 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
   const account = createAccount({ dataDir, claudeHome: claude.home, onReading: research.usage, network,
     onProfile: (to) => vpn.onProfile(to),
     // Agentville Code releases its sessions so their next turn starts on the new login (t3-bridge.mjs); its report is
-    // the switch result's `t3` list (F6). After a switch, its threads stopped on a usage limit get "continue" (F17).
-    onSwitched: async (info) => {
-      const report = await t3.accountSwitched(info)
-      if (info.reason === 'switch') continueT3(t3.limitStopped()).catch(logSafely)
-      return t3.switchResults(report)
-    },
+    // the switch result's `t3` list (F6). Its threads stopped on a usage limit carry limitStopAt like a job, so the
+    // nudge after an automatic switch or limit-resume sends each one "continue" (F17), never a third path.
+    onLoginChanged: (info) => t3.noteSwitch(info),
+    onSwitched: async (info) => t3.switchResults(await t3.accountSwitched(info)),
     t3Plan: () => t3.switchPlan(),
     // Switches refuse while a permission-mode switch runs; permSwitch is built just below, so ask it lazily.
     permBusy: () => typeof permSwitch?.isBusy === 'function' && permSwitch.isBusy(),
@@ -879,22 +879,6 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
     if (sent.size) await limitResume.noteSent([...sent]) // limit-resume never repeats a "continue" sent here
     cached = null
     return [...sent]
-  }
-  /**
-   * After a switch: Agentville Code's threads that stopped on the usage limit get one "continue" each (F17), which the
-   * fork turns into T3's own limit continuation. Same holds as nudgeAgents (pause, sending blocked, dry run, and
-   * ownedDelivery's checks). Returns the agent ids it reached.
-   */
-  async function continueT3(stopped) {
-    if (!stopped.length || usagePause.holding() || sendingBlocked() || dryRun()) return []
-    const sent = []
-    for (const { id } of stopped) {
-      if (handoffs?.inFlight(id)) continue
-      const r = await ownedDelivery(id, 'continue', { intent: 'continue', source: 'switch' })
-      if (r?.ok) sent.push(id)
-    }
-    if (sent.length) await logFleet({ at: Date.now(), action: 'continue', source: 'switch', results: sent.map((id) => ({ id, status: 'sent' })) })
-    return sent
   }
   /**
    * A message (or a "continue") for an agent another app owns (owner-registry.mjs): routed to the owner over the bridge
@@ -1893,7 +1877,10 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
         const snap = await snapshot()
         const a = typeof body?.id === 'string' ? snap.agents.find((x) => x.id === body.id) : null
         // An Agentville Code thread: Stop goes to the fork as thread.stop (B3), never `claude stop`; Fork is refused (B4).
-        if (a && ['stop', 'fork'].includes(body?.kind) && (a.owner === 't3' || ownerOfAgent(a.id, a.jobId, a.reopened))) {
+        const ownedHit = a && ['stop', 'fork'].includes(body?.kind) ? (a.owner === 't3' ? { entry: true } : ownerOfAgent(a.id, a.jobId, a.reopened)) : null
+        // The owner list can't be read: nothing says it is Agentville Code's, and nothing may act on it either.
+        if (ownedHit && !ownedHit.entry) return send(res, 409, { error: BROKEN })
+        if (ownedHit) {
           if (body.kind === 'fork') return send(res, 409, { error: MANAGED })
           if (a.kind === 'job' && /^[0-9a-f]{8}$/.test(a.jobId || '')) { /* a job: its `claude stop` is routed by launch() */ } else {
             const p = { kind: 'stop', provider: 'claude', owned: true, id: a.id, name: a.name, cwd: null }
@@ -2174,7 +2161,7 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
     Promise.resolve().then(() => sampler.park('shutdown')).catch(() => {}),
     new Promise((r) => setTimeout(r, ms).unref?.()),
   ]))
-  Object.assign(server, { beforeExit, owners, t3, ownedDelivery, continueT3, sampler, samplers, providerSwitch, handoffs, providerSettings, launches, spend, terms, updater, subLimit, usagePause, limitResume, prewarm: () => snapshot().catch(() => {}) })
+  Object.assign(server, { beforeExit, owners, t3, ownedDelivery, nudgeAgents, limitResumeAgents: async () => { cached = null; return agentsOf('claude') }, sampler, samplers, providerSwitch, handoffs, providerSettings, launches, spend, terms, updater, subLimit, usagePause, limitResume, prewarm: () => snapshot().catch(() => {}) })
   return server
 }
 

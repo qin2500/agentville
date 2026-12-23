@@ -16,8 +16,12 @@
  *   { type: 'thread.release', id?, providerThreadId? | environmentId + threadId }
  *       give a session back: its registry entry and aliases are dropped and the thread leaves the live list.
  *       Reporting it again (a fact with its providerThreadId) owns it again.
+ *   { type: 'switch.gaveUp', seq, environmentId, threadIds: [threadId…] }  busy sessions the fork stopped waiting for
+ *       (their turn never ended): they move to the new login only when their session restarts. Logged.
  * To the fork:
- *   { type: 'account.switched', id, at, profile, reason }                answered by a `result` (the switch report, F6)
+ *   { type: 'account.switched', id, seq, at, profile, reason }           answered by a `result` (the switch report, F6).
+ *       `seq` grows with each login change; the fork ignores one older than the newest it handled. The last change is
+ *       kept on disk until the fork answers it, and sent again when the fork next connects (also after a restart).
  *   { type: 'thread.deliver' | 'thread.stop' | 'thread.continue', id, environmentId, threadId, providerThreadId, text? }
  *   { type: 'release.result', id, ok, providerThreadId, detail? }       the answer to a thread.release
  *
@@ -34,9 +38,11 @@
  * Account switches (F6, F17). A thread a scan matched is a Claude session on the login the engine switches (the
  * default Claude home); a synthetic Claude thread lives in another home and is left alone. After a switch the fork
  * releases those sessions (idle ones at once, busy ones at their turn end) and answers with what it did, which the
- * switch result lists as `t3`. Matched threads stopped on a usage limit then get `thread.continue` (serve.mjs).
+ * switch result lists as `t3`. A matched thread's `limitStopAt` is copied onto its scanned agent, so the usual paths
+ * (auto-switch's nudge, limit-resume) send it one "continue", which the fork delivers as a message.
  */
 import crypto from 'node:crypto'
+import fs from 'node:fs'
 import path from 'node:path'
 import { WebSocketServer } from 'ws'
 import { isLocalRequest } from './local-request.mjs'
@@ -51,6 +57,7 @@ export const REQUEST_MS = 15_000
 /** How long a switch waits for the fork's report before it returns without one. */
 export const SWITCH_REPORT_MS = 5_000
 const OUTCOMES = new Set(['released', 'waiting'])
+const GAVE_UP = "Agentville Code thread: its turn didn't end, so it moves to the new login only when its session restarts"
 const KEY = /^[A-Za-z0-9][\w.:-]{0,127}$/
 const NATIVE = /^[A-Za-z0-9][\w.:-]{2,127}$/
 const STATUSES = new Set(['running', 'idle', 'error'])
@@ -149,8 +156,11 @@ export function sameToken(a, b) {
 /**
  * `tokenFile`: the bridge token (engine.mjs bridgeTokenPath). It is created when the bridge is on, read again at
  * every connection (deleting it rotates it). With no token file path the bridge accepts nobody.
+ * `stateFile`: where the last login change waits until the fork has answered it (`{ seq, at, profile, reason, acked }`).
+ * `onSwitchNote(entry)`: a fleet-log entry (ids and statuses only) for reports that arrive outside a switch request.
  */
-export function createT3Bridge({ owners, enabled = bridgeEnabled(), tokenFile = null, log = (m) => console.warn(m), requestMs = REQUEST_MS } = {}) {
+export function createT3Bridge({ owners, enabled = bridgeEnabled(), tokenFile = null, stateFile = null, onSwitchNote = () => {},
+  log = (m) => console.warn(m), requestMs = REQUEST_MS, switchReportMs = SWITCH_REPORT_MS } = {}) {
   const tokenNow = () => (tokenFile ? bridgeToken(tokenFile) : null)
   if (enabled) tokenNow() // made at startup, so the fork can read it before it first connects
   const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_FRAME, perMessageDeflate: false })
@@ -160,6 +170,26 @@ export function createT3Bridge({ owners, enabled = bridgeEnabled(), tokenFile = 
   let lastMergeKeys = new Map() // synthetic agent id -> thread (from the last merge)
   let lastMatched = new Map() // thread key -> scanned agent id (from the last merge): Claude sessions in the scanned home
   const keyOf = (t) => `${t.environmentId}\u0000${t.threadId}`
+  let lastSwitch = loadSwitch() // the last login change: { seq, at, profile, reason, acked }
+
+  function loadSwitch() {
+    if (!stateFile) return null
+    try {
+      const s = JSON.parse(fs.readFileSync(stateFile, 'utf8'))
+      return Number.isSafeInteger(s?.seq) && s.seq > 0 && Number.isFinite(s.at)
+        ? { seq: s.seq, at: s.at, profile: typeof s.profile === 'string' ? s.profile : null, reason: s.reason === 'undo' ? 'undo' : 'switch', acked: s.acked === true }
+        : null
+    } catch { return null }
+  }
+  function saveSwitch() {
+    if (!stateFile || !lastSwitch) return
+    try {
+      fs.mkdirSync(path.dirname(stateFile), { recursive: true })
+      const tmp = `${stateFile}.${process.pid}.tmp`
+      fs.writeFileSync(tmp, JSON.stringify(lastSwitch), { mode: 0o600 })
+      fs.renameSync(tmp, stateFile)
+    } catch (e) { log(`[t3-bridge] couldn't save the last switch: ${e?.code || 'failed'}`) }
+  }
 
   const connected = () => Boolean(peer && peer.readyState === 1)
   const sendPeer = (obj) => { if (!connected()) return false; try { peer.send(JSON.stringify(obj)); return true } catch { return false } }
@@ -214,6 +244,13 @@ export function createT3Bridge({ owners, enabled = bridgeEnabled(), tokenFile = 
       pending.delete(msg.id)
       clearTimeout(p.timer)
       p.resolve({ ok: msg.ok === true, detail: oneLine(msg.detail, 200), ...(p.report && { threads: cleanReport(msg.threads) }) })
+      return
+    }
+    if (msg.type === 'switch.gaveUp' && Array.isArray(msg.threadIds)) {
+      const env = typeof msg.environmentId === 'string' && KEY.test(msg.environmentId) ? msg.environmentId : null
+      const results = switchResults({ threads: msg.threadIds.slice(0, MAX_THREADS).filter((id) => typeof id === 'string' && KEY.test(id))
+        .map((threadId) => ({ environmentId: env, threadId, outcome: 'gave-up' })) })
+      if (results.length) onSwitchNote({ action: 'account-switch', source: 'agentville-code', results })
     }
   }
 
@@ -221,6 +258,15 @@ export function createT3Bridge({ owners, enabled = bridgeEnabled(), tokenFile = 
     if (peer) { const old = peer; peer = null; settleAll('Agentville Code reconnected'); try { old.close(4000, 'replaced') } catch { /* gone */ } }
     peer = ws
     ws.on('error', () => {})
+    // A login change the fork never answered (it was away, or Agentville stopped first): sent again now.
+    if (lastSwitch && !lastSwitch.acked) {
+      setImmediate(() => {
+        if (peer !== ws) return
+        sendSwitch(lastSwitch).then((report) => {
+          if (report) onSwitchNote({ action: 'account-switch', source: 'reconnect', results: switchResults(report) })
+        })
+      })
+    }
     ws.on('message', (data, isBinary) => {
       if (isBinary || peer !== ws) return
       let msg
@@ -282,6 +328,12 @@ export function createT3Bridge({ owners, enabled = bridgeEnabled(), tokenFile = 
       if (!f) { unmatched.push(t); continue }
       f.owner = 't3'
       f.t3 = { environmentId: t.environmentId, threadId: t.threadId }
+      // Stopped on the usage limit (F17): the same signal a job's scheduler record gives, so auto-switch and
+      // limit-resume see it and send one "continue". The fork can resume it while connected, session or not.
+      if (t.provider === 'claude' && t.limitStopAt > (f.limitStopAt || 0)) {
+        f.limitStopAt = t.limitStopAt
+        if (connected()) f.live = true
+      }
       agentOfThread.set(keyOf(t), f.id)
       owners.register(t.providerThreadId, { owner: 't3', environmentId: t.environmentId, threadId: t.threadId, provider: t.provider,
         aliases: tokensOf(f).filter((x) => x !== t.providerThreadId) })
@@ -328,18 +380,43 @@ export function createT3Bridge({ owners, enabled = bridgeEnabled(), tokenFile = 
     .map((t) => ({ id: lastMatched.get(keyOf(t)), thread: t }))
 
   /**
-   * Tell the fork the login changed, and wait (up to `waitMs`) for what it did with each session.
-   * Resolves the report ({ ok, detail?, threads? }) or null when not connected or it didn't answer in time.
+   * Record a login change (account.mjs onLoginChanged) before anything slow, so it reaches the fork even if this
+   * process stops before accountSwitched: `{ seq }`.
    */
-  function accountSwitched({ at = Date.now(), profile = null, reason = 'switch' } = {}, { waitMs = SWITCH_REPORT_MS } = {}) {
+  function noteSwitch({ at = Date.now(), profile = null, reason = 'switch' } = {}) {
+    lastSwitch = { seq: (lastSwitch?.seq || 0) + 1, at, profile, reason: reason === 'undo' ? 'undo' : 'switch', acked: false }
+    saveSwitch()
+    return { seq: lastSwitch.seq }
+  }
+
+  /** Send one recorded change and wait (up to the report window) for the report; an `ok` answer marks it answered. */
+  function sendSwitch(rec, waitMs = switchReportMs) {
     if (!connected()) return Promise.resolve(null)
     const id = crypto.randomUUID()
     return new Promise((resolve) => {
+      const done = (report) => {
+        if (report?.ok && lastSwitch?.seq === rec.seq && !lastSwitch.acked) { lastSwitch = { ...lastSwitch, acked: true }; saveSwitch() }
+        resolve(report)
+      }
       const timer = setTimeout(() => { pending.delete(id); resolve(null) }, waitMs)
       timer.unref?.()
-      pending.set(id, { resolve, timer, report: true })
-      if (!sendPeer({ type: 'account.switched', id, at, profile, reason })) { clearTimeout(timer); pending.delete(id); resolve(null) }
+      pending.set(id, { resolve: done, timer, report: true })
+      if (!sendPeer({ type: 'account.switched', id, seq: rec.seq, at: rec.at, profile: rec.profile, reason: rec.reason })) {
+        clearTimeout(timer); pending.delete(id); resolve(null)
+      }
     })
+  }
+
+  /**
+   * Tell the fork the login changed, and wait (up to `waitMs`) for what it did with each session. `info.seq` names the
+   * change noteSwitch recorded; without one it is recorded now. Resolves the report ({ ok, detail?, threads? }) or null
+   * when not connected or it didn't answer in time (then it is sent again when the fork next connects).
+   */
+  function accountSwitched(info = {}, { waitMs = switchReportMs } = {}) {
+    // A change recorded before a newer one: the newer one is what the fork needs (sent by its own call).
+    if (info.seq && info.seq !== lastSwitch?.seq) return Promise.resolve(null)
+    if (!info.seq) noteSwitch(info)
+    return sendSwitch(lastSwitch, waitMs)
   }
 
   /**
@@ -350,8 +427,9 @@ export function createT3Bridge({ owners, enabled = bridgeEnabled(), tokenFile = 
     const idOf = (t) => lastMatched.get(keyOf(t)) || syntheticId(t)
     if (report?.threads) {
       return report.threads.map((r) => {
-        const t = threads.get(`${r.environmentId}\u0000${r.threadId}`) || [...threads.values()].find((x) => x.threadId === r.threadId)
+        const t = (r.environmentId && threads.get(`${r.environmentId}\u0000${r.threadId}`)) || [...threads.values()].find((x) => x.threadId === r.threadId)
         if (!t) return null
+        if (r.outcome === 'gave-up') return { id: idOf(t), name: t.title, status: 'skipped', detail: GAVE_UP }
         return { id: idOf(t), name: t.title, status: r.outcome,
           detail: r.outcome === 'released' ? 'Agentville Code thread: its next turn starts on the new login'
             : 'Agentville Code thread, busy: moves to the new login when its turn ends' }
@@ -370,12 +448,12 @@ export function createT3Bridge({ owners, enabled = bridgeEnabled(), tokenFile = 
     hitFor,
     connected,
     accountSwitched,
+    noteSwitch,
+    /** The last login change and whether the fork answered it (tests, status). */
+    lastSwitch: () => (lastSwitch ? { ...lastSwitch } : null),
     switchResults,
     /** What a switch would do to the fork's threads (the switch plan, F6): [{ id, name, busy }]. */
     switchPlan: () => onSwitchedLogin().map(({ id, thread: t }) => ({ id, name: t.title, busy: t.runStatus === 'running' })),
-    /** Threads on the switched login that stopped on a usage limit (F17): [{ id, threadId, limitStopAt }]. */
-    limitStopped: () => onSwitchedLogin().filter(({ thread: t }) => t.limitStopAt > 0)
-      .map(({ id, thread: t }) => ({ id, threadId: t.threadId, limitStopAt: t.limitStopAt })),
     status: () => ({ enabled, connected: connected(), threads: threads.size, owned: owners.size() }),
     threads: () => [...threads.values()],
     closeAll() { settleAll('Agentville is closing'); if (peer) { try { peer.terminate() } catch { /* gone */ } peer = null }; owners.router = null },
