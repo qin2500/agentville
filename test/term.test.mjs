@@ -57,6 +57,8 @@ fs.mkdirSync(day, { recursive: true })
 fs.writeFileSync(path.join(day, `rollout-x-${ids.codex}.jsonl`), [
   { type: 'session_meta', timestamp: ts, payload: { id: ids.codex, cwd: ws } },
   { type: 'event_msg', timestamp: ts, payload: { type: 'task_started' } },
+  // Turn over: a thread still in its turn is running elsewhere and is not resumed.
+  { type: 'event_msg', timestamp: ts, payload: { type: 'task_complete' } },
 ].map((r) => JSON.stringify(r)).join('\n') + '\n')
 
 const savedEnv = { ...process.env }

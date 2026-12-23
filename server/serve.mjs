@@ -139,6 +139,8 @@ export async function openCommand(a) {
   const cwd = a.cwd && path.isAbsolute(a.cwd) && fs.statSync(a.cwd, { throwIfNoEntry: false })?.isDirectory() ? a.cwd : null
   if (!cwd) throw refuse(409, "Its folder no longer exists")
   if (a.harness === 'codex') {
+    // Live = a turn is open (server/codex.mjs): resuming it would be a second process on one conversation.
+    if (a.live) throw refuse(409, 'Already running in another terminal')
     const codexBin = await findExecutable('codex', CODEX_DIRS)
     if (!codexBin) throw refuse(409, 'Codex CLI not found')
     return { argv: [codexBin, 'resume', a.id.slice('codex:'.length)], cwd }

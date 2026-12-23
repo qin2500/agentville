@@ -28,7 +28,7 @@ script(path.join(bin, 'kitty'), `require('fs').appendFileSync(${JSON.stringify(l
 for (const name of ['claude', 'codex']) script(path.join(bin, name), 'process.exit(3) // never run by the fake terminal')
 
 // A tiny home: a bg job, a closed session, a live session, a sub, a Codex thread and a spawned child.
-const ids = { job: 'aaaaaaa1-0000-4000-8000-000000000000', closed: 'aaaaaaa2-0000-4000-8000-000000000000', live: 'aaaaaaa3-0000-4000-8000-000000000000', codex: 'bbbbbbb1-0000-4000-8000-000000000000' }
+const ids = { job: 'aaaaaaa1-0000-4000-8000-000000000000', closed: 'aaaaaaa2-0000-4000-8000-000000000000', live: 'aaaaaaa3-0000-4000-8000-000000000000', codex: 'bbbbbbb1-0000-4000-8000-000000000000', codexLive: 'bbbbbbb2-0000-4000-8000-000000000000' }
 const claudeHome = path.join(root, 'claude-home')
 const project = path.join(claudeHome, 'projects', '-ws')
 const ts = new Date().toISOString()
@@ -52,6 +52,12 @@ const day = path.join(codexHome, 'sessions', '2026', '10', '22')
 fs.mkdirSync(day, { recursive: true })
 fs.writeFileSync(path.join(day, `rollout-x-${ids.codex}.jsonl`), [
   { type: 'session_meta', timestamp: ts, payload: { id: ids.codex, cwd: ws } },
+  { type: 'event_msg', timestamp: ts, payload: { type: 'task_started' } },
+  { type: 'event_msg', timestamp: ts, payload: { type: 'task_complete' } },
+].map((r) => JSON.stringify(r)).join('\n') + '\n')
+// A second thread still in its turn: it is running somewhere else.
+fs.writeFileSync(path.join(day, `rollout-x-${ids.codexLive}.jsonl`), [
+  { type: 'session_meta', timestamp: ts, payload: { id: ids.codexLive, cwd: ws } },
   { type: 'event_msg', timestamp: ts, payload: { type: 'task_started' } },
 ].map((r) => JSON.stringify(r)).join('\n') + '\n')
 
@@ -92,6 +98,8 @@ test('refusals: live session, subagent, unknown, missing Codex CLI', async () =>
     assert.deepEqual([r.status, (await r.json()).error], [status, error], id)
   }
   await expect(`claude-code:${ids.live}`, 409, 'Already running in another terminal')
+  // A Codex thread mid-turn is live too: `codex resume` would be a second process on it.
+  await expect(`codex:${ids.codexLive}`, 409, 'Already running in another terminal')
   await expect(`claude-code:${ids.job}:sub:s1`, 409, 'Open its lead instead')
   await expect('claude-code:nope', 404, 'No such agent')
   // Only provable where no real codex sits in the standard locations.
