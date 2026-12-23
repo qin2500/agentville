@@ -35,6 +35,9 @@ export function createAccount(app, { open: openAgent, termName }) {
   };
   const say = text => { const l = $('live'); if (l) l.textContent = text; };
   const geminiOf = () => A.list?.byProvider?.gemini?.accounts || [];
+  // Each provider has its own sign-in in progress; only one form shows at a time, Claude's first.
+  const geminiAdding = () => !A.list?.adding && !!A.list?.byProvider?.gemini?.adding;
+  const anyAdding = () => !!(A.list?.adding || A.list?.byProvider?.gemini?.adding);
   const accountOf = id => A.list?.accounts.find(a => a.id === id) || geminiOf().find(a => a.id === id);
   /** What is running now: 'pool', a saved account id, or 'personal' (a login that isn't saved). */
   const current = () => {
@@ -132,7 +135,7 @@ export function createAccount(app, { open: openAgent, termName }) {
     if (!u) return `<span class="acct-note">${A.usageBusy ? 'Checking usage…' : 'Usage not checked'}</span>`;
     if (u.error) {
       const a = accountOf(id);
-      const again = needsSignIn(u) && a ? `<button class="linkbtn" type="button" ${k('relogin', id)} ${A.working || A.view === 'busy' || A.list?.adding ? 'disabled' : ''} aria-label="Sign in again as ${esc(a.email || a.label)}">Sign in again</button>` : '';
+      const again = needsSignIn(u) && a ? `<button class="linkbtn" type="button" ${k('relogin', id)} ${A.working || A.view === 'busy' || anyAdding() ? 'disabled' : ''} aria-label="Sign in again as ${esc(a.email || a.label)}">Sign in again</button>` : '';
       const msg = String(u.error), short = msg.length > 60 ? `${msg.slice(0, 57)}…` : msg;
       return `<span class="acct-err" title="${esc(msg)}">${esc(short)}</span>${again}`;
     }
@@ -261,7 +264,7 @@ export function createAccount(app, { open: openAgent, termName }) {
       const gu = A.usage.get(a.id), ex = extraTip(gu), gact = !!(a.signedIn || G.active === a.id);
       gemRows += rowHTML({ id: a.id, name: a.label, tip: ex ? `${gname}\n${ex}` : gname, active: gact, usage: true, edit: editHTML(a), quarantine: a.quarantine, lowPriority: a.lowPriority, menu: true });
     }
-    const gemAdding = L?.adding && A.addProvider === 'gemini';
+    const gemAdding = geminiAdding();
     const gemAdd = gemAdding
       ? `<div class="acct-add" role="group" aria-labelledby="acct-gadd-h"><p id="acct-gadd-h"><b>Add Gemini account · step 2 of 2</b></p>
           <p>${info?.opened ? `A ${esc(termName() || 'terminal')} window is running <code>agy</code>.` : `Run <code>agy</code> in a terminal${info?.error ? ` (${esc(info.error)})` : ''}.`} ${GEMINI_SIGNIN} Then come back.</p>
@@ -270,12 +273,12 @@ export function createAccount(app, { open: openAgent, termName }) {
           <div class="acts"><button class="primary" type="button" ${k('finish')} ${A.working ? 'disabled' : ''}>${A.working === 'finish' ? 'Saving…' : "I've signed in"}</button>
           <button class="ghost" type="button" ${k('add-cancel')} ${A.working ? 'disabled' : ''}>Cancel</button></div></div>`
       : '';
-    const addDis = busy || !L || L?.adding ? 'disabled aria-disabled="true"' : '';
+    const addDis = busy || !L || anyAdding() ? 'disabled aria-disabled="true"' : '';
     const gemBody = gemRows ? `<ul class="acct-rows" aria-label="Gemini accounts">${gemRows}</ul>`
       : `<p class="acct-empty">Not signed in · <button class="linkbtn" type="button" ${k('add-gemini')} ${addDis}>Add</button></p>${gemHint ? `<p class="acct-note acct-hint">${gemHint}</p>` : ''}`;
     const gemSection = G ? sectionHTML('gemini', `Gemini (Antigravity) · ${gem.length}`, G.exhausted ? 'out until ' + esc(new Date(G.exhausted.until).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })) : '', gemBody) : '';
     const relogin = A.reloginId ? accountOf(A.reloginId) : null;
-    const add = L?.adding && A.addProvider !== 'gemini'
+    const add = L?.adding
       ? `<div class="acct-add" role="group" aria-labelledby="acct-add-h"><p id="acct-add-h"><b>${relogin ? `Sign in as ${esc(relogin.email || relogin.label)} · step 2 of 2` : 'Add account · step 2 of 2'}</b></p>
           <p>${info?.opened ? `A ${esc(termName() || 'terminal')} window is running <code>${LOGIN}</code>.` : `Run <code>${LOGIN}</code> in a terminal${info?.error ? ` (${esc(info.error)})` : ''}.`}
           ${relogin ? `Sign in as ${esc(relogin.email || relogin.label)} in your browser (sign out of claude.ai there first if it picks another account), then come back. Its saved login is renewed; what's running doesn't change.` : 'Sign in with the other account in your browser (sign out of claude.ai there first if it picks the current one), then come back.'}</p>
@@ -432,13 +435,13 @@ export function createAccount(app, { open: openAgent, termName }) {
       case 'add': return act('add', async () => { A.addProvider = 'claude'; A.addInfo = await send('POST', '/api/accounts/add/start'); A.addLabel = ''; A.reloginId = ''; }, 'Step 2: sign in, then choose I\'ve logged in')
         .then(() => pop.querySelector('#acct-add-label')?.focus());
       case 'finish': return act('finish', async () => {
-        const r = await send('POST', '/api/accounts/add/finish', { label: A.addLabel.trim(), ...(A.addProvider === 'gemini' ? { provider: 'gemini' } : {}) });
+        const r = await send('POST', '/api/accounts/add/finish', { label: A.addLabel.trim(), ...(geminiAdding() ? { provider: 'gemini' } : {}) });
         A.addInfo = null; A.addLabel = ''; A.addProvider = 'claude';
         say(A.reloginId === r.account.id ? `Signed in again as ${r.account.label}` : `Added ${r.account.label}`);
         A.reloginId = '';
       }).then(() => { pop.querySelector('[data-am="add"]')?.focus(); return loadUsage(false); });
       case 'relogin': return relogin(id);
-      case 'add-cancel': return act('add-cancel', async () => { await send('POST', '/api/accounts/add/cancel', A.addProvider === 'gemini' ? { provider: 'gemini' } : undefined); A.addInfo = null; A.reloginId = ''; A.addProvider = 'claude'; }, 'Adding cancelled')
+      case 'add-cancel': return act('add-cancel', async () => { await send('POST', '/api/accounts/add/cancel', geminiAdding() ? { provider: 'gemini' } : undefined); A.addInfo = null; A.reloginId = ''; A.addProvider = 'claude'; }, 'Adding cancelled')
         .then(() => pop.querySelector('[data-am="add"]')?.focus());
       case 'handoff-undo': case 'handoff-retry': case 'handoff-dismiss': case 'handoff-approve': {
         const hact = t.dataset.am.slice(8);
@@ -502,7 +505,7 @@ export function createAccount(app, { open: openAgent, termName }) {
           A.edit = { id, mode: action }; renderMenu(); return pop.querySelector('[data-am="free-reset-confirm"]')?.focus();
         case 'remove': A.edit = { id, mode: 'remove' }; renderMenu(); return pop.querySelector('[data-am="remove-confirm"]')?.focus();
         case 'reserve': A.edit = { id, mode: 'reserve', value: String(a.weeklyReserve || 0) }; renderMenu(); return pop.querySelector('#acct-reserve')?.select();
-        case 'relogin': if (A.working || A.view === 'busy' || A.list?.adding) return; return relogin(id);
+        case 'relogin': if (A.working || A.view === 'busy' || anyAdding()) return; return relogin(id);
         case 'quarantine': {
           const q = !a.quarantine;
           return act('update', () => patchAccount(fetch, id, { quarantine: q }), `${a.label} is now a ${q ? 'quarantine' : 'regular'} account`).then(() => focusRow(id));

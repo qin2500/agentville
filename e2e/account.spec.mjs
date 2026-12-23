@@ -301,3 +301,34 @@ test('expired login shows Sign in again on that row only, and it starts the logi
     await expect(menu(page)).toContainText('Sign in as someone@example.com')
   } finally { await s.stop() }
 })
+
+// Gemini's sign-in in progress is its own flag (byProvider.gemini.adding), not Claude's top-level one.
+test('+ Gemini shows step 2, survives a reload, and finishes the Gemini sign-in', async ({ page }) => {
+  let adding = false
+  const sent = []
+  const claude = [{ id: 'A', label: 'Work', email: 'work@example.com', subscriptionType: 'max', quarantine: false, lowPriority: false, active: true, signedIn: true }]
+  const top = { active: 'A', pool: { available: false }, login: { id: 'A', present: true }, adding: false, accounts: claude, network: null, autoSwitch: null }
+  await page.route('**/api/accounts', (route) => route.fulfill({ json: { ...top, byProvider: { claude: top, gemini: { active: null, accounts: [], adding, exhausted: null } } } }))
+  await page.route('**/api/accounts/usage*', (route) => route.fulfill({ json: { accounts: [] } }))
+  await page.route('**/api/accounts/add/*', (route) => {
+    const step = route.request().url().split('/').pop()
+    sent.push([step, route.request().postDataJSON()?.provider])
+    adding = step === 'start'
+    route.fulfill({ json: step === 'start' ? { command: 'agy', opened: true, terminal: 'Terminal' } : { ok: true, account: { id: 'G', label: 'Google account' } } })
+  })
+  const s = await startServer({ AGENTVILLE_DATA_DIR: tmpDir('acct-gemini') }, nextPort())
+  try {
+    await page.goto(s.url)
+    await page.locator('#btn-account').click()
+    await menu(page).locator('[data-am="add-gemini"]').last().click()
+    const step2 = menu(page).getByRole('group', { name: 'Add Gemini account · step 2 of 2' })
+    await expect(step2).toBeVisible()
+    await expect(menu(page).locator('[data-am="add"]').last()).toBeDisabled()
+    await page.reload()
+    await page.locator('#btn-account').click()
+    await expect(step2).toBeVisible()
+    await step2.getByRole('button', { name: "I've signed in" }).click()
+    await expect(step2).toHaveCount(0)
+    expect(sent).toEqual([['start', 'gemini'], ['finish', 'gemini']])
+  } finally { await s.stop() }
+})
