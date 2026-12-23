@@ -4,7 +4,7 @@
 // Plus a top-bar "Messages" button and a desktop notification per new item.
 import { esc } from './ui.js';
 import { pickerOptions } from './gateway-picker.js';
-import { sendClock } from './gateway-popup-clock.js';
+import { pauseItem, sendClock } from './gateway-popup-clock.js';
 
 function installStyle() {
   if (document.getElementById('gw-popup-style')) return;
@@ -74,7 +74,30 @@ export function createGatewayPopup({ fetchFn = (...a) => fetch(...a), toast, ope
   let seen = new Set();
   try { seen = new Set(JSON.parse(localStorage.getItem('va.gwSeen') || '[]')); } catch { /* private window */ }
 
+  // While the pointer is over the pop-up, nothing in it sends by itself. The server does the sending, so the pause is
+  // renewed there every 2 s (it ends by itself if this page goes away).
+  let hovering = false, renewTimer = null;
+  const running = () => [...cards.values()].filter((c) => c.item?.autoAt && !c.item.held);
+  function tellPause(paused, list = running()) {
+    if (!list.length) return;
+    fetchFn('/api/gateway/outbox/pause', { method: 'POST', headers: { 'content-type': 'application/json', 'X-Agentville-UI': '1' },
+      body: JSON.stringify({ ids: list.map((c) => c.item.id), paused }) }).catch(() => { /* the next renewal tries again */ });
+  }
+  function setHover(on) {
+    if (on === hovering) return;
+    hovering = on;
+    clearInterval(renewTimer);
+    renewTimer = on ? setInterval(() => tellPause(true), 2000) : null;
+    tellPause(on);
+    for (const c of running()) { c.item = pauseItem(c.item, on); c.tick(); }
+  }
+  stack.addEventListener('mouseenter', () => setHover(true));
+  stack.addEventListener('mousemove', () => setHover(true));
+  stack.addEventListener('mouseleave', () => setHover(false));
+  document.addEventListener('visibilitychange', () => { if (document.hidden) setHover(false); });
+
   function sync() {
+    if (!cards.size) setHover(false);
     stack.hidden = !cards.size;
     panel.hidden = collapsed;
     pill.hidden = !collapsed;
@@ -216,7 +239,12 @@ export function createGatewayPopup({ fetchFn = (...a) => fetch(...a), toast, ope
         }
         if (!incoming) {
           const oc = cards.get(id);
-          oc.item = { ...item, held: item.held || oc.item?.held, autoAt: item.held || oc.item?.held ? null : item.autoAt };
+          const was = oc.item;
+          oc.item = { ...item, held: item.held || was?.held, autoAt: item.held || was?.held ? null : item.autoAt };
+          if (hovering && oc.item.autoAt) {
+            if (was?.left !== undefined) oc.item = { ...oc.item, paused: true, left: was.left };
+            else { oc.item = pauseItem({ ...oc.item, paused: false }, true); tellPause(true, [oc]); }
+          }
           oc.tick();
           continue;
         }

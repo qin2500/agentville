@@ -24,7 +24,7 @@ import { createObservers, observerPrompt, observerMessage, recentContext, search
 import { createGateway, TOOL as GATEWAY_TOOL } from './gateway.mjs'
 import { createGatewayKeeper, CHECK_MS as GATEWAY_KEEP_MS } from './gateway-keeper.mjs'
 import { approvalNote, APPROVAL_NOTE_ERROR } from './approval-note.mjs'
-import { autoSendSeconds as autoSendOf, autoAt, dueNow, MAX_SECONDS as AUTO_SEND_MAX } from './auto-send.mjs'
+import { autoSendSeconds as autoSendOf, autoAt, createPauses, dueNow, MAX_SECONDS as AUTO_SEND_MAX } from './auto-send.mjs'
 import { createMailbox } from './gateway-mail.mjs'
 import { callTool } from './gateway-send.mjs'
 import { createRouter, decide } from './gateway-route.mjs'
@@ -373,6 +373,12 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
   }
   /** Outgoing requests the owner hasn't answered in autoSendSeconds() send by themselves (auto-send.mjs). */
   let autoSending = false
+  const pauses = createPauses() // countdowns stopped while the owner's pointer is over the pop-up
+  function pendingOut() {
+    const items = mailbox.outbox.list().filter((o) => o.status === 'pending')
+    pauses.keep(items.map((o) => o.id))
+    return items.map((o) => pauses.apply(o))
+  }
   async function autoSendOutbox() {
     if (autoSending) return
     autoSending = true
@@ -381,11 +387,13 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
       if (!seconds) return
       const cfg = await gateway.load()
       if (!cfg) return
-      for (const { item, action, why } of dueNow(mailbox.outbox.list().filter((o) => o.status === 'pending'), seconds)) {
+      for (const { item, action, why } of dueNow(pendingOut(), seconds)) {
         if (action === 'hold') {
           if (await mailbox.outbox.hold(item.id, why)) await afterDecision(item, { status: 'held', detail: why }, { auto: true })
           continue
         }
+        // An earlier send in this loop can take seconds; the owner may have reached for the pop-up since.
+        if (pendingOut().find((o) => o.id === item.id)?.paused) continue
         const rec = await mailbox.outbox.decide(item.id, 'approved', { auto: true })
         if (!rec) continue // the owner decided meanwhile
         await afterDecision(rec, await sendApproved(rec, cfg), { auto: true })
@@ -407,8 +415,8 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
         decision: st.decision || (st.agentName ? 'send' : 'keep'), reason: st.reason || null })
     }
     const sendSecs = autoSendSeconds()
-    const outbox = mailbox.outbox.list().filter((o) => o.status === 'pending').map((o) => ({ id: o.id, kind: o.kind, agentName: o.agentName, to: o.to || null, key: o.key || null, subject: o.subject, body: o.body, createdAt: o.createdAt,
-      autoAt: autoAt(o, sendSecs), held: Boolean(o.held), heldWhy: o.held && o.heldWhy !== 'owner' ? o.heldWhy : null }))
+    const outbox = pendingOut().map((o) => ({ id: o.id, kind: o.kind, agentName: o.agentName, to: o.to || null, key: o.key || null, subject: o.subject, body: o.body, createdAt: o.createdAt,
+      autoAt: autoAt(o, sendSecs), paused: Boolean(o.paused), held: Boolean(o.held), heldWhy: o.held && o.heldWhy !== 'owner' ? o.heldWhy : null }))
     const recent = msgs.slice(0, 10).map((m) => {
       const st = router.state(m.key)
       return { key: m.key, from: m.from, subject: m.subject, receivedAt: m.receivedAt, routeStatus: st?.status || null,
@@ -1335,6 +1343,13 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
           const rec = await mailbox.outbox.hold(String(body?.id || ''), 'owner')
           return rec ? send(res, 200, { held: true }) : send(res, 409, { error: 'That request is not waiting for a decision' })
         }
+        if (verb === 'outbox/pause' && req.method === 'POST') {
+          if (!ui) return send(res, 403, { error: 'Only the owner can pause a message, in the Agentville page' })
+          if (!Array.isArray(body?.ids) || body.ids.length > 100 || typeof body.paused !== 'boolean') return send(res, 400, { error: 'ids must be a list and paused true or false' })
+          const waiting = new Set(pendingOut().map((o) => o.id))
+          for (const id of body.ids) if (waiting.has(id)) pauses[body.paused ? 'pause' : 'resume'](id)
+          return send(res, 200, { ok: true })
+        }
         if (verb === 'outbox/decide' && req.method === 'POST') {
           if (!ui) return send(res, 403, { error: 'Only the owner can approve a message, in the Agentville page' })
           const decision = body?.decision === 'approve' ? 'approved' : body?.decision === 'reject' ? 'rejected' : null
@@ -2149,6 +2164,7 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
     aEvery.unref()
     server.on('close', () => clearInterval(aEvery))
   }
+  server.autoSendOutbox = autoSendOutbox // for tests; the timer below calls it every 2 s
   // Gateway routing: new messages are synced and routed every 10 s (never under test unless a sampler interval is set).
   if (sampleMs) {
     const gFirst = setTimeout(() => routeGatewayMail(), 8000)

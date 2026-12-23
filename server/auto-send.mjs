@@ -30,11 +30,41 @@ export function autoSendSeconds(settings) {
   return Number.isInteger(n) && n >= 0 && n <= MAX_SECONDS ? n : DEFAULT_SECONDS
 }
 
+/** A pause ends by itself this long after the page last renewed it, so a closed page can't block a message for good. */
+export const PAUSE_LEASE_MS = 6000
+
+/** Countdown pauses, in memory: the owner's pointer is over the pop-up. The page renews a pause while it lasts. */
+export function createPauses({ leaseMs = PAUSE_LEASE_MS } = {}) {
+  const all = new Map() // id -> { total, from, until } (from: when the running pause began, or null)
+  const settle = (p, now) => { if (p.from !== null) { p.total += Math.max(0, Math.min(now, p.until) - p.from); p.from = null } }
+  return {
+    /** Start or renew a pause. */
+    pause(id, now = Date.now()) {
+      const p = all.get(id) || { total: 0, from: null, until: 0 }
+      if (p.from !== null && now > p.until) settle(p, now)
+      if (p.from === null) p.from = now
+      p.until = now + leaseMs
+      all.set(id, p)
+    },
+    resume(id, now = Date.now()) { const p = all.get(id); if (p) settle(p, now) },
+    /** The item with `paused` (right now) and `pausedMs` (how much later it sends). */
+    apply(item, now = Date.now()) {
+      const p = all.get(item.id)
+      if (!p) return item
+      const running = p.from !== null
+      return { ...item, paused: running && now <= p.until, pausedMs: p.total + (running ? Math.max(0, Math.min(now, p.until) - p.from) : 0) }
+    },
+    /** Forget every item that is no longer pending. */
+    keep(ids) { const live = new Set(ids); for (const id of all.keys()) if (!live.has(id)) all.delete(id) },
+  }
+}
+
 /** When a pending item sends by itself (ms), or null: off, held, or too old when first seen. */
 export function autoAt(item, seconds, now = Date.now()) {
   if (!seconds || item?.status !== 'pending' || item.held) return null
-  if (now - item.createdAt > STALE_MS + seconds * 1000) return null
-  return item.createdAt + seconds * 1000
+  const from = item.createdAt + (item.pausedMs || 0)
+  if (now - from > STALE_MS + seconds * 1000) return null
+  return from + seconds * 1000
 }
 
 /** What to do now with each pending item: [{ item, action: 'send' | 'hold', why? }]. Items not yet due are left out. */
@@ -42,7 +72,7 @@ export function dueNow(items, seconds, now = Date.now()) {
   const out = []
   for (const item of items) {
     const at = autoAt(item, seconds, now)
-    if (at === null || now < at) continue
+    if (at === null || now < at || item.paused) continue
     const why = secretIn(`${item.subject || ''}\n${item.body || ''}`)
     out.push(why ? { item, action: 'hold', why } : { item, action: 'send' })
   }
