@@ -1377,7 +1377,7 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
           const text = typeof body?.body === 'string' ? body.body.trim() : ''
           if (!text) return send(res, 400, { error: "The message can't be empty." })
           if (text.length > 4000) return send(res, 400, { error: 'The message can be at most 4000 characters.' })
-          const note = approvalNote(text)
+          const note = approvalNote(text) || (typeof body?.subject === 'string' ? approvalNote(body.subject) : null)
           if (note) return send(res, 400, { error: APPROVAL_NOTE_ERROR(note) })
           limit(gatewaySends, 20, 'gateway requests')
           const kind = body?.kind === 'reply' ? 'reply' : body?.kind === 'ask' ? 'ask' : null

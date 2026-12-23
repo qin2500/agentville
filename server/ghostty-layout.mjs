@@ -119,7 +119,7 @@ export function ghosttyLayoutScript(tree, { focus = null, cellW = 8, cellH = 17,
   if (focus && slot.has(focus) && order.length > 1) say(3, `focus t${slot.get(focus)}`)
   say(2, 'end tell')
   say(1, 'end using terms from')
-  say(1, 'return "village-ai-window-created"')
+  say(1, 'return "agentville-window-created"')
   say(0, 'end run')
   return { lines: L, order }
 }

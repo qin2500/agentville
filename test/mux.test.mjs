@@ -168,7 +168,7 @@ test('the script rebuilds the tree depth first: split right/down, ratio applied 
   idx('if nr > 2 and nc > 10 then')
   idx('set W to nc * 800 div 100')
   idx('set H to nr * 1700 div 100')
-  assert.equal(s.at(-2), 'return "village-ai-window-created"')
+  assert.equal(s.at(-2), 'return "agentville-window-created"')
 })
 
 test('the script: nested ratios use each split’s own share of the window; a lone pane has no splits', () => {
