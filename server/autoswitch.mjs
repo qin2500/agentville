@@ -37,6 +37,9 @@
  * exit. After the switch each job stopped by the refusal gets the one "continue" limit stops get, and the agent notice
  * says "Login for <account> expired; switched to <other>. Sign in again to use it."
  *
+ * A limit stop counts only until the window it names is reset on the active account (limitOver): with every account out and
+ * the fleet paused, nobody works, so nothing else would ever clear the old stop and the pause would never lift.
+ *
  * Quarantine accounts (network.mjs) can't be used on the work Wi-Fi; anywhere else they come
  * first. While a work network is marked, `enforce` checks every 10 s (cached usage only, so it
  * never adds usage calls):
@@ -357,6 +360,36 @@ export function fresh(u, now) {
   if (!u || u.error) return u
   const win = (x) => (x && !x.none && x.resetsAt != null && x.resetsAt <= now ? { ...x, used: 0, resetsAt: null } : x)
   return { ...u, fiveHour: win(u.fiveHour), weekly: win(u.weekly) }
+}
+
+const RESET_DROP = 5 // usage never falls within a window: this many points less is a reset, not rounding
+const WINDOW_MS = { fiveHour: 5 * 3600e3, weekly: 7 * 24 * 3600e3 }
+/** The window a harness limit string names: 'weekly', 'fiveHour', or null when it names none. */
+const limitWindow = (text) => (/\bweekly\b/i.test(text) ? 'weekly' : /\b(session|5-hour|five-hour)\b/i.test(text) ? 'fiveHour' : null)
+/**
+ * Job `a` stopped on the limit before a reset of the active account, so the stop says nothing any more. `u`: a good
+ * reading of that account; `seen`: { fiveHour, weekly }, when its usage was last seen dropping. The window the limit
+ * text names must have been reset; with none named, either one, and both must have room now. Pure.
+ */
+export function limitOver(a, u, seen, now) {
+  const at = a.limitStopAt, named = limitWindow(a.limitText || '')
+  const reset = (key) => {
+    if (now - at >= WINDOW_MS[key] || seen?.[key] >= at) return true
+    const w = u[key]
+    if (!w || w.none) return false
+    if (w.resetsAt != null) return w.resetsAt - WINDOW_MS[key] > at
+    return named === key && Number(u.receivedAt) > at // none open since: the one that stopped it has ended
+  }
+  return named ? reset(named) : (reset('fiveHour') || reset('weekly')) && canRun(u)
+}
+
+/** Requests can work now: the pool, or a fresh `reading` (sampler.reading()) of the active account with room. Pure. */
+export function roomNow({ profile, reading: r, changedAt }) {
+  if (profile === 'pool') return true
+  if (!r || r.error || r.stale || !r.at || r.at < changedAt) return false
+  if (r.held) return false // a low-priority account down to its reserve (withReserve)
+  if (r.companyBlock) return false // a company seat that may not be used (companyBlock) is never room
+  return !(r.fiveHour?.used >= OUT_AT) && !(r.weekly?.used >= OUT_AT)
 }
 
 /**
@@ -944,6 +977,16 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     const loginExpired = loginDead(u) || tokenDead || authLate.length > 0
     if (loginExpired) latest.loginExpired = true // the dead-login notice (afterTick) sees every kind of evidence
     const authHit = loginExpired ? authStops.map((a) => a.id) : []
+    // The active account's good readings while it is out or a job is stopped: usage dropping between two of them is a reset
+    // (its own or a free one). Persisted, so a restart in between still sees it. `since`: only ever this stay on the account.
+    if (readGood && u.id) {
+      const before = state.outRead?.id === u.id && state.outRead.since === since ? state.outRead : null
+      const seen = state.resetSeen?.id === u.id ? state.resetSeen : { id: u.id }
+      const dropped = Object.keys(WINDOW_MS).filter((k) => before?.[k]?.used - u[k]?.used >= RESET_DROP)
+      if (dropped.length) state.resetSeen = { ...seen, ...Object.fromEntries(dropped.map((k) => [k, at])) }
+      const next = state.stuck || stops.length ? { id: u.id, since, fiveHour: u.fiveHour, weekly: u.weekly } : undefined
+      if (JSON.stringify(next) !== JSON.stringify(state.outRead)) { state.outRead = next; await save() }
+    }
     const floor = Math.max(since, state.waitUntil || 0)
     let limitAgents = stops.filter((a) => a.limitStopAt > floor)
     if (state.waitUntil && at >= state.waitUntil) {
@@ -975,6 +1018,9 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
       if (at - since >= CRED_CACHE_MS) await staleLogin([...limitAgents, ...staleAuth], since, at, u.id)
       limitAgents = []
     }
+    // Stopped before the account's own reset: history. While it counted, one such job kept the whole fleet paused after the
+    // reset (2026-12-23). Only a good reading can say so.
+    if (readGood) limitAgents = limitAgents.filter((a) => !limitOver(a, u, state.resetSeen?.id === u.id ? state.resetSeen : null, at))
     // A model-specific limit ("hit your Opus limit") is not the account running out: hop at most once an hour for it.
     const models = limitAgents.map((a) => limitModel(a.limitText))
     const model = limitAgents.length && models.every(Boolean) ? models[0] : ''

@@ -53,7 +53,7 @@ import { installSkills, summarizeSkills } from './skills.mjs'
 import { buildModels, readDefaults } from './models.mjs'
 import { geminiModelFacts } from './gemini/models.mjs'
 import { agyDir as agyDirOf, defaultHome as agyHome } from './gemini/scan.mjs'
-import { createSampler, OUT_AT } from './autoswitch.mjs'
+import { createSampler, roomNow } from './autoswitch.mjs'
 import { createSubLimitNudger } from './sub-limit.mjs'
 import { createUsagePause, RESUME_TEXT } from './usage-pause.mjs'
 import { createLimitResume } from './limit-resume.mjs'
@@ -741,12 +741,7 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
     log: (entry) => logFleet(entry) })
   /** Requests on Claude's active login can work: the latest reading is of it (after the last change) and neither window is out. */
   async function subLimitRoom() {
-    if ((await account.profile()) === 'pool') return true
-    const r = sampler.reading()
-    if (!r || r.error || r.stale || !r.at || r.at < (await account.lastChangeAt())) return false
-    if (r.held) return false // a low-priority account down to its reserve (autoswitch.mjs withReserve)
-    if (r.companyBlock) return false // a company seat that may not be used (autoswitch.mjs companyBlock) is never room
-    return !(r.fiveHour?.used >= OUT_AT) && !(r.weekly?.used >= OUT_AT)
+    return roomNow({ profile: await account.profile(), reading: sampler.reading(), changedAt: await account.lastChangeAt() })
   }
   const startedAt = Date.now()
   const opens = []
