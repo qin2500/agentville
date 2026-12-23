@@ -28,8 +28,9 @@
  *
  * A dead login (2026-12-23: a saved account's login "reached its time limit and cannot be renewed", and auto-switch sat
  * on it for 7 hours because an unreadable reading meant "no action") counts as really out: why 'login_expired'. The
- * evidence is the active reading's `loginExpired` flag (accounts.mjs: Anthropic refused the login itself, 401/403),
- * or, while the active reading isn't a fresh good one, running jobs whose record says the login was refused
+ * evidence is the active reading's `loginExpired` flag (accounts.mjs: two 401s or refused refreshes a minute apart; a
+ * 403 never counts), the live token TOKEN_DEAD_AFTER_MS past its expiry while agents worked after it (Claude Code
+ * could not refresh it), or, while the active reading isn't a fresh good one, running jobs whose record says the login was refused
  * (`authStopAt`, claude-code.mjs AUTH_FAILURE) after the last change plus CRED_CACHE_MS. Any other unreadable reading
  * (rate limit, network, 5xx) still means no action. The toggle off, the company rule and the work Wi-Fi rule come
  * first, as always. An account whose reading says `loginExpired` is never a target, not even a park or a quarantine
@@ -328,7 +329,7 @@ export const POOL_RETRY_MS = 30 * 60e3
 export const POOL_NOTE = 'pool: every account is out; it is left once one has plenty of room'
 export const OFF_POOL_NOTE = 'off the shared pool: an account has room again'
 export const NO_TARGET_WHY = 'every account is out and the pool is not available'
-/** The reading says Anthropic refused the login itself (accounts.mjs loginExpiredOf): it can't run until signed in again. */
+/** The reading says the login is dead (accounts.mjs createLoginStrikes: two refusals a minute apart): it can't run until signed in again. */
 export const loginDead = (u) => Boolean(u?.loginExpired)
 /** Any saved account found with a dead login (active or not): one agent notice per expiry (`label`: the account's). */
 export const deadLoginNotice = (label) => ({ title: 'Login expired', message: `${label || 'An account'}'s login expired — sign in again (Accounts → row)` })
@@ -338,6 +339,8 @@ export const STUCK_NOTICE_EVERY_MS = 3600e3 // the stuck notice again at most th
 export const DEAD_SWEEP_MS = 3600e3 // how often the dead-login check reads every saved account (cached readings in between; the first an hour after start)
 export const VERIFY_SKIP_MS = 30 * 60e3 // a target whose login failed the switch's check is skipped this long
 export const MAX_TARGET_TRIES = 3 // targets tried in one tick when the switch's check refuses one
+/** The live token this long past its expiry while agents worked since: Claude Code could not refresh it (a dead login). */
+export const TOKEN_DEAD_AFTER_MS = 10 * 60e3
 /** The agent notice after leaving a dead login (`from`, `to`: the accounts' labels). */
 export const loginExpiredNotice = (from, to) => ({ title: 'Login expired', message: `Login for ${from || 'the account'} expired; switched to ${to || 'another account'}. Sign in again to use it.` })
 
@@ -934,7 +937,12 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     const readGood = !u.error && !u.stale
     const settled = (a) => !(a.liveSince > since) || a.authStopAt > a.liveSince + RESTART_SETTLE_MS
     const authLate = readGood ? [] : authStops.filter((a) => a.authStopAt > since + CRED_CACHE_MS && settled(a))
-    const loginExpired = loginDead(u) || authLate.length > 0
+    // The live token long past its expiry although agents worked after it expired: their Claude Code would have
+    // refreshed it and stored the new one, so the refresh failed (the reading itself says only "Token expired").
+    const exp = Number(u.tokenExpiresAt) || 0
+    const tokenDead = exp > 0 && at - exp > TOKEN_DEAD_AFTER_MS && scan.some((a) => a.live && (a.lastActivityAt || 0) > exp)
+    const loginExpired = loginDead(u) || tokenDead || authLate.length > 0
+    if (loginExpired) latest.loginExpired = true // the dead-login notice (afterTick) sees every kind of evidence
     const authHit = loginExpired ? authStops.map((a) => a.id) : []
     const floor = Math.max(since, state.waitUntil || 0)
     let limitAgents = stops.filter((a) => a.limitStopAt > floor)
@@ -961,7 +969,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     // has expired, each such job gets one "continue" for this switch; a job that stops on the limit again
     // after that is restarted at its next turn boundary (respawnStale), and nudged once it has been.
     // A login refusal that isn't evidence (above) is the same thing: the job went out on the old login.
-    const staleAuth = loginExpired ? [] : authStops.filter((a) => !limitAgents.includes(a))
+    const staleAuth = loginExpired ? [] : authStops.filter((a) => !limitAgents.includes(a) && settled(a))
     if ((limitAgents.length || staleAuth.length) && change && !change.viaPool && at - since <= STALE_LOGIN_MS && !isHolding()
       && !(eff?.fiveHour?.used >= T.SWITCH_AT) && !(eff?.weekly?.used >= T.SWITCH_AT)) {
       if (at - since >= CRED_CACHE_MS) await staleLogin([...limitAgents, ...staleAuth], since, at, u.id)
@@ -1157,7 +1165,8 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
       const out = await account.switchTo({ to: d.to }, scan, { auto: true, why, reason: d.optional ? 'rebalance' : d.why === 'off_pool' ? 'off_pool' : 'out' })
       failed = Boolean(out.restored) // rolled back: the account did not change
       // The switch's own check refused the target's login and put everything back: skip it, try the next one.
-      if (failed && out.verified === false && d.to !== 'pool') targetFailed = { expired: false }
+      // Only a revoked login: any other failed check may pass, and skipping a healthy account would push the fleet on.
+      if (failed && out.verified === false && out.revoked && d.to !== 'pool') targetFailed = { expired: true }
       if (!failed) { state.lastAutoAt = at; if (d.optional) state.lastRebalanceAt = at; if (info.model && d.why === 'limit') state.lastModelHopAt = at } // the cooldown starts with a switch that worked; retryAt governs failures
       const compacted = (out.compaction || []).filter((c) => c.status === 'compacted').length
       state.last = { at, from, to: d.to, ...names, why: d.why, ...(d.note && { note: d.note }), restored: out.restored, respawned: out.results.filter((r) => r.status === 'respawned').length, ...(compacted && { compacted }) }
@@ -1170,13 +1179,21 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
         // A job moved onto a compacted copy of its session was restarted: it waits for a prompt, and its scheduler
         // record may no longer show the limit stop, so it is named for the nudge (switch-compact.mjs).
         const restarted = (out.compaction || []).filter((c) => c.status === 'compacted' || c.status === 'unconfirmed').map((c) => c.agentId).filter(Boolean)
-        try { state.last.nudged = (await nudge(stopped, { restarted })).length } catch { state.last.nudged = 0 }
+        let sent = []
+        try { sent = (await nudge(stopped, { restarted })) || [] } catch { /* none sent */ }
+        state.last.nudged = sent.length
+        // The stale-login pass (staleLogin) counts these as nudged for this change: one "continue" each, never two.
+        if (sent.length) {
+          const since = await Promise.resolve(account.lastChangeAt()).catch(() => null)
+          if (since != null) state.stale = { for: since, nudged: Object.fromEntries(sent.map((id) => [id, now()])), respawned: [] }
+        }
       }
     } catch (e) {
       failed = true
       state.last = { at, from, to: d.to, ...names, why: d.why, ...(d.note && { note: d.note }), error: e.status ? e.message : 'Switch failed' }
-      // Refused before the swap: the target's saved login has expired (can't be renewed) or couldn't be refreshed.
-      if ((e.code === 'login_expired' || e.code === 'refresh_failed') && d.to !== 'pool') targetFailed = { expired: e.code === 'login_expired' }
+      // Refused before the swap: the target's saved login has expired (can't be renewed). Not a refresh_failed (the
+      // network, a 5xx or a 403 block): that keeps today's backoff, so a blip never blacklists a healthy account.
+      if (e.code === 'login_expired' && d.to !== 'pool') targetFailed = { expired: true }
       if (e.code === 'too_big') { // the Keychain item can't hold another login: stop retrying until there is room or the user switches
         state.tooBig = { at, size: e.size ?? null, max: e.max ?? null }
         state.last.error = e.message

@@ -45,11 +45,39 @@ const fail = (status, message) => Object.assign(new Error(message), { status })
 /** An error whose message is a fixed string, safe to show (never the server's reply). */
 const fixed = (message) => Object.assign(new Error(message), { fixed: message })
 /**
- * `{ loginExpired: true }` for a reading whose error is Anthropic refusing the login itself (401/403 on a call, a
- * refused refresh, no refresh token): it can't be used until someone signs in again (autoswitch.mjs). Any other
- * error (rate limit, network, 5xx, an access token Claude Code has yet to refresh) gives `{}`: it may pass.
+ * Is this error Anthropic saying the login itself is dead? A 401 on a call, a refresh refused with 400/401
+ * (invalid_grant), or no refresh token saved. A 403 is not: a firewall, VPN or proxy block answers 403 too.
+ * Any other error (rate limit, network, 5xx) may pass on its own.
  */
-export const loginExpiredOf = (e) => (e?.rejected ? { loginExpired: true } : {})
+export const deadReply = (e) => Boolean(e?.rejected) && (e.httpStatus === 401 || (e.tokenCall === true && e.httpStatus === 400) || e.noRefresh === true)
+export const LOGIN_DEAD_CONFIRM_MS = 60e3 // a second dead reply at least this long after the first confirms it
+export const LOGIN_STRIKE_TTL_MS = 30 * 60e3 // an unconfirmed first one older than this starts over
+/**
+ * One dead reply never decides (2026-12-23 review): a reading carries `loginExpired: true` (autoswitch.mjs switches
+ * off it, notices say "sign in again") only after two dead replies for the same account at least
+ * LOGIN_DEAD_CONFIRM_MS apart, with no good reading between. Sticky: once confirmed it stays until a good reading
+ * (`ok`), also when the dead token has since passed its expiry and is no longer sent (`dead`). Per account key.
+ */
+export function createLoginStrikes({ now = Date.now, confirmMs = LOGIN_DEAD_CONFIRM_MS, ttlMs = LOGIN_STRIKE_TTL_MS } = {}) {
+  const strikes = new Map() // key -> { first, dead }
+  return {
+    /** An error for `key`: `{ loginExpired: true }` once confirmed, else `{}`. */
+    mark(key, e) {
+      const s = strikes.get(key)
+      if (s?.dead) return { loginExpired: true }
+      if (!deadReply(e)) return {}
+      const t = now()
+      if (!s || t - s.first > ttlMs) { strikes.set(key, { first: t, dead: false }); return {} }
+      if (t - s.first < confirmMs) return {}
+      strikes.set(key, { first: s.first, dead: true })
+      return { loginExpired: true }
+    },
+    /** A good reading for `key`: it was not dead (or was signed in again). */
+    ok(key) { strikes.delete(key) },
+    /** Confirmed dead (the flag kept once the token can no longer be sent). */
+    dead: (key) => Boolean(strikes.get(key)?.dead),
+  }
+}
 const testing = () => process.env.AGENTVILLE_TEST === '1' || process.env.NODE_ENV === 'test'
 const apiBase = () => (process.env.AGENTVILLE_ANTHROPIC_API || 'https://api.anthropic.com').replace(/\/+$/, '')
 const tokenUrl = () => process.env.AGENTVILLE_OAUTH_TOKEN_URL || 'https://platform.claude.com/v1/oauth/token'
@@ -237,7 +265,8 @@ async function call(url, { token, body, tokenCall = false, fetchImpl, userAgent 
       signal: AbortSignal.timeout(15_000),
     })
   } catch { throw Object.assign(fixed("Couldn't reach Anthropic"), { network: true }) }
-  if (res.status === 401 || res.status === 403 || (tokenCall && res.status === 400)) throw Object.assign(fixed('Login expired — sign in again'), { rejected: true })
+  // `httpStatus` and `tokenCall`: deadReply tells a dead login (401, a refused refresh) from a 403 block.
+  if (res.status === 401 || res.status === 403 || (tokenCall && res.status === 400)) throw Object.assign(fixed('Login expired — sign in again'), { rejected: true, httpStatus: res.status, tokenCall })
   if (res.status === 429) throw Object.assign(fixed('Anthropic is rate-limiting usage checks'), { rateLimited: true, retryAfterMs: (Number(res.headers?.get?.('retry-after')) || 0) * 1000 })
   if (!res.ok) throw fixed(`Anthropic returned ${res.status}`)
   try { return await res.json() } catch { throw fixed('Unexpected response from Anthropic') }
@@ -380,6 +409,7 @@ const usageWindow = (w) => (w && typeof w.utilization === 'number'
  * (tests): a fake fetch for every Anthropic call.
  */
 export function createAccounts({ dataDir, claudeHome, exclusive, poolState, onReading, store, fetch: fetchImpl }) {
+  const strikes = createLoginStrikes() // dead replies per account: two, a minute apart, before a reading says loginExpired
   const dir = path.join(dataDir, 'accounts')
   const pendingFile = path.join(dir, 'pending-add.json')
   const usageCache = new Map() // id -> { at, value }: `at` = when last attempted (for the TTL)
@@ -675,7 +705,7 @@ export function createAccounts({ dataDir, claudeHome, exclusive, poolState, onRe
   /** Refresh a saved, inactive account's tokens and save the rotated ones. Never the live one. */
   async function refreshSlot(id) {
     const o = oauthOf(await readSlot(id))
-    if (!o?.refreshToken) throw Object.assign(fixed('Login expired — sign in again'), { rejected: true })
+    if (!o?.refreshToken) throw Object.assign(fixed('Login expired — sign in again'), { rejected: true, noRefresh: true })
     const r = await call(tokenUrl(), { tokenCall: true, fetchImpl, body: { grant_type: 'refresh_token', refresh_token: o.refreshToken, client_id: CLIENT_ID, scope: (o.scopes || []).join(' ') } })
     if (typeof r?.access_token !== 'string') throw fixed('Unexpected response from Anthropic')
     o.accessToken = r.access_token
@@ -725,7 +755,7 @@ export function createAccounts({ dataDir, claudeHome, exclusive, poolState, onRe
         if (o && !(o.expiresAt > soon)) stale.push(a.id)
       }
       const refreshErr = new Map()
-      const refreshDead = new Set() // the refresh was refused (401/403/400): the login can't be renewed (loginExpired)
+      const refreshDead = new Map() // id -> the refresh's error, when it was refused (strikes judge it)
       if (stale.length) {
         if (!liveKnown) for (const id of stale) refreshErr.set(id, "Can't refresh until the current login is recognised — try again shortly")
         else {
@@ -740,7 +770,7 @@ export function createAccounts({ dataDir, claudeHome, exclusive, poolState, onRe
               for (const id of stale) {
                 if (id === liveId) continue
                 if (!refreshing.has(id)) refreshing.set(id, refreshSlot(id).finally(() => refreshing.delete(id)))
-                await refreshing.get(id).catch((e) => { refreshErr.set(id, e.fixed || "Couldn't refresh the login"); if (e.rejected) refreshDead.add(id) })
+                await refreshing.get(id).catch((e) => { refreshErr.set(id, e.fixed || "Couldn't refresh the login"); if (e.rejected) refreshDead.set(id, e) })
               }
             })
           } catch (e) { for (const id of stale) refreshErr.set(id, e.status === 409 ? 'Busy switching — try again in a moment' : e.fixed || "Can't refresh right now — try again shortly") }
@@ -750,10 +780,10 @@ export function createAccounts({ dataDir, claudeHome, exclusive, poolState, onRe
       await Promise.all(due.map(async (a) => {
         let value
         try {
-          if (refreshErr.has(a.id)) throw Object.assign(fixed(refreshErr.get(a.id)), { rejected: refreshDead.has(a.id) })
+          if (refreshErr.has(a.id)) throw refreshDead.get(a.id) || fixed(refreshErr.get(a.id))
           const o = oauthOf(a.id === liveId ? liveText : await readSlot(a.id))
           if (!o?.accessToken) throw fixed('Saved login is missing — add the account again')
-          if (a.id === liveId && !(o.expiresAt > Date.now())) throw fixed('Token expired — Claude Code refreshes it on its next request')
+          if (a.id === liveId && !(o.expiresAt > Date.now())) throw Object.assign(fixed('Token expired — Claude Code refreshes it on its next request'), { tokenExpired: true })
           // An entry of unknown kind (counted as company, so never used) learns its organization from its OWN token:
           // one profile call per entry per process (S-new-1).
           if (a.orgKind == null && !orgTried.has(a.id) && o.expiresAt > Date.now()) {
@@ -761,7 +791,8 @@ export function createAccounts({ dataDir, claudeHome, exclusive, poolState, onRe
             try { if (learnOrg(everyone, a, await profile(o.accessToken, fetchImpl))) learned = true } catch { orgTried.delete(a.id) }
           }
           value = { id: a.id, ...(await usageReading(a.id, o.accessToken, a.id === liveId)) }
-        } catch (e) { value = { id: a.id, fiveHour: null, weekly: null, error: e.fixed || "Couldn't check usage", ...loginExpiredOf(e) } }
+          if (!value.stale) strikes.ok(a.id)
+        } catch (e) { value = { id: a.id, fiveHour: null, weekly: null, error: e.fixed || "Couldn't check usage", ...(e.tokenExpired ? (strikes.dead(a.id) ? { loginExpired: true } : {}) : strikes.mark(a.id, e)) } }
         usageCache.set(a.id, { at: Date.now(), value })
       }))
       if (learned) await saveMeta(everyone)
@@ -821,10 +852,16 @@ export function createAccounts({ dataDir, claudeHome, exclusive, poolState, onRe
     const orgKind = entry ? entry.orgKind ?? null : await liveKindOf(text, o)
     let value
     try {
-      if (!(o.expiresAt > Date.now())) throw fixed('Token expired — Claude Code refreshes it on its next request')
+      if (!(o.expiresAt > Date.now())) throw Object.assign(fixed('Token expired — Claude Code refreshes it on its next request'), { tokenExpired: true })
       // The sampler's reading is the fresh one; it also fills the cache the menu reads from.
       value = { id, ...(await usageReading(id || 'live', o.accessToken, true)) }
-    } catch (e) { value = { id, fiveHour: null, weekly: null, error: e.fixed || "Couldn't check usage", ...loginExpiredOf(e) } }
+      if (!value.stale) strikes.ok(id || 'live')
+    } catch (e) {
+      // Past its expiry the token is no longer sent: a confirmed dead login keeps its flag, and `tokenExpiresAt` lets
+      // the sampler see a refresh Claude Code never managed (autoswitch.mjs TOKEN_DEAD_AFTER_MS).
+      const dead = e.tokenExpired ? { tokenExpiresAt: o.expiresAt, ...(strikes.dead(id || 'live') && { loginExpired: true }) } : strikes.mark(id || 'live', e)
+      value = { id, fiveHour: null, weekly: null, error: e.fixed || "Couldn't check usage", ...dead }
+    }
     if (saved) usageCache.set(id, { at: Date.now(), value })
     return { ...value, saved, orgKind }
   }
@@ -978,7 +1015,8 @@ export function createAccounts({ dataDir, claudeHome, exclusive, poolState, onRe
     if (notLive && !(expiresOf(slot) > Date.now() + EXPIRY_MARGIN_MS)) {
       if (!refreshing.has(id)) refreshing.set(id, refreshSlot(id).finally(() => refreshing.delete(id)))
       try { await refreshing.get(id) } catch (e) {
-        throw Object.assign(fail(e.rejected ? 409 : 502, `That account's saved login has expired and couldn't be renewed (${e.fixed || "couldn't refresh the login"}). Nothing was changed.`), { code: e.rejected ? 'login_expired' : 'refresh_failed' })
+        // Only a dead reply is an expired login; a 403 block, the network or a 5xx is a refresh that failed (may pass).
+        throw Object.assign(fail(deadReply(e) ? 409 : 502, `That account's saved login has expired and couldn't be renewed (${e.fixed || "couldn't refresh the login"}). Nothing was changed.`), { code: deadReply(e) ? 'login_expired' : 'refresh_failed' })
       }
       slot = oauthOf(await readSlot(id))
       if (!slot?.accessToken) throw fail(409, 'That account has no saved login. Add it again.')
@@ -1038,7 +1076,9 @@ export function createAccounts({ dataDir, claudeHome, exclusive, poolState, onRe
       if (r.id !== expectedId) return { ok: false, reason: 'signed in to a different account' }
       return { ok: true }
     } catch (e) {
-      if (e.rejected) return { ok: false, reason: 'login rejected', expiresAt: expiresOf(o) }
+      // A 403 (a firewall or VPN block) is not a rejected login: the check is inconclusive, not "revoked".
+      if (deadReply(e)) return { ok: false, reason: 'login rejected', expiresAt: expiresOf(o) }
+      if (e.rejected) return { ok: false, reason: 'unexpected response from Anthropic' }
       if (e.network) return { ok: false, reason: 'could not reach Anthropic' }
       if (e.rateLimited) return { ok: false, reason: 'Anthropic is rate-limiting checks' }
       return { ok: false, reason: 'unexpected response from Anthropic' }

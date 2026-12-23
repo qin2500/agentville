@@ -398,12 +398,20 @@ export function usageLimitReason(detail) {
 export const HARNESS_LIMIT = /^You['\u2019]ve hit your (?:[\w-]+ ){0,4}limit\b/
 export const isHarnessLimit = (detail) => typeof detail === 'string' && HARNESS_LIMIT.test(detail.trim())
 /**
- * The harness saying the login itself is dead, in a scheduler `detail` or a failed request's text: "Failed to
- * authenticate: this login reached its time limit and cannot be renewed" (TUI: "Login reached its time limit ·
- * Please run /login"). Anchored at the start (after an optional "API Error: 401"), like HARNESS_LIMIT, so text an
- * agent wrote that mentions it never counts. Only a test: the text is never kept beyond 120 characters.
+ * Claude Code's own line for a refused login, in a parked job's scheduler `detail` or a failed request's text:
+ *   "Failed to authenticate: this login reached its time limit and cannot be renewed" (TUI: "Login reached its time
+ *   limit · Please run /login"), "API Error: 401 {…"type":"authentication_error"…}", "OAuth token has expired …".
+ * Anchored at the start, and a bare "Failed to authenticate" (gh, docker, npm say that too) needs "time limit" after
+ * it; an "API Error" line needs 401, authentication_error or "OAuth token has expired". So text an agent wrote never
+ * counts. Only a test: the text is never kept.
  */
-export const AUTH_FAILURE = /^(?:API Error:?\s*(?:\d{3}\b)?\s*)?(?:Failed to authenticate\b|(?:this |your )?login reached its time limit\b)/i
+export const AUTH_FAILURE = new RegExp([
+  String.raw`^Failed to authenticate\b.*\btime limit\b`,
+  String.raw`^(?:this |your )?login reached its time limit\b`,
+  String.raw`^API Error:?\s*401\b`,
+  String.raw`^API Error\b.*(?:\bauthentication_error\b|\bOAuth token has expired\b)`,
+  String.raw`^OAuth token has expired\b`,
+].join('|'), 'is')
 export const isAuthFailure = (detail) => typeof detail === 'string' && AUTH_FAILURE.test(detail.trim())
 
 /** Still mid-turn (registry `busy`): Claude Code is retrying the failed request on its own. */
@@ -708,7 +716,9 @@ export async function scan(now = Date.now()) {
       // Server-private (not in the API): when the job last stopped because its login was refused (0 = none), from the
       // scheduler record, else the failed request at the end of its transcript. Auto-switch reads it as evidence that
       // the account's login expired (autoswitch.mjs); a turn running now is not stopped.
-      authStopAt: j.tempo === 'active' || reg.running ? 0 : isAuthFailure(j.detail) ? updatedAt : f?.authErrorAt || 0,
+      // The scheduler's detail counts only while it parks the job (blocked or failed, current): then it is the harness's
+      // line, never the agent's own status text.
+      authStopAt: j.tempo === 'active' || reg.running ? 0 : jobCurrent && stuckState && isAuthFailure(j.detail) ? updatedAt : f?.authErrorAt || 0,
       // Server-private (not in the API): when the live process started (0 = unknown or not live).
       liveSince: liveEntry?.startedAt || 0,
       // Server-private (not in the API): where a fleet message would go and where its receipt shows.

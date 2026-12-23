@@ -10,8 +10,8 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { createSampler, decide, parkTarget, loginExpiredNotice, deadLoginNotice, STUCK_NOTICE, STUCK_NOTICE_EVERY_MS, DEAD_SWEEP_MS, CRED_CACHE_MS, NUDGE_AFTER_SWITCH_MS, NO_TARGET_WHY } from '../server/autoswitch.mjs'
-import { usageReader, loginExpiredOf } from '../server/accounts.mjs'
+import { createSampler, decide, parkTarget, loginExpiredNotice, deadLoginNotice, STUCK_NOTICE, STUCK_NOTICE_EVERY_MS, DEAD_SWEEP_MS, CRED_CACHE_MS, NUDGE_AFTER_SWITCH_MS, NO_TARGET_WHY, TOKEN_DEAD_AFTER_MS, STALE_LOGIN_MS } from '../server/autoswitch.mjs'
+import { usageReader, deadReply, createLoginStrikes, LOGIN_DEAD_CONFIRM_MS } from '../server/accounts.mjs'
 import { isAuthFailure } from '../server/claude-code.mjs'
 
 const NOW = 1_800_000_000_000
@@ -117,20 +117,93 @@ test('a transient error keeps today\'s no-switch behaviour', async () => {
     { fiveHour: null, weekly: null, error: 'Login expired — sign in again' },
   ]
   for (const reading of transient) {
-    const r = rig({ reading })
-    try {
-      const d = await r.sampler.tick()
-      assert.equal(d.action, 'none', reading.error || reading.note)
-      assert.deepEqual([r.calls.length, r.notices.length, r.nudges.length], [0, 0, 0], reading.error || reading.note)
-    } finally { r.done() }
+    // Auto-chosen 36 min ago, and picked by hand 5 min ago (inside the cooldown): neither moves on it.
+    for (const opts of [{}, { auto: false, changeAgo: 5 * MIN }]) {
+      const r = rig({ reading, ...opts, agents: [job('boss-1', { role: 'boss', bucket: 'building' })] })
+      try {
+        const d = await r.sampler.tick()
+        assert.equal(d.action, 'none', reading.error || reading.note)
+        assert.deepEqual([r.calls.length, r.notices.length, r.nudges.length], [0, 0, 0], reading.error || reading.note)
+      } finally { r.done() }
+    }
   }
-  // The flag itself comes only from Anthropic refusing the login (accounts.mjs).
-  assert.deepEqual(loginExpiredOf(Object.assign(new Error('x'), { rejected: true })), { loginExpired: true })
-  for (const e of [{ rateLimited: true }, { network: true }, {}, null]) assert.deepEqual(loginExpiredOf(e), {})
+})
+
+test('review 1: one reply never decides; only 401s (or refused refreshes) a minute apart, never a 403', async () => {
   const reply = (status) => async () => ({ status, ok: status < 400, headers: { get: () => null }, json: async () => ({}) })
-  for (const [status, rejected] of [[401, true], [403, true], [500, false], [503, false]]) {
-    const read = usageReader(null, { fetchImpl: reply(status) })
-    await assert.rejects(read(`k${status}`, 'token', true), (e) => Boolean(e.rejected) === rejected, String(status))
+  const errOf = async (status) => { try { await usageReader(null, { fetchImpl: reply(status) })(`k${status}`, 'token', true) } catch (e) { return e } }
+  const e401 = await errOf(401), e403 = await errOf(403), e500 = await errOf(500)
+  assert.deepEqual([deadReply(e401), deadReply(e403), deadReply(e500)], [true, false, false], 'a 403 (firewall, VPN) is not a dead login')
+  assert.equal(deadReply(Object.assign(new Error('x'), { rejected: true, httpStatus: 400, tokenCall: true })), true, 'a refused refresh')
+  assert.equal(deadReply(Object.assign(new Error('x'), { rejected: true, noRefresh: true })), true, 'no refresh token saved')
+  let t = NOW
+  const k = createLoginStrikes({ now: () => t })
+  assert.deepEqual(k.mark('A', e401), {}, 'the first 401 alone')
+  t += 30e3
+  assert.deepEqual(k.mark('A', e401), {}, 'a second one sooner than a minute')
+  t += LOGIN_DEAD_CONFIRM_MS - 30e3
+  assert.deepEqual(k.mark('A', e401), { loginExpired: true }, 'two, a minute apart')
+  assert.deepEqual(k.mark('A', e500), { loginExpired: true }, 'sticky')
+  assert.equal(k.dead('A'), true, 'kept once the token is past its expiry')
+  k.ok('A')
+  assert.deepEqual([k.dead('A'), k.mark('A', e401)], [false, {}], 'a good reading clears it')
+  for (let i = 0; i < 5; i++) { t += 2 * MIN; assert.deepEqual(k.mark('B', e403), {}, '403s never count') }
+  // A good reading between two 401s: it starts over.
+  t += MIN; k.mark('C', e401); t += MIN; k.ok('C'); t += MIN
+  assert.deepEqual(k.mark('C', e401), {})
+})
+
+test('review 2: the live token long past its expiry while agents worked after it counts as dead', async () => {
+  const expiredFor = (ms) => ({ fiveHour: null, weekly: null, error: 'Token expired — Claude Code refreshes it on its next request', tokenExpiresAt: NOW - ms })
+  const r = rig({ reading: expiredFor(TOKEN_DEAD_AFTER_MS + MIN), agents: [job('lead-1', { lastActivityAt: NOW - 5 * MIN })] })
+  try {
+    const d = await r.sampler.tick()
+    assert.deepEqual([d.action, d.to, d.why], ['switch', 'B', 'login_expired'])
+  } finally { r.done() }
+  for (const [i, c] of [
+    { reading: expiredFor(TOKEN_DEAD_AFTER_MS - MIN), agents: [job('lead-1', { lastActivityAt: NOW - MIN })] }, // not long enough
+    { reading: expiredFor(TOKEN_DEAD_AFTER_MS + MIN), agents: [job('lead-1', { lastActivityAt: NOW - TOKEN_DEAD_AFTER_MS - 2 * MIN })] }, // nobody worked since
+  ].entries()) {
+    const x = rig(c)
+    try { assert.equal((await x.sampler.tick()).action, 'none', `case ${i}`) } finally { x.done() }
+  }
+})
+
+test('review 4: a respawned job whose stop record moves forward gets no second continue', async () => {
+  const r = rig({ agents: [job('j1', { authStopAt: NOW - 2 * MIN })] })
+  try {
+    const d = await r.sampler.tick()
+    assert.deepEqual([d.action, d.to], ['switch', 'B'])
+    assert.equal(r.nudges.length, 1)
+    const since = r.env.changeAt
+    // The switch restarted it: the respawn carries the old refusal forward with a fresh time.
+    Object.assign(r.env.agents[0], { liveSince: since + 20e3, authStopAt: since + 40e3 })
+    r.advance(MIN); await r.sampler.tick()
+    // Not restarted, but its record moved past the switch's "continue": not a second "continue" either.
+    Object.assign(r.env.agents[0], { liveSince: 0, authStopAt: r.now() - 5e3 })
+    r.advance(MIN); await r.sampler.tick()
+    assert.ok(r.now() - since <= STALE_LOGIN_MS)
+    assert.equal(r.nudges.length, 1, 'exactly one continue')
+  } finally { r.done() }
+})
+
+test('review 5: only a dead or revoked target is skipped; a failed refresh or an inconclusive check keeps it', async () => {
+  const usage = () => [['A', { fiveHour: w(100, 4 * H), weekly: w(40, 3 * DAY) }], ['B', { fiveHour: w(5), weekly: w(20, 20 * H) }], ['C', good(40, 60)]]
+  const reading = { fiveHour: w(100, 4 * H), weekly: w(40, 3 * DAY) }
+  const once = (fail) => { let n = 0; return (body) => { if (body.to === 'B' && n++ === 0) return fail(); return null } }
+  for (const [name, fail] of [
+    ['refresh_failed', () => { throw Object.assign(new Error('could not refresh'), { status: 502, code: 'refresh_failed' }) }],
+    ['not confirmed', () => ({ to: 'B', restored: true, verified: false, reason: 'not confirmed', results: [], sessions: [] })],
+  ]) {
+    const r = rig({ reading, usage: usage(), switchTo: once(fail), agents: [job('boss-1', { role: 'boss', bucket: 'building' })] })
+    try {
+      await r.sampler.tick()
+      assert.deepEqual(r.calls, [{ to: 'B' }], `${name}: not skipped for the next one`)
+      r.advance(2 * MIN) // the backoff after one failure
+      const d = await r.sampler.tick()
+      assert.deepEqual([r.calls.length, d.to], [2, 'B'], `${name}: B is tried again, not blacklisted`)
+      assert.equal(r.notices.length, 0, `${name}: no "sign in again"`)
+    } finally { r.done() }
   }
 })
 
@@ -183,9 +256,10 @@ test('the company rule still comes first on a dead login', () => {
 })
 
 test('agent-side detection: jobs refused after the last change count, while the reading is not a fresh good one', async () => {
-  assert.equal(isAuthFailure(AUTH_TEXT), true)
-  assert.equal(isAuthFailure('Login reached its time limit · Please run /login'), true)
-  assert.equal(isAuthFailure('Fixing the "Failed to authenticate" bug'), false, 'text an agent wrote never counts')
+  for (const t of [AUTH_TEXT, 'Login reached its time limit · Please run /login', 'API Error: 401 {"type":"error","error":{"type":"authentication_error","message":"Invalid bearer token"}}',
+    'API Error: 401 OAuth token has expired. Please obtain a new token or refresh your existing token.', 'OAuth token has expired. Please obtain a new token or refresh your existing token.']) assert.equal(isAuthFailure(t), true, t)
+  for (const t of ['Fixing the "Failed to authenticate" bug', 'Failed to authenticate', 'Failed to authenticate with the registry', 'remote: Failed to authenticate (gh)',
+    'API Error: 500 Internal server error', 'Waiting on CI: OAuth token has expired for the deploy bot']) assert.equal(isAuthFailure(t), false, t)
   const tokenExpired = { fiveHour: null, weekly: null, error: 'Token expired — Claude Code refreshes it on its next request' }
   const r = rig({ reading: tokenExpired, agents: [job('j1', { authStopAt: NOW - 2 * MIN })] })
   try {
@@ -346,7 +420,7 @@ test('7. last night: the active login dies 36 min after a switch; one tick moves
 test('8. a target whose login fails the switch check is skipped and the next one is tried', async () => {
   // A is out on its 5-hour window; B ranks first (sooner weekly reset), C next.
   const usage = () => [['A', { fiveHour: w(100, 4 * H), weekly: w(40, 3 * DAY) }], ['B', { fiveHour: w(5), weekly: w(20, 20 * H) }], ['C', good(40, 60)]]
-  const rolledBack = (body) => (body.to === 'B' ? { to: 'B', restored: true, verified: false, reason: "The new login couldn't be confirmed (login rejected (revoked)); everything was put back", results: [], sessions: [] } : null)
+  const rolledBack = (body) => (body.to === 'B' ? { to: 'B', restored: true, verified: false, revoked: true, reason: "The new login couldn't be confirmed (login rejected (revoked)); everything was put back", results: [], sessions: [] } : null)
   const r = rig({ reading: { fiveHour: w(100, 4 * H), weekly: w(40, 3 * DAY) }, usage: usage(), switchTo: rolledBack })
   try {
     const d = await r.sampler.tick()
@@ -365,7 +439,7 @@ test('8. a target whose login fails the switch check is skipped and the next one
     assert.ok(q.notices.some((x) => x.message === deadLoginNotice('acct-b').message), 'its login expired: the notice says so')
   } finally { q.done() }
   // Every target refused: nowhere to go, blocked (not a silent retry loop).
-  const all = rig({ reading: { fiveHour: w(100, 4 * H), weekly: w(40, 3 * DAY) }, usage: usage(), switchTo: (body) => ({ to: body.to, restored: true, verified: false, reason: 'not confirmed', results: [], sessions: [] }) })
+  const all = rig({ reading: { fiveHour: w(100, 4 * H), weekly: w(40, 3 * DAY) }, usage: usage(), switchTo: (body) => ({ to: body.to, restored: true, verified: false, revoked: true, reason: 'login rejected (revoked)', results: [], sessions: [] }) })
   try {
     const d = await all.sampler.tick()
     assert.deepEqual(all.calls, [{ to: 'B' }, { to: 'C' }])

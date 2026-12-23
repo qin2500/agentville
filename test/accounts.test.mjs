@@ -175,7 +175,7 @@ test('usage: parsed per account, cached for 60 s, refetched with ?fresh; failure
     PEOPLE.B.status = 401
     try {
       r = await t.get('/api/accounts/usage?fresh=1')
-      assert.deepEqual(r.json.accounts[1], { id: UUID.B, fiveHour: null, weekly: null, error: 'Login expired — sign in again', loginExpired: true, checkedAt: r.json.accounts[1].checkedAt })
+      assert.deepEqual(r.json.accounts[1], { id: UUID.B, fiveHour: null, weekly: null, error: 'Login expired — sign in again', checkedAt: r.json.accounts[1].checkedAt })
       assert.ok(!r.text.includes('bad token'), "the API's reply is never passed on")
     } finally { delete PEOPLE.B.status }
 

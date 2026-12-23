@@ -707,7 +707,7 @@ export function createAccount({
         if (r?.ok === true) return { ok: true }
         const reason = typeof r?.reason === 'string' ? r.reason.slice(0, 200) : 'unexpected response from Anthropic'
         // Rejected although its access token is not about to expire: revoked, not merely stale.
-        if (reason === 'login rejected' && Number(r?.expiresAt) > Date.now() + 60_000) return { ok: false, wrong: true, reason: 'login rejected (revoked)' }
+        if (reason === 'login rejected' && Number(r?.expiresAt) > Date.now() + 60_000) return { ok: false, wrong: true, revoked: true, reason: 'login rejected (revoked)' }
         return { ok: false, wrong: WRONG.has(reason), reason }
       }
       let text
@@ -1086,8 +1086,9 @@ export function createAccount({
             : back.ok ? `The new login couldn't be confirmed (${check.reason}); everything was put back`
               : `The new login couldn't be confirmed (${check.reason}), and putting it back failed: use Undo`
           await audit({ action: 'switch', from, to: toProfile, account: toAccount, ...meta, ...verified, restored: back.ok, ...back.extra, reason, results: [] })
-          // `verified: false`: the target's login failed the check (autoswitch.mjs skips it and tries the next one).
-          return { to: body.to, restored: back.ok, reason, results: [], sessions: [], verified: false }
+          // `verified: false` (and `revoked` when Anthropic refused the target's login): autoswitch.mjs skips a revoked
+          // target and tries the next one.
+          return { to: body.to, restored: back.ok, reason, results: [], sessions: [], verified: false, ...(check.revoked && { revoked: true }) }
         }
       }
       // The new login is in place and confirmed: recorded at once, so the fork hears of it even if Agentville stops
