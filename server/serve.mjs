@@ -866,7 +866,13 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
       for (const id of ids) {
         if (sent.has(id)) continue
         if (!limitStops.get(id) && !fresh.has(id)) continue // resumed since: its limit stop is gone from the fresh scan
+        // An owned agent's send can take a while (the fork answers): limit-resume is told first, so a tick in between
+        // never sends a second "continue". Put back when it didn't go out.
+        const prev = limitResume.info().told[id] || 0
+        const noted = Date.now()
+        await limitResume.noteSent([id], noted)
         const owned = await ownedDelivery(id, 'continue', { intent: 'continue', source: 'autoswitch' })
+        if (!owned?.ok) await limitResume.unnote(id, noted, prev) // not sent here (or not owned: delivered below)
         if (owned) { if (owned.ok) sent.add(id); continue }
         const a = snap.agents.find((x) => x.id === id)
         const inbox = inboxes.get(id)

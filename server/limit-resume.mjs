@@ -113,6 +113,14 @@ export function createLimitResume({ dataDir, agents, canRequest, readingAt = () 
     if (changed) await save().catch(() => {})
   }
 
+  /** A send noted with noteSent(ids, at) didn't go out: put back what was recorded before (`prev`, 0 for nothing). */
+  async function unnote(id, at, prev = 0) {
+    if (typeof id !== 'string' || state.told[id] !== at) return
+    if (prev) state.told[id] = prev
+    else delete state.told[id]
+    await save().catch(() => {})
+  }
+
   async function tickOnce() {
     if (!state.enabled || isHolding()) return []
     const t = now()
@@ -166,5 +174,5 @@ export function createLimitResume({ dataDir, agents, canRequest, readingAt = () 
     await save()
     return info()
   }
-  return { tick, noteSent, info, setEnabled }
+  return { tick, noteSent, unnote, info, setEnabled }
 }

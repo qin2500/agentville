@@ -23,8 +23,10 @@ delete process.env.AGENTVILLE_SELF_SESSION
 
 const { createServer } = await import('../server/serve.mjs')
 const { createAccount } = await import('../server/account.mjs')
-const { cleanThread, cleanReport } = await import('../server/t3-bridge.mjs')
+const { cleanThread, cleanReport, createT3Bridge } = await import('../server/t3-bridge.mjs')
+const { runningSet } = await import('../server/restore.mjs')
 const { MANAGED, BROKEN, OWNERS_FILE } = await import('../server/owner-registry.mjs')
+const { RESUME_TEXT } = await import('../server/usage-pause.mjs')
 
 const C = (k) => `claude-code:${IDS[k]}`
 const T = (id) => `t3:env-1:${id}`
@@ -306,6 +308,93 @@ test('the fork giving up on a busy session (its turn never ended) is logged agai
   assert.match(entry.results[0].detail, /only when its session restarts/)
 })
 
+/** Report a thread of THREADS' fork as stopped on the usage limit now, and wait until its agent carries the stop. */
+async function stopOnLimit(threadId, providerThreadId, title) {
+  const at = Date.now() - 1000
+  peer.send({ type: 'threads.patch', environmentId: 'env-1', upsert: [{ threadId, providerThreadId, provider: 'claude', title, projectPath: '/work/demo-app', runStatus: 'error', limitStopAt: at, updatedAt: Date.now() }], remove: [] })
+  const id = `claude-code:${providerThreadId}`
+  assert.ok(await until(async () => (await A.server.limitResumeAgents()).find((a) => a.id === id && a.limitStopAt === at)), 'the stop reached the agent')
+  return id
+}
+/** limit-resume's own checks satisfied: a fresh reading with room (nothing else changed on this test server). */
+function usageBack() {
+  const real = A.server.sampler.reading
+  A.server.sampler.reading = () => ({ at: Date.now(), fiveHour: { used: 10 }, weekly: { used: 10 } })
+  return () => { A.server.sampler.reading = real }
+}
+const continues = (p, threadId) => p.frames.filter((f) => f.type === 'thread.continue' && f.threadId === threadId)
+
+test('limit-resume alone (no switch, no nudge) resumes a limit-stopped Agentville Code thread once', async () => {
+  const id = await stopOnLimit('th-wait', IDS.soloWaiting, 'Waiting on limits')
+  const { problem } = await import('../server/usage-pause.mjs')
+  assert.equal(problem((await A.server.limitResumeAgents()).find((a) => a.id === id), null), '', 'a resumable agent to usage-pause')
+  const restore = usageBack()
+  try {
+    const results = await A.server.limitResume.tick()
+    assert.deepEqual(results.filter((r) => r.id === id), [{ id, status: 'sent' }])
+    assert.deepEqual(continues(peer, 'th-wait').map((f) => f.text), [RESUME_TEXT])
+    await A.server.limitResume.tick()
+    assert.equal(continues(peer, 'th-wait').length, 1, 'once')
+  } finally { restore() }
+})
+
+test('a limit-resume tick during a slow nudge send sends nothing more: one delivery in all', async () => {
+  // The fork holds its answer to thread.continue until told; everything else is answered at once.
+  const held = []
+  const old = peer
+  peer = fork(A.port, { answer: (f) => (f.type === 'thread.continue' ? (held.push(f), null) : { ok: true }) })
+  await peer.opened
+  await until(() => old.ws.readyState > 1, 2000)
+  peer.send({ type: 'threads.replace', environmentId: 'env-1', threads: THREADS })
+  const id = await stopOnLimit('th-blocked', IDS.leadBlocked, 'Blocked lead')
+  const restore = usageBack()
+  try {
+    const nudge = A.server.nudgeAgents([id])
+    assert.ok(await until(() => held.length === 1), 'the nudge is mid-send')
+    assert.deepEqual((await A.server.limitResume.tick()).filter((r) => r.id === id), [])
+    assert.equal(continues(peer, 'th-blocked').length, 1)
+    peer.send({ type: 'result', id: held[0].id, ok: true })
+    assert.deepEqual(await nudge, [id])
+    await A.server.limitResume.tick()
+    assert.equal(continues(peer, 'th-blocked').length, 1, 'exactly one delivery')
+  } finally { restore() }
+})
+
+test('a nudge that is refused puts limit-resume back as it was', async () => {
+  const before = A.server.limitResume.info().told[C('soloTurn')] || 0
+  const old = peer
+  peer = fork(A.port, { answer: (f) => (f.type === 'thread.continue' ? { ok: false, detail: 'No' } : { ok: true }) })
+  await peer.opened
+  await until(() => old.ws.readyState > 1, 2000)
+  peer.send({ type: 'threads.replace', environmentId: 'env-1', threads: THREADS })
+  const id = await stopOnLimit('th-solo', IDS.soloTurn, 'Explain the build')
+  const nudged = await A.server.nudgeAgents([id])
+  assert.deepEqual(nudged, [])
+  assert.equal(A.server.limitResume.info().told[id] || 0, before)
+})
+
+test('the bridge off: a login change records nothing and writes no file', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agv-t3-off-'))
+  try {
+    const owners = { register() {}, lookup: () => null, size: () => 0, entries: () => [], release: () => null, broken: () => false }
+    const off = createT3Bridge({ owners, enabled: false, stateFile: path.join(dir, 't3-switch.json') })
+    assert.equal(off.noteSwitch({ profile: 'personal', reason: 'switch' }), null)
+    assert.equal(await off.accountSwitched({ profile: 'personal', reason: 'switch' }), null)
+    assert.equal(off.lastSwitch(), null)
+    assert.ok(!fs.existsSync(path.join(dir, 't3-switch.json')))
+  } finally { fs.rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('crash restore never lists an Agentville Code session, live or not', async () => {
+  const agents = await A.server.limitResumeAgents()
+  const owned = agents.filter((a) => a.owner === 't3' && a.live)
+  assert.ok(owned.length > 0, 'live T3-owned sessions on this server')
+  const listed = new Set(runningSet(agents).map((e) => e.id))
+  assert.deepEqual(owned.filter((a) => listed.has(a.id)).map((a) => a.id), [])
+  const plain = { id: C('boss'), harness: 'claude-code', kind: 'session', name: 'x', live: true, role: 'solo' }
+  assert.deepEqual(runningSet([plain, { ...plain, owner: 't3' }]).map((e) => e.id), [C('boss')], 'the same session unowned is listed')
+})
+
 test('an unreadable owner list: Stop and Fork previews say so, and never claim the session for Agentville Code', async () => {
   const dir = path.join(root, 'data-broken')
   fs.mkdirSync(dir, { recursive: true })
@@ -314,7 +403,7 @@ test('an unreadable owner list: Stop and Fork previews say so, and never claim t
   try {
     for (const kind of ['stop', 'fork']) {
       // Not one of the other test server's threads (every open owner list is asked).
-      const r = await post(B.base, '/api/act/preview', { kind, id: C('soloWaiting') })
+      const r = await post(B.base, '/api/act/preview', { kind, id: C('soloOld') })
       assert.deepEqual([r.status, (await r.json()).error], [409, BROKEN])
     }
   } finally { await B.close() }

@@ -384,6 +384,7 @@ export function createT3Bridge({ owners, enabled = bridgeEnabled(), tokenFile = 
    * process stops before accountSwitched: `{ seq }`.
    */
   function noteSwitch({ at = Date.now(), profile = null, reason = 'switch' } = {}) {
+    if (!enabled) return null // the bridge off: nothing recorded, nothing written
     lastSwitch = { seq: (lastSwitch?.seq || 0) + 1, at, profile, reason: reason === 'undo' ? 'undo' : 'switch', acked: false }
     saveSwitch()
     return { seq: lastSwitch.seq }
@@ -413,6 +414,7 @@ export function createT3Bridge({ owners, enabled = bridgeEnabled(), tokenFile = 
    * when not connected or it didn't answer in time (then it is sent again when the fork next connects).
    */
   function accountSwitched(info = {}, { waitMs = switchReportMs } = {}) {
+    if (!enabled) return Promise.resolve(null)
     // A change recorded before a newer one: the newer one is what the fork needs (sent by its own call).
     if (info.seq && info.seq !== lastSwitch?.seq) return Promise.resolve(null)
     if (!info.seq) noteSwitch(info)

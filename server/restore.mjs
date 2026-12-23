@@ -150,7 +150,8 @@ export function runningSet(agents, now = Date.now()) {
   const claude = (a) => a.harness === 'claude-code' && (a.kind === 'session' || (a.kind === 'job' && SHORT.test(a.jobId || ''))) && UUID.test(a.id.slice('claude-code:'.length))
   const codex = (a) => a.harness === 'codex' && a.kind === 'session' && /^codex:[\w-]{1,100}$/.test(a.id)
   return agents
-    .filter((a) => a.live && (claude(a) || codex(a)))
+    // Another app's sessions (Agentville Code's threads: `owner`) are its own to bring back, never listed here.
+    .filter((a) => a.live && !a.owner && (claude(a) || codex(a)))
     .map((a) => entryOf(a, seen))
     .sort((x, y) => (x.id < y.id ? -1 : 1))
 }
