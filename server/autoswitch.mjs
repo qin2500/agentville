@@ -378,7 +378,7 @@ export function limitOver(a, u, seen, now) {
     const w = u[key]
     if (!w || w.none) return false
     if (w.resetsAt != null) return w.resetsAt - WINDOW_MS[key] > at
-    return named === key && Number(u.receivedAt) > at // none open since: the one that stopped it has ended
+    return named === key && w.used === 0 && Number(u.receivedAt) > at // none open since: the one that stopped it has ended
   }
   return named ? reset(named) : (reset('fiveHour') || reset('weekly')) && canRun(u)
 }
@@ -982,7 +982,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     if (readGood && u.id) {
       const before = state.outRead?.id === u.id && state.outRead.since === since ? state.outRead : null
       const seen = state.resetSeen?.id === u.id ? state.resetSeen : { id: u.id }
-      const dropped = Object.keys(WINDOW_MS).filter((k) => before?.[k]?.used - u[k]?.used >= RESET_DROP)
+      const dropped = Object.keys(WINDOW_MS).filter((k) => !u[k]?.none && before?.[k]?.used - u[k]?.used >= RESET_DROP) // `none`: the reply left the window out
       if (dropped.length) state.resetSeen = { ...seen, ...Object.fromEntries(dropped.map((k) => [k, at])) }
       const next = state.stuck || stops.length ? { id: u.id, since, fiveHour: u.fiveHour, weekly: u.weekly } : undefined
       if (JSON.stringify(next) !== JSON.stringify(state.outRead)) { state.outRead = next; await save() }

@@ -172,6 +172,25 @@ scene('a failed read changes nothing about an old stop', { accounts: { A: acct({
   assert.equal(w.continues('j1').length, 0)
 })
 
+// Replies with a part missing: neither says that a window was reset.
+for (const [what, opts, odd] of [
+  ['usage without a reset time', { accounts: { A: acct({ five: 60, week: 98, weekIn: 9 * H, limitAt: 98 }), B: acct({ week: 100 }) }, text: WEEKLY },
+    (u) => ({ ...u, weekly: { used: 98, resetsAt: null } })],
+  ['no 5-hour window at all', { accounts: { A: acct({ five: 97, limitAt: 97 }), B: acct() }, text: SESSION },
+    (u) => ({ ...u, fiveHour: { used: 0, resetsAt: null, none: true } })],
+]) {
+  scene(`a reply with ${what} is not a reset: no "continue"`, opts, async (w) => {
+    await w.run(5 * MIN)
+    const real = w.windows
+    w.windows = (id) => (id === 'A' ? odd(real(id)) : real(id))
+    await w.run(3 * MIN)
+    w.windows = real
+    await w.run(H)
+    assert.equal(w.state(), 'paused')
+    for (const a of w.agents) assert.equal(w.continues(a.jobId).length, 0)
+  })
+}
+
 test('limitOver: only a reset of the window that stopped the job', () => {
   const u = (five, weekly) => ({ fiveHour: five, weekly, receivedAt: NOW })
   const five = { used: 60, resetsAt: NOW + H }, week = { used: 40, resetsAt: NOW + 4 * DAY }
