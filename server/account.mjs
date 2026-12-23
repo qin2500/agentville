@@ -1086,7 +1086,8 @@ export function createAccount({
             : back.ok ? `The new login couldn't be confirmed (${check.reason}); everything was put back`
               : `The new login couldn't be confirmed (${check.reason}), and putting it back failed: use Undo`
           await audit({ action: 'switch', from, to: toProfile, account: toAccount, ...meta, ...verified, restored: back.ok, ...back.extra, reason, results: [] })
-          return { to: body.to, restored: back.ok, reason, results: [], sessions: [] }
+          // `verified: false`: the target's login failed the check (autoswitch.mjs skips it and tries the next one).
+          return { to: body.to, restored: back.ok, reason, results: [], sessions: [], verified: false }
         }
       }
       // The new login is in place and confirmed: recorded at once, so the fork hears of it even if Agentville stops

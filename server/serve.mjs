@@ -510,7 +510,22 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
     // The scan's agents plus, privately, when each job's scheduler record last said the harness limit (claude-code.mjs).
     agents: async () => agentsOf('claude'),
     // A stale-login nudge skips agents in a non-terminal handoff (§3.6).
-    nudge: (ids, opts) => nudgeAgents(ids.filter((id) => !handoffs?.inFlight(id)), opts), holding: () => usagePause.holding() })
+    nudge: (ids, opts) => nudgeAgents(ids.filter((id) => !handoffs?.inFlight(id)), opts), holding: () => usagePause.holding(),
+    // The agent notice (notify.mjs) on these agents, e.g. "Login for … expired; switched to …" (a dead login, autoswitch.mjs).
+    notice: async (ids, input) => {
+      const done = []
+      for (const id of ids) if (notifications.allow(id)) { await notifications.add(id, input); done.push(id) }
+      if (done.length) cached = null // the next poll shows them
+      return done
+    },
+    // Cleared once the account is signed in again: only where that notice is still the one shown.
+    unnotice: async (ids, message) => {
+      const all = await notifications.load()
+      let n = 0
+      for (const id of ids) if (Object.hasOwn(all, id) && all[id]?.message === message && await notifications.clear(id)) n++
+      if (n) cached = null
+      return n
+    } })
   // ---- providers (docs/providers-design.md §2, §3, §5) ----
   const providerSettings = createProviderSettings({ dataDir }) // get() is synchronous
   const launches = createLaunches({ dataDir })
@@ -522,7 +537,7 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
   }
   const withPrivate = (a) => {
     const f = privateFacts.get(a.id) || {}
-    return { ...a, limitStopAt: limitStops.get(a.id)?.at || 0, limitText: limitStops.get(a.id)?.text || '',
+    return { ...a, limitStopAt: limitStops.get(a.id)?.at || 0, limitText: limitStops.get(a.id)?.text || '', authStopAt: authStops.get(a.id) || 0,
       ...(f.limitStop && !a.limitStop && { limitStop: f.limitStop }), ...(f.handoffId && { handoffId: f.handoffId }),
       ...(f.runId && { runId: f.runId }), ...(f.sessionId && { sessionId: f.sessionId }), ...(f.transcriptFile && { transcriptFile: f.transcriptFile }), ...(f.liveSince && { liveSince: f.liveSince }) }
   }
@@ -653,6 +668,7 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
     try { const av = await a.available(); return av?.ok ? '' : av?.why || 'not available' } catch { return 'not available' }
   }
   let limitStops = new Map() // agent id -> { at: limitStopAt, text: the harness limit string }
+  let authStops = new Map() // agent id -> authStopAt: when it stopped because its login was refused (claude-code.mjs)
   // Update check against GitHub's main (update.mjs); restarting needs `server`, so it's looked up late.
   // A restart parks Claude's login off a company seat first (beforeExit, bounded), as a shutdown does: nothing watches it meanwhile.
   const updater = createUpdater({ restart: canRestartSelf() ? () => { Promise.resolve(server.beforeExit?.()).catch(() => {}).finally(() => restartSelf(server)); return true } : null, ...update })
@@ -794,6 +810,7 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
     }))
     forks = new Map(facts.filter((f) => f.fork).map((f) => [f.id, f.fork]))
     limitStops = new Map(facts.filter((f) => f.limitStopAt).map((f) => [f.id, { at: f.limitStopAt, text: f.limitDetail || '' }]))
+    authStops = new Map(facts.filter((f) => f.authStopAt).map((f) => [f.id, f.authStopAt]))
     privateFacts = new Map(facts.map((f) => [f.id, { limitStop: f.limitStop && f.limitStopAt ? f.limitStop : null, handoffId: f.handoffId || null,
       runId: f.runId || null, sessionId: f.sessionId || null, transcriptFile: f.transcriptFile || null, liveSince: f.liveSince || 0 }]))
     const keptIds = new Set(facts.map((f) => f.id))
@@ -868,7 +885,7 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
       const snap = await snapshot()
       for (const id of ids) {
         if (sent.has(id)) continue
-        if (!limitStops.get(id) && !fresh.has(id)) continue // resumed since: its limit stop is gone from the fresh scan
+        if (!limitStops.get(id) && !authStops.get(id) && !fresh.has(id)) continue // resumed since: its limit (or login) stop is gone from the fresh scan
         // An owned agent's send can take a while (the fork answers): limit-resume is told first, so a tick in between
         // never sends a second "continue". Put back when it didn't go out.
         const prev = limitResume.info().told[id] || 0

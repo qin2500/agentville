@@ -175,7 +175,7 @@ test('usage: parsed per account, cached for 60 s, refetched with ?fresh; failure
     PEOPLE.B.status = 401
     try {
       r = await t.get('/api/accounts/usage?fresh=1')
-      assert.deepEqual(r.json.accounts[1], { id: UUID.B, fiveHour: null, weekly: null, error: 'Login expired — sign in again', checkedAt: r.json.accounts[1].checkedAt })
+      assert.deepEqual(r.json.accounts[1], { id: UUID.B, fiveHour: null, weekly: null, error: 'Login expired — sign in again', loginExpired: true, checkedAt: r.json.accounts[1].checkedAt })
       assert.ok(!r.text.includes('bad token'), "the API's reply is never passed on")
     } finally { delete PEOPLE.B.status }
 
@@ -195,6 +195,7 @@ test('usage: parsed per account, cached for 60 s, refetched with ?fresh; failure
       const a2 = r.json.accounts[0]
       assert.deepEqual([a2.fiveHour.used, a2.weekly.used, a2.stale, a2.note], [12.5, 40, true, 'Anthropic is rate-limiting usage checks'])
       assert.equal(a2.error, undefined, 'the bars stay; no error')
+      assert.equal(a2.loginExpired, undefined, 'a rate limit is not a dead login')
       const calledA = () => usageCalls().slice(before).filter((x) => x.account === 'A').length
       assert.equal(calledA(), 1)
       await t.get('/api/accounts/usage?fresh=1')

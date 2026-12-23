@@ -72,6 +72,7 @@ test('a check that finds another account (or none) rolls the swap back and resta
     const out = await t.account.switchTo({ to: 'B' }, t.agents, { auto: true, why: { reason: 'out' } })
     assert.equal(out.restored, true)
     assert.ok(out.reason.includes(`couldn't be confirmed (${reason})`), out.reason)
+    assert.equal(out.verified, false, 'structured, so auto-switch skips this target and tries the next one')
     assert.equal(t.live(), 'A', 'the previous login is back')
     assert.deepEqual(t.calls, [])
     const e = t.log().at(-1)

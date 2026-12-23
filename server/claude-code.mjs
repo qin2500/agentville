@@ -140,6 +140,7 @@ async function tailFacts(file, stamp, main = true) {
       facts.terminated = true
       facts.apiErrorAt = Date.parse(r.timestamp) || 0
       facts.limit = apiLimitOf(r)
+      if (isAuthFailure(firstText(r.message?.content))) facts.authErrorAt = facts.apiErrorAt
       break
     }
     if (r.type === 'user') {
@@ -396,6 +397,14 @@ export function usageLimitReason(detail) {
  */
 export const HARNESS_LIMIT = /^You['\u2019]ve hit your (?:[\w-]+ ){0,4}limit\b/
 export const isHarnessLimit = (detail) => typeof detail === 'string' && HARNESS_LIMIT.test(detail.trim())
+/**
+ * The harness saying the login itself is dead, in a scheduler `detail` or a failed request's text: "Failed to
+ * authenticate: this login reached its time limit and cannot be renewed" (TUI: "Login reached its time limit ·
+ * Please run /login"). Anchored at the start (after an optional "API Error: 401"), like HARNESS_LIMIT, so text an
+ * agent wrote that mentions it never counts. Only a test: the text is never kept beyond 120 characters.
+ */
+export const AUTH_FAILURE = /^(?:API Error:?\s*(?:\d{3}\b)?\s*)?(?:Failed to authenticate\b|(?:this |your )?login reached its time limit\b)/i
+export const isAuthFailure = (detail) => typeof detail === 'string' && AUTH_FAILURE.test(detail.trim())
 
 /** Still mid-turn (registry `busy`): Claude Code is retrying the failed request on its own. */
 const retrying = (reg, reason) => (reg.running ? `Retrying — ${reason}` : reason)
@@ -696,6 +705,10 @@ export async function scan(now = Date.now()) {
       // detail, with a fresh time, until that turn ends (after a restart or a "continue" on another login).
       limitStopAt: isHarnessLimit(j.detail) && j.tempo !== 'active' ? updatedAt : 0,
       limitDetail: isHarnessLimit(j.detail) && j.tempo !== 'active' ? j.detail.trim().slice(0, 120) : '',
+      // Server-private (not in the API): when the job last stopped because its login was refused (0 = none), from the
+      // scheduler record, else the failed request at the end of its transcript. Auto-switch reads it as evidence that
+      // the account's login expired (autoswitch.mjs); a turn running now is not stopped.
+      authStopAt: j.tempo === 'active' || reg.running ? 0 : isAuthFailure(j.detail) ? updatedAt : f?.authErrorAt || 0,
       // Server-private (not in the API): when the live process started (0 = unknown or not live).
       liveSince: liveEntry?.startedAt || 0,
       // Server-private (not in the API): where a fleet message would go and where its receipt shows.

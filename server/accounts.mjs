@@ -44,6 +44,12 @@ const EXPIRY_MARGIN_MS = 60_000
 const fail = (status, message) => Object.assign(new Error(message), { status })
 /** An error whose message is a fixed string, safe to show (never the server's reply). */
 const fixed = (message) => Object.assign(new Error(message), { fixed: message })
+/**
+ * `{ loginExpired: true }` for a reading whose error is Anthropic refusing the login itself (401/403 on a call, a
+ * refused refresh, no refresh token): it can't be used until someone signs in again (autoswitch.mjs). Any other
+ * error (rate limit, network, 5xx, an access token Claude Code has yet to refresh) gives `{}`: it may pass.
+ */
+export const loginExpiredOf = (e) => (e?.rejected ? { loginExpired: true } : {})
 const testing = () => process.env.AGENTVILLE_TEST === '1' || process.env.NODE_ENV === 'test'
 const apiBase = () => (process.env.AGENTVILLE_ANTHROPIC_API || 'https://api.anthropic.com').replace(/\/+$/, '')
 const tokenUrl = () => process.env.AGENTVILLE_OAUTH_TOKEN_URL || 'https://platform.claude.com/v1/oauth/token'
@@ -669,7 +675,7 @@ export function createAccounts({ dataDir, claudeHome, exclusive, poolState, onRe
   /** Refresh a saved, inactive account's tokens and save the rotated ones. Never the live one. */
   async function refreshSlot(id) {
     const o = oauthOf(await readSlot(id))
-    if (!o?.refreshToken) throw fixed('Login expired — sign in again')
+    if (!o?.refreshToken) throw Object.assign(fixed('Login expired — sign in again'), { rejected: true })
     const r = await call(tokenUrl(), { tokenCall: true, fetchImpl, body: { grant_type: 'refresh_token', refresh_token: o.refreshToken, client_id: CLIENT_ID, scope: (o.scopes || []).join(' ') } })
     if (typeof r?.access_token !== 'string') throw fixed('Unexpected response from Anthropic')
     o.accessToken = r.access_token
@@ -719,6 +725,7 @@ export function createAccounts({ dataDir, claudeHome, exclusive, poolState, onRe
         if (o && !(o.expiresAt > soon)) stale.push(a.id)
       }
       const refreshErr = new Map()
+      const refreshDead = new Set() // the refresh was refused (401/403/400): the login can't be renewed (loginExpired)
       if (stale.length) {
         if (!liveKnown) for (const id of stale) refreshErr.set(id, "Can't refresh until the current login is recognised — try again shortly")
         else {
@@ -733,7 +740,7 @@ export function createAccounts({ dataDir, claudeHome, exclusive, poolState, onRe
               for (const id of stale) {
                 if (id === liveId) continue
                 if (!refreshing.has(id)) refreshing.set(id, refreshSlot(id).finally(() => refreshing.delete(id)))
-                await refreshing.get(id).catch((e) => refreshErr.set(id, e.fixed || "Couldn't refresh the login"))
+                await refreshing.get(id).catch((e) => { refreshErr.set(id, e.fixed || "Couldn't refresh the login"); if (e.rejected) refreshDead.add(id) })
               }
             })
           } catch (e) { for (const id of stale) refreshErr.set(id, e.status === 409 ? 'Busy switching — try again in a moment' : e.fixed || "Can't refresh right now — try again shortly") }
@@ -743,7 +750,7 @@ export function createAccounts({ dataDir, claudeHome, exclusive, poolState, onRe
       await Promise.all(due.map(async (a) => {
         let value
         try {
-          if (refreshErr.has(a.id)) throw fixed(refreshErr.get(a.id))
+          if (refreshErr.has(a.id)) throw Object.assign(fixed(refreshErr.get(a.id)), { rejected: refreshDead.has(a.id) })
           const o = oauthOf(a.id === liveId ? liveText : await readSlot(a.id))
           if (!o?.accessToken) throw fixed('Saved login is missing — add the account again')
           if (a.id === liveId && !(o.expiresAt > Date.now())) throw fixed('Token expired — Claude Code refreshes it on its next request')
@@ -754,7 +761,7 @@ export function createAccounts({ dataDir, claudeHome, exclusive, poolState, onRe
             try { if (learnOrg(everyone, a, await profile(o.accessToken, fetchImpl))) learned = true } catch { orgTried.delete(a.id) }
           }
           value = { id: a.id, ...(await usageReading(a.id, o.accessToken, a.id === liveId)) }
-        } catch (e) { value = { id: a.id, fiveHour: null, weekly: null, error: e.fixed || "Couldn't check usage" } }
+        } catch (e) { value = { id: a.id, fiveHour: null, weekly: null, error: e.fixed || "Couldn't check usage", ...loginExpiredOf(e) } }
         usageCache.set(a.id, { at: Date.now(), value })
       }))
       if (learned) await saveMeta(everyone)
@@ -817,7 +824,7 @@ export function createAccounts({ dataDir, claudeHome, exclusive, poolState, onRe
       if (!(o.expiresAt > Date.now())) throw fixed('Token expired — Claude Code refreshes it on its next request')
       // The sampler's reading is the fresh one; it also fills the cache the menu reads from.
       value = { id, ...(await usageReading(id || 'live', o.accessToken, true)) }
-    } catch (e) { value = { id, fiveHour: null, weekly: null, error: e.fixed || "Couldn't check usage" } }
+    } catch (e) { value = { id, fiveHour: null, weekly: null, error: e.fixed || "Couldn't check usage", ...loginExpiredOf(e) } }
     if (saved) usageCache.set(id, { at: Date.now(), value })
     return { ...value, saved, orgKind }
   }
