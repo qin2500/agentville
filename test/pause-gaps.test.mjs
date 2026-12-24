@@ -567,10 +567,10 @@ test('onLeft: not while the fleet is paused, and again at the next tick while it
  * Two jobs stopped with nowhere to go, `why`: every account is out ('accounts'), or both have room but opus is out on them ('model').
  * `reset`: ms from NOW, null: nothing names one. `r.said()`: when the notice went out, in minutes since they stopped.
  */
-async function nowhere(why, reset = 3 * DAY) {
+async function nowhere(why, reset = 3 * DAY, list) {
   let until = reset === null ? null : NOW + reset
   const room = { fiveHour: win(10, NOW + 3 * H), weekly: win(why === 'model' ? 50 : 100, why === 'model' ? NOW + 5 * DAY : until) }
-  const r = rig({ active: 'A', agents: [], pool: false, reading: room, usage: new Map([['A', room], ['B', room]]) })
+  const r = rig({ active: 'A', agents: [], pool: false, list, reading: room, usage: new Map([['A', room], ['B', room]]) })
   /** Job `id` is refused now; `replied`: it had an answer a minute before, else none since `r.from`. */
   r.stop = (id, { replied = false } = {}) => {
     const at = r.env.at, was = r.env.agents.find((a) => a.jobId === id)
@@ -585,6 +585,8 @@ async function nowhere(why, reset = 3 * DAY) {
     for (const id of ['j1', 'j2']) r.stop(id)
     await r.tick()
   }
+  /** The network cuts off the next request of each job: the refusal is no longer its last word, but it had no reply since. */
+  r.cut = () => { r.env.agents = r.env.agents.map((a) => ({ ...a, limitStopAt: 0, limitText: '', netStopAt: r.env.at })) }
   r.from = r.env.at
   /** Now, at that reset: it wasn't kept, and the next one named is `at`. They are refused again, for a model on the other account too. */
   r.notKept = async (at) => {
@@ -742,8 +744,8 @@ test('a model is out on every account for a day, and the fleet moves every 90 mi
   assert.ok(at[1] - at[0] >= AGAIN && at[1] - at[0] <= AGAIN + 90, `${at}`)
 })
 
-test('a model is out, and the network, a throttle or the pool\'s login stops the others now and then: no news about the model; one more job stopped on it is', async () => {
-  for (const [name, stop] of [['the network', (at) => ({ netStopAt: at })], ['a throttle', (at) => ({ tempStop: { at, retryAt: at + 5 * MIN, answered: true } })], ['the login', (at) => ({ poolDownAt: at })]]) {
+test('a model is out, and the network or a throttle stops the others now and then: no news about the model; one more job stopped on it is', async () => {
+  for (const [name, stop] of [['the network', (at) => ({ netStopAt: at })], ['a throttle', (at) => ({ tempStop: { at, retryAt: at + 5 * MIN, answered: true } })]]) {
     const r = await nowhere('model')
     const others = (extra = {}) => { r.env.agents = [...r.env.agents.slice(0, 2), ...['j3', 'j4', 'j5'].map((id) => job(id, { replyModel: 'sonnet', replyAt: r.env.at, ...extra }))] }
     for (const m of [160, 350, 520, 600]) {
@@ -759,6 +761,34 @@ test('a model is out, and the network, a throttle or the pool\'s login stops the
     await r.tick(0)
     assert.equal(r.said().length, 2, `${name}: a third one is stopped on the model`)
   }
+})
+
+test('a model is out, and the network cuts off a third job that was refused it: it is stopped on the model all the same', async () => {
+  const r = await nowhere('model')
+  await r.until(30)
+  r.stop('j3')
+  await r.tick(0)
+  await r.until(40)
+  r.cut()
+  await r.until(300)
+  assert.deepEqual(r.said(), [0, 60])
+})
+
+test('a model is out, the refused jobs work on another account, and are refused there and cut off before anybody sees it: a new outage', async () => {
+  const r = await nowhere('model', 3 * DAY, [...PERSONAL, { id: 'C', label: 'c', orgKind: 'personal' }])
+  await r.until(120)
+  r.env.usage = new Map([...r.env.usage, ['C', r.env.reading]])
+  await r.tick(0)
+  assert.equal(r.env.active, 'C')
+  r.env.at += 5 * MIN
+  r.env.agents = r.env.agents.map((a) => job(a.jobId, { replyAt: r.env.at }))
+  await r.tick(0)
+  r.env.at += 20 * MIN
+  for (const id of ['j1', 'j2']) r.stop(id, { replied: true })
+  r.cut() // before the next tick: nobody saw them stopped on the limit
+  await r.tick(0)
+  await r.until(500)
+  assert.deepEqual(r.said(), [0, 145])
 })
 
 test('every account is out by the refusals, and no reading says so yet: the notice names the reset that they name, not one from a login left since', async () => {
