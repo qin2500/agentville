@@ -583,7 +583,7 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
   const withPrivate = (a) => {
     const f = privateFacts.get(a.id) || {}
     return { ...a, limitStopAt: limitStops.get(a.id)?.at || 0, limitText: limitStops.get(a.id)?.text || '', authStopAt: authStops.get(a.id) || 0,
-      ...(f.limitStop && !a.limitStop && { limitStop: f.limitStop }), ...(f.handoffId && { handoffId: f.handoffId }),
+      ...(f.limitStop && !a.limitStop && { limitStop: f.limitStop }), ...(f.restartCut && { restartCut: f.restartCut }), ...(f.cutOff && { cutOff: f.cutOff }), ...(f.handoffId && { handoffId: f.handoffId }),
       ...f.evidence, ...(f.runId && { runId: f.runId }), ...(f.sessionId && { sessionId: f.sessionId }), ...(f.transcriptFile && { transcriptFile: f.transcriptFile }), ...(f.liveSince && { liveSince: f.liveSince }), ...(f.mayWait && { mayWait: f.mayWait }), ...(f.ended && { ended: true }), ...(f.stoppedAt && { stoppedAt: f.stoppedAt }), ...(f.personAt && { personAt: f.personAt }) }
   }
   // ---- the browser panel: agents' own browsers (agent-browsers.mjs), their live view (browser-relay.mjs), and URLs agents open (browser-open.mjs) ----
@@ -721,6 +721,10 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
   const subLimit = createSubLimitNudger({ dataDir, selfId: selfId(),
     agents: async ({ fresh } = {}) => { if (fresh) cached = null; return (await snapshot()).agents.filter((a) => !handoffs?.inFlight(a.id)).map(withPrivate) },
     loginFrom: async () => { const login = await sampler.login(); return (parent) => onLoginFrom(parent, login) },
+    restarts: async () => {
+      const done = loadActedStops({ dataDir, agents: lastAgents }).entries.filter((e) => e.action === 'respawn')
+      return (a) => (a?.jobId ? done.filter((e) => e.jobId === a.jobId).map((e) => e.actedAt) : [])
+    },
     canRequest: subLimitRoom,
     deliverTo: async (id, text) => {
       if (usagePause.holding() || sendingBlocked() || dryRun()) return false
@@ -857,7 +861,7 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
     forks = new Map(facts.filter((f) => f.fork).map((f) => [f.id, f.fork]))
     limitStops = new Map(facts.filter((f) => f.limitStopAt).map((f) => [f.id, { at: f.limitStopAt, text: f.limitDetail || '' }]))
     authStops = new Map(facts.filter((f) => f.authStopAt).map((f) => [f.id, f.authStopAt]))
-    privateFacts = new Map(facts.map((f) => [f.id, { limitStop: f.limitStop && f.limitStopAt ? f.limitStop : null, handoffId: f.handoffId || null,
+    privateFacts = new Map(facts.map((f) => [f.id, { limitStop: f.limitStop && f.limitStopAt ? f.limitStop : null, restartCut: f.restartCut || null, cutOff: f.cutOff || null, handoffId: f.handoffId || null,
       runId: f.runId || null, sessionId: f.sessionId || null, transcriptFile: f.transcriptFile || null, liveSince: f.liveSince || 0, mayWait: mayWait(f, now),
       // A background job without a process that wasn't replaced: Claude Code ends an idle one after an hour (usage-pause.mjs `isEnded`).
       ended: f.kind === 'job' && !f.live && !['replaced', 'superseded'].includes(f.lifecycle), stoppedAt: f.stoppedAt || 0,

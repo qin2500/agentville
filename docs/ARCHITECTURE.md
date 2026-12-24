@@ -115,6 +115,7 @@ Signals used:
 | `state.json` `sessionId` / `resumeSessionId` | `~/.claude/jobs/*/state.json` | which transcript a job is writing now (it moves on resume or compaction) |
 | The first record's `session_id`, or a first-record `uuid` shared with exactly one job | the head of each transcript | folds older continuations of a job into it |
 | `<project>/<sessionId>/subagents/agent-<id>.jsonl` + `.meta.json` (`teamName` ⇒ teammate) | next to the parent transcript | subagents and teammates, parented by folder |
+| `<project>/<sessionId>/subagents/workflows/<run>/journal.jsonl` | next to the parent transcript | which agents of a workflow run gave no result (only their transcripts are read). Not listed: `sub-limit.mjs` names a run that was cut off to its main agent |
 | `fan[]` entries of kind `agent` | job `state.json` | only "this job runs agents of its own" |
 | `thread_spawn_edges` | `~/.codex/state_<n>.sqlite` | Codex child threads |
 
