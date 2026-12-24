@@ -637,7 +637,7 @@ test('opus out everywhere: into the pool once more than half of the live agents 
   }
 })
 
-test('the fleet moves for a model once an hour at most, into the pool as well as off it; not held back off a pool that is out, nor for an account that has every model', async () => {
+test('a move for a model that only some agents need comes once an hour at most, between accounts as well as off the pool; not held back off a pool that is out, nor for an account that has every model', async () => {
   const roomy = (id) => [id, u(w(0, 30 * H), w(60, 6 * DAY))], started = { liveSince: NOW + MIN, replyAt: NOW + 2 * MIN }
   const into = async (extra) => {
     const r = opusOutEverywhere([opusOut('j1', NOW - MIN), job('j2'), sonnet('s1')], extra)
@@ -655,8 +655,7 @@ test('the fleet moves for a model once an hour at most, into the pool as well as
     assert.equal(await r.tick(29 * MIN), '', 'half of them could go on elsewhere')
     assert.equal(await r.tick(MIN), 'B')
     r.env.agents = [opusOut('j1', r.env.at + MIN), job('j2'), sonnet('s1')]
-    assert.equal(await r.tick(59 * MIN), '', 'opus is out there, and most use it again')
-    assert.equal(await r.tick(MIN), 'pool')
+    assert.equal(await r.tick(59 * MIN), 'pool', 'opus is out there, and most use it again')
   } finally { r.done() }
   r = await into()
   try {
@@ -665,9 +664,11 @@ test('the fleet moves for a model once an hour at most, into the pool as well as
     assert.equal(await r.tick(20 * MIN), '')
     r.list.push({ id: 'D', label: 'd', orgKind: 'personal' })
     assert.equal(await r.tick(MIN), 'D', 'it has opus and sonnet')
-    r.env.agents = [opusOut('j1', r.env.at + MIN), job('j2'), sonnet('s1')]
+    r.list.push({ id: 'E', label: 'e', orgKind: 'personal' })
+    r.env.usage = new Map([...r.env.usage, roomy('E')])
+    r.env.agents = [opusOut('j1', r.env.at + MIN), sonnet('s1')]
     assert.equal(await r.tick(38 * MIN), '')
-    assert.equal(await r.tick(MIN), 'pool', 'an hour after the first, as that one was not for a model')
+    assert.equal(await r.tick(MIN), 'E', 'an hour after the first, as that one was not for a model')
   } finally { r.done() }
   r = await into()
   try {
@@ -675,10 +676,29 @@ test('the fleet moves for a model once an hour at most, into the pool as well as
     assert.equal(await r.tick(10 * MIN), 'B', 'the pool is out')
     r.list.push({ id: 'D', label: 'd', orgKind: 'personal' })
     r.env.usage = new Map([...r.env.usage, roomy('D')])
-    r.env.agents = [opusOut('j1', r.env.at + MIN), job('j2'), sonnet('s1')]
+    r.env.agents = [opusOut('j1', r.env.at + MIN), sonnet('s1')]
     assert.equal(await r.tick(49 * MIN), '')
     assert.equal(await r.tick(MIN), 'D', 'nor was this one')
   } finally { r.done() }
+})
+
+const LATER = u(w(10, 3 * H), w(50, 6 * DAY)) // room too, but its week ends after ROOMY's
+test('every agent on opus, moved for it to an account that turns out to lack it too: on to the next with room at once, else the user is told', async () => {
+  for (const [name, others, extra, next] of [
+    ['a third account has room', [job('j2')], { usage: [['A', ROOMY], ['B', ROOMY], ['D', LATER]] }, 'D'],
+    ['only the pool has', [job('j2')], { poolAvailable: true }, 'pool'],
+    ['nothing has', [job('j2')], {}, ''],
+    ['half of them use sonnet', [sonnet('s1')], { usage: [['A', ROOMY], ['B', ROOMY], ['D', LATER]] }, null]]) {
+    const notices = [], { usage = [['A', ROOMY], ['B', ROOMY], ['L', LOW_OUT]], ...rest } = extra
+    const r = onAccount([opusOut('j1', NOW - MIN), ...others], usage, { list: [...LIST, { id: 'D', label: 'd', orgKind: 'personal' }], ...rest, sampler: { notice: async (ids, n) => { notices.push(n.title); return ids } } })
+    try {
+      assert.equal(await r.tick(), 'B', name)
+      r.env.agents = [opusOut('j1', NOW + 2 * MIN), ...others.map((a) => (a.replyModel === 'sonnet' ? { ...a, replyAt: NOW + 2 * MIN } : opusOut('j2', NOW + 2 * MIN)))]
+      assert.equal(await r.tick(12 * MIN), next || '', name) // a refusal just after a switch is not trusted for 10 min
+      assert.deepEqual(notices, next === '' ? ['Agents stopped'] : [], name)
+      if (next === null) assert.deepEqual([await r.tick(47 * MIN), await r.tick(MIN)], ['', 'D'], `${name}: an hour after the first`)
+    } finally { r.done() }
+  }
 })
 
 test('stopped on a model\'s limit with nowhere to go: the user is told once an hour, and nobody is paused', async () => {

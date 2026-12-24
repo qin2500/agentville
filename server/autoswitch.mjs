@@ -64,8 +64,9 @@
  * `state.modelOut` remembers on which account which model is out. An account counts as out when more than half of the live
  * agents (sub-agents aside) use a model that is out there: it is left (for the pool too), and never a target. With half of them
  * or fewer a model's limit neither leads to the pool, a company seat or a free reset, nor keeps the fleet on the pool: it only
- * moves the agents to another personal account that has the model. The fleet moves for a model at most once in MODEL_HOP_MS, off
- * an account as well as off a pool that works to an account that lacks one, or one agent more or less could send it to and fro.
+ * moves the agents to another personal account that has the model. Such a move, and one off a pool that works to an account that
+ * lacks a model, comes at most once in MODEL_HOP_MS, or one agent more or less could send the fleet to and fro. One that most of
+ * them need never waits for that.
  * Of the accounts the user's settings treat alike one with all the models comes first (`lacks`), and an optional move
  * (rebalance) is made to no other. A model's limit never pauses the fleet: each agent goes on at its own reset
  * (limit-resume.mjs), and with nowhere to go the user is told (`state.halted`, STUCK_NOTICE).
@@ -1226,7 +1227,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
       if ((staleStops.length || staleAuth.length) && at - since >= CRED_CACHE_MS) await staleLogin([...staleStops, ...staleAuth], since, at, u.id)
       limitAgents = limitAgents.filter((a) => refusedFor(a))
     }
-    // A model-specific limit ("hit your Opus limit") is not the account running out: hop at most once an hour for it.
+    // A model-specific limit ("hit your Opus limit") is not the account running out: hop at most once an hour for it, unless most agents need it.
     const models = [...new Set(limitAgents.map(refusedFor))].sort()
     const model = models.length && models.every(Boolean) ? models.join(', ') : ''
     // `most`: more than half of the agents can't go on here, so this account is out (not on refusals that may be the login before's).
@@ -1234,7 +1235,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     const unsure = (a) => at - since <= STALE_LOGIN_MS && maybeBefore(a, login) && !(state.stale?.for === since && a.id in state.stale.nudged)
     const most = Boolean(model) && !byReading && mostOut(u.id, u, up, at, models.filter((m) => limitAgents.filter((a) => refusedFor(a) === m).every(unsure)))
     const forModel = Boolean(model) && !byReading && !most && !seat.company // only a model's limit, and most agents can go on here
-    if (model && hopped(at)) limitAgents = []
+    if (model && !most && hopped(at)) limitAgents = []
     const limitIds = limitAgents.map((a) => a.id)
     const base = { enabled: state.enabled, active: u.id, saved: forModel ? saved.filter((id) => !company.has(id)) : saved, activeUsage: eff, limitHit: limitIds.length > 0 || blind, loginExpired, busy: account.isBusy(), lastAutoAt: state.lastAutoAt, poolAvailable: online && !blind && !forModel && await poolOk(at), now: at,
       onWork: net.work, quarantine: new Set(list.filter((a) => a.quarantine).map((a) => a.id)), lowPriority: lowOf(list), reserves: reservesOf(list), company, activeCompany: seat.company, extraRose: rose, projectedMs, manual, retryAt: state.retryAt || 0 }

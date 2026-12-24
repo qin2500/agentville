@@ -280,16 +280,17 @@ scene('the week ends while Sonnet is out until later: the Sonnet job goes on at 
 })
 
 scene('off the pool, and on to a second account that is out of Sonnet too, while one Sonnet job still works on its old pool process: its replies send nobody on', {
-  models: { j1: 'sonnet', j3: 'sonnet', j4: 'sonnet' }, burn: 0.1, active: 'pool', pool: 'up', stopped: [],
+  models: { j1: 'sonnet', j3: 'sonnet' }, burn: 0.1, active: 'pool', pool: 'up', stopped: [],
   accounts: { A: acct({ five: 5, sonnetOut: NOW + 5 * H }), B: acct({ five: 70, sonnetOut: NOW + 6 * H }) } }, async (w) => {
   const [a] = w.agents
   a.held = true // busy, so its restart waits
   await until(w, 10 * MIN, () => w.switches.length === 2)
   assert.deepEqual(w.switches.map((s) => s.to), ['A', 'B'])
-  await w.run(50 * MIN) // the next move for one model comes an hour after this one
+  await w.run(50 * MIN) // the next move for a model that only half of them use comes an hour after this one
   assert.ok(a.env === 'pool' && a.replyAt > w.t - 3 * MIN && a.replyModel === 'sonnet')
-  assert.ok(w.agents.slice(2).every((x) => x.limitStopAt && x.refusedOn === 'B' && x.refusedReset === NOW + 6 * H))
-  assert.deepEqual(told(w), [0, 0, 1, 1])
+  const j3 = w.agents[2]
+  assert.ok(j3.limitStopAt && j3.refusedOn === 'B' && j3.refusedReset === NOW + 6 * H)
+  assert.deepEqual(told(w), [0, 0, 1, 0])
   assert.deepEqual(w.tooEarly(), [])
   assert.equal(w.switches.length, 2)
 })

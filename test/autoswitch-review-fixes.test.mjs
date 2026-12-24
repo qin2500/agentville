@@ -168,22 +168,24 @@ test('limitModel names the model, not plain windows', () => {
   assert.equal(limitModel('hello'), '')
 })
 
-test('model-specific limits hop at most once an hour and record the model; plain limits are never held back', async () => {
+test('model-specific limits of some of the agents hop at most once an hour and record the model; plain limits, and one that most have hit, are never held back', async () => {
   const OPUS = "You've hit your Opus weekly limit"
-  const r = rig({ log: [AUTO(NOW - 3 * H)] })
+  const r = rig({ log: [AUTO(NOW - 3 * H)] }), other = { ...job('j2', 0, ''), bucket: 'building', replyAt: NOW - MIN, replyModel: 'sonnet' }
   try {
-    r.env.agents = [job('j1', NOW - MIN, OPUS)]
+    r.env.agents = [job('j1', NOW - MIN, OPUS), other]
     assert.equal((await r.tick()).why, 'limit')
     assert.equal(r.calls[0].opts.why.model, 'opus')
     r.env.active = 'A'; r.advance(COOLDOWN_MS + MIN) // back on A; a new Opus stop within the hour does not hop again
-    r.env.agents = [job('j1', r.now() - MIN, OPUS)]
+    r.env.agents = [job('j1', r.now() - MIN, OPUS), other]
     assert.equal((await r.tick()).why, 'not out')
     r.advance(MODEL_HOP_MS)
-    r.env.agents = [job('j1', r.now() - MIN, OPUS)]
+    r.env.agents = [job('j1', r.now() - MIN, OPUS), other]
     assert.equal((await r.tick()).why, 'limit')
   } finally { r.done() }
   const p = rig({ log: [AUTO(NOW - 3 * H)], state: { enabled: true, lastModelHopAt: NOW - MIN } })
   try { p.env.agents = [job('j1', NOW - MIN)]; assert.equal((await p.tick()).why, 'limit') } finally { p.done() }
+  const m = rig({ log: [AUTO(NOW - 3 * H)], state: { enabled: true, lastModelHopAt: NOW - MIN } })
+  try { m.env.agents = [job('j1', NOW - MIN, OPUS)]; assert.equal((await m.tick()).why, 'limit') } finally { m.done() }
 })
 
 test('decide reports the reset time it is waiting for (when a provider tunes a wait on)', () => {
