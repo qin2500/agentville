@@ -422,7 +422,7 @@ test('the pool cannot sign in to its own accounts: out like one that refuses eve
   } finally { r.done() }
 })
 
-test('every agent refused, some by the pool\'s own login and some for a quota: out at once, left for little room, and not entered again soon', async () => {
+test('every agent refused, some by the pool\'s own login and some for a quota: out at once, left for little room, and entered again 45 min later', async () => {
   const r = onThePool([job('j1', { bucket: 'stalled', replyAt: NOW - H, poolDownAt: NOW - MIN }), refused('j2', NOW - 2 * MIN, NOW + 20 * MIN)])
   try {
     assert.deepEqual(await r.tick(), [true, true])
@@ -430,11 +430,31 @@ test('every agent refused, some by the pool\'s own login and some for a quota: o
     await r.tick(MIN)
     assert.deepEqual(r.calls.map((c) => c.body.to), ['B'])
     Object.assign(r.env, { reading: OUT, usage: ALL_OUT, agents: [job('j1')] })
-    await r.tick(POOL_STOP_MS - 3 * MIN)
+    await r.tick(PROBE_EVERY_MS - 3 * MIN)
     assert.equal(r.calls.length, 1)
     await r.tick(MIN)
-    assert.deepEqual(r.calls.map((c) => c.body.to), ['B', 'pool'])
+    assert.deepEqual(r.calls.map((c) => c.body.to), ['B', 'pool'], 'it may have been fixed')
   } finally { r.done() }
+})
+
+test('back on a pool that could not sign in: no second notice until somebody got another answer there', async () => {
+  for (const [name, answer, notices] of [['still the same', (a, at) => { a.poolDownAt = at }, 1], ['a reply, then the same again', (a, at) => { a.replyAt = at }, 2],
+    ['a used-up quota, then the same again', (a, at) => Object.assign(a, refused('j1', at, at + H)), 2]]) {
+    const r = onThePool([job('j1', { bucket: 'stalled', replyAt: NOW - H, poolDownAt: NOW - MIN })])
+    try {
+      await r.tick()
+      const S = r.env.at += H // off it and on it again meanwhile
+      r.env.changeAt = S
+      fs.appendFileSync(path.join(r.dataDir, 'account-log.jsonl'), [{ at: S - 30 * MIN, to: 'personal' }, { at: S, from: 'personal', to: 'pool' }].map((e) => JSON.stringify({ action: 'switch', auto: true, restart: { jobs: ['j1'], profile: true }, ...e }) + '\n').join(''))
+      r.env.agents = [job('j1', { bucket: 'building', liveSince: S + MIN, replyAt: NOW - H })]
+      await r.tick(2 * MIN)
+      answer(r.env.agents[0], S + 3 * MIN)
+      await r.tick(2 * MIN)
+      r.env.agents = [job('j1', { bucket: 'stalled', liveSince: S + MIN, replyAt: r.env.agents[0].replyAt, poolDownAt: S + 5 * MIN })]
+      await r.tick(2 * MIN)
+      assert.equal(r.notices.filter((n) => n.title === 'Pool needs its administrator').length, notices, name)
+    } finally { r.done() }
+  }
 })
 
 test('a switch line from before the restarts were logged on their own cannot tell which jobs are on the pool: their stops count', async () => {

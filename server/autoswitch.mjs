@@ -75,7 +75,8 @@
  * pause message. A pool that can't sign in to its own accounts (`poolDownAt`) refuses every model, with no word of a reset:
  * the same rules hold, and the user is told once that its administrator has to act (POOL_DOWN_NOTICE). While the pool is out it
  * is left for any account that can run, one agent is asked when the reset has passed (every PROBE_EVERY_MS without one, and at
- * least that long after one that was refused again), and it is not entered again before that (POOL_STOP_MS without one).
+ * least that long after one that was refused again), and it is not entered again before that (without one POOL_STOP_MS, or
+ * PROBE_EVERY_MS when it was its own login).
  *
  * Quarantine accounts (network.mjs) can't be used on the work Wi-Fi; anywhere else they come
  * first. While a work network is marked, `enforce` checks every 10 s (cached usage only, so it
@@ -363,7 +364,10 @@ export const AUTO_POOL = true
 /** A login refusal this soon after a process start may be the respawn carrying the old one forward. */
 export const RESTART_SETTLE_MS = 60_000
 export const POOL_RETRY_MS = 30 * 60e3
-/** A pool that was out is not entered again this long (one 5-hour window) after its last refusal, when that named no reset. */
+/**
+ * A pool that was out is not entered again this long (one 5-hour window) after its last refusal, when that named no reset; one
+ * that couldn't sign in to its own accounts PROBE_EVERY_MS, as its administrator may have fixed it since.
+ */
 export const POOL_STOP_MS = 5 * 3600e3
 /** A refusal on the pool counts at once when every agent on it is stopped; else after this long, if none got a reply since. */
 export const POOL_DOUBT_MS = 5 * 60e3
@@ -1300,7 +1304,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
   async function poolOk(at) {
     if (provider !== 'claude' || typeof account.poolAvailable !== 'function') return false
     try { if (!(await account.poolAvailable())) return false } catch { return false }
-    if (state.poolOut && at < (state.poolOut.until || state.poolOut.at + POOL_STOP_MS)) return false
+    if (state.poolOut && at < (state.poolOut.until || state.poolOut.at + (state.poolDown ? PROBE_EVERY_MS : POOL_STOP_MS))) return false
     return !(state.poolFailAt && at - state.poolFailAt < POOL_RETRY_MS)
   }
 
@@ -1325,10 +1329,13 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     return out
   }
 
-  /** The pool can't sign in to its own accounts: one notice until somebody gets a reply on it again. Only its administrator can fix that. */
+  /**
+   * The pool can't sign in to its own accounts: one notice until somebody gets another answer there, a reply or a used-up quota
+   * (back on it after a while on an account, nobody has yet). Only its administrator can fix that.
+   */
   async function poolDown(up, login) {
     const stopped = up.some((a) => a.poolDownAt > Math.max(onLoginFrom(a, login), lastReplyOn(up, login)))
-    if (Boolean(state.poolDown) === stopped) return
+    if (Boolean(state.poolDown) === stopped || !(stopped || lastReplyOn(up, login) || up.some((a) => refusedAt(a) > onLoginFrom(a, login)))) return
     state.poolDown = stopped || undefined
     await save()
     if (stopped && notice) await raiseNotice(POOL_DOWN_NOTICE, [], await agents())
