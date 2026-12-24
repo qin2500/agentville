@@ -12,13 +12,12 @@ const OUT = u(100, 30)
 const ask = (usage, over = {}) => decide({ enabled: true, active: 'A', saved: ['A', ...Object.keys(usage)], activeUsage: OUT, usage: new Map(Object.entries(usage)), limitHit: false, busy: false, lastAutoAt: 0, poolAvailable: false, now: NOW, ...over })
 const SOON = { by: 11 * H }, LATER = { by: 13 * H }
 
-test('both have room: the one whose sign-in does not end within 12 hours, whatever else ranks first', () => {
+test('both have room: the one whose sign-in does not end within 12 hours, however well the other ranks', () => {
   assert.equal(ENDING_SOON_MS, 12 * H)
-  // B ranks first on every other count (its week resets soonest).
+  // B ranks first otherwise (its week resets soonest).
   assert.equal(ask({ B: u(5, 10, { ...LATER, weekIn: DAY }), C: u(5, 40) }).to, 'B')
   assert.equal(ask({ B: u(5, 10, { ...SOON, weekIn: DAY }), C: u(5, 40) }).to, 'C')
   assert.equal(ask({ B: u(5, 10, { by: -DAY, weekIn: DAY }), C: u(5, 40) }).to, 'C', 'also once it can end at any time')
-  assert.equal(ask({ B: u(5, 10, { ...SOON, weekIn: DAY }), C: u(5, 40) }, { quarantine: new Set(['B']) }).to, 'C')
 })
 
 test('never without an account because of it', () => {
@@ -50,6 +49,17 @@ test('only between accounts of the same priority: the date never makes a low-pri
   assert.equal(ask({ B: u(5, 85, SOON), C: u(5, 60) }, low('C')).to, 'C', 'as always once no regular one has real room')
   assert.equal(ask({ B: u(5, 10, { ...SOON, weekIn: 2 * DAY }), C: u(5, 40), D: u(5, 40, { weekIn: 4 * DAY }) }, low('D')).to, 'C', 'the regular one that lasts, not the low-priority one')
   assert.equal(ask({ B: u(5, 10, SOON), C: u(5, 40) }, low('B', 'C')).to, 'C', 'between two low-priority ones it counts')
+})
+
+test('only between accounts of the same kind: off the work Wi-Fi a quarantine account still comes first', () => {
+  const both = { B: u(5, 10, { ...SOON, weekIn: DAY }), C: u(5, 40) }, marked = (...ids) => ({ quarantine: new Set(ids) })
+  assert.equal(ask(both, marked('B')).to, 'B')
+  assert.equal(ask(both, { ...marked('B'), active: 'pool', activeUsage: null, saved: ['B', 'C'] }).to, 'B', 'off the pool')
+  assert.equal(ask(both, { ...marked('B'), company: new Set(['A']) }).to, 'B', 'off a company seat')
+  assert.equal(ask({ ...both, D: u(5, 60) }, marked('B', 'D')).to, 'D', 'between two quarantine ones it counts')
+  assert.equal(ask({ ...both, D: u(5, 60) }, { ...marked('D'), onWork: true }).to, 'C', "on the work Wi-Fi the others are alike: it can't be used there")
+  const seat = (by) => ({ ...u(5, 5, by), receivedAt: NOW, extraUsage: { enabled: false }, windows: [{ key: 'five_hour', used: 5 }, { key: 'weekly', used: 5 }] })
+  assert.equal(ask({ S: seat(SOON), T: seat(LATER) }, { ...marked('S'), company: new Set(['S', 'T']) }).to, 'S', 'company seats too')
 })
 
 test('off a low-priority account to a regular one, also when that one ends soon', () => {
@@ -100,8 +110,8 @@ test('random fleets: a date only swaps the pick for a like one that lasts, or ca
   let seed = 7
   const rnd = () => { seed = (seed + 0x6D2B79F5) | 0; let t = Math.imul(seed ^ (seed >>> 15), 1 | seed); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 2 ** 32 }
   const int = (a, b) => a + Math.floor(rnd() * (b - a + 1)), yes = (p) => rnd() < p
-  const seen = { same: 0, swapped: 0, tied: 0, stayed: 0 }
-  for (let i = 0; i < 40000; i++) {
+  const seen = { same: 0, swapped: 0, tied: 0, stayed: 0, network: 0 }
+  for (let i = 0; i < 80000; i++) {
     const ids = ['B', 'C', 'D', 'E'].slice(0, int(1, 4)), pick = (p) => new Set(['A', ...ids].filter(() => yes(p)))
     const used = (out = 0.1) => (yes(out) ? 100 : yes(0.4) ? [85, 97][int(0, 1)] : int(0, 100)) // the same few values: ties
     const reading = (out) => {
@@ -112,6 +122,8 @@ test('random fleets: a date only swaps the pick for a like one that lasts, or ca
     const usage = new Map(['A', ...ids].map((id) => [id, reading(id === 'A' ? 0.5 : 0.1)])), onPool = yes(0.15), company = pick(0.15), lowPriority = pick(0.3), quarantine = pick(0.2), onWork = yes(0.3)
     const args = { enabled: true, active: onPool ? 'pool' : 'A', saved: onPool ? ids : ['A', ...ids], activeUsage: onPool ? null : usage.get('A'), usage, limitHit: yes(0.2), loginExpired: !onPool && Boolean(usage.get('A').loginExpired),
       busy: false, lastAutoAt: 0, poolAvailable: yes(0.5), now: NOW, onWork, quarantine, lowPriority, company, prefer: yes(0.2), rebalance: yes(0.5) }
+    const network = !onPool && !company.has('A') && onWork === quarantine.has('A') && yes(0.5) // the 10 s network check: no active reading, so it can't see that the account is out
+    if (network) Object.assign(args, { activeUsage: null, limitHit: false, loginExpired: false, poolAvailable: false, activeCompany: false, prefer: true, rebalance: false })
     const bare = ({ signInBy: _, ...x }) => x
     const without = decide({ ...args, usage: new Map([...usage].map(([id, x]) => [id, bare(x)])), activeUsage: args.activeUsage && bare(args.activeUsage) }), d = decide(args)
     const say = () => JSON.stringify({ d, without, args: { ...args, usage: [...usage], company: [...company], lowPriority: [...lowPriority], quarantine: [...quarantine] } })
@@ -119,45 +131,78 @@ test('random fleets: a date only swaps the pick for a like one that lasts, or ca
     if (d.action === without.action && d.to === without.to) { seen.same++; continue }
     assert.equal(without.action, 'switch', say())
     assert.ok(soon(without.to), say())
-    const like = (id) => company.has(id) === company.has(without.to) && (company.has(id) || lowPriority.has(id) === lowPriority.has(without.to)) // the mark doesn't count on a company seat
+    const like = (id) => company.has(id) === company.has(without.to) && (company.has(id) || lowPriority.has(id) === lowPriority.has(without.to)) // low priority doesn't count on a company seat
     if (d.action === 'switch') {
       seen.swapped++
       assert.ok(d.to !== 'pool' && like(d.to) && !soon(d.to), say())
+      assert.ok(onWork || quarantine.has(d.to) === quarantine.has(without.to), say())
       assert.equal(d.why, without.why, say())
       assert.equal(Boolean(d.fallback), Boolean(without.fallback), say())
       if (d.fallback && !company.has(d.to)) { seen.tied++; assert.equal(usage.get(d.to).weekly.used, usage.get(without.to).weekly.used, say()) }
     } else {
       seen.stayed++
       assert.ok(['prefer', 'rebalance'].includes(without.why) && !company.has('A') && like('A') && !soon('A'), say())
+      const mine = usage.get('A'), dead = Boolean(mine.loginExpired)
+      if (!network || !(dead || mine.fiveHour.used >= 99 || mine.weekly.used >= 99)) continue
+      // Out or dead: the check once a minute reads the account and moves the fleet all the same.
+      seen.network++
+      const next = decide({ ...args, prefer: false, activeUsage: mine, loginExpired: dead })
+      assert.ok(next.action === 'switch' && ids.includes(next.to) && !company.has(next.to), JSON.stringify(next) + say())
+      if (!lowPriority.size) assert.equal(next.to, without.to, JSON.stringify(next) + say())
     }
   }
-  assert.ok(seen.same > 1000 && seen.swapped > 200 && seen.tied > 20 && seen.stayed > 20, JSON.stringify(seen))
+  assert.ok(seen.same > 1000 && seen.swapped > 200 && seen.tied > 20 && seen.stayed > 20 && seen.network > 20, JSON.stringify(seen))
 })
 
 test('auto-switch off: nothing', () => {
   assert.equal(ask({ B: u(5, 10), C: u(5, 10, SOON) }, { enabled: false }).why, 'off')
 })
 
-test('the sampler switches to the account that lasts, and to the other once that one is out', async () => {
+/** The sampler on account A, off a marked work Wi-Fi, with a fake account and clock. `usage`: every account's reading, changed as the test goes. */
+async function sampler(usage, quarantine, run) {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agv-sign-in-switch-'))
-  const calls = [], usage = { B: u(5, 10, { ...SOON, weekIn: DAY }), C: u(5, 40) }
+  const calls = [], ids = Object.keys(usage)
   let active = 'A', clock = NOW
   const account = {
     profile: async () => 'acct', lastChangeAt: async () => NOW - 3 * H, isBusy: () => false, poolAvailable: () => true,
     async switchTo({ to }) { calls.push(to); active = to; return { restored: false, results: [] } },
     accounts: {
-      activeUsage: async () => ({ id: active, saved: true, ...OUT }),
-      load: async () => ['A', 'B', 'C'].map((id) => ({ id, label: id, orgKind: 'personal' })),
+      activeUsage: async () => ({ id: active, saved: true, ...usage[active] }),
+      load: async () => ids.map((id) => ({ id, label: id, orgKind: 'personal', quarantine: quarantine.includes(id) })),
       list: async () => ({ active }),
-      usage: async () => ({ accounts: Object.entries(usage).map(([id, x]) => ({ id, ...x })) }),
+      usage: async () => ({ accounts: ids.map((id) => ({ id, ...usage[id] })) }),
     },
   }
-  const sampler = createSampler({ dataDir, account, network: null, agents: async () => [], now: () => clock, sleep: async (ms) => { clock += ms } })
-  try {
-    await sampler.tick()
+  const network = { status: async () => ({ work: ['office'], current: { id: 'home', work: false } }) }
+  const s = createSampler({ dataDir, account, network, agents: async () => [], now: () => clock, sleep: async (ms) => { clock += ms } })
+  try { await run({ s, calls, later: (ms) => { clock += ms } }) } finally { fs.rmSync(dataDir, { recursive: true, force: true }) }
+}
+
+test('the sampler switches to the account that lasts, and to the other once that one is out', async () => {
+  const usage = { A: OUT, B: u(5, 10, { ...SOON, weekIn: DAY }), C: u(5, 40) }
+  await sampler(usage, [], async ({ s, calls, later }) => {
+    await s.tick()
     assert.deepEqual(calls, ['C'])
-    usage.C = OUT; clock += H
-    await sampler.tick()
+    usage.C = OUT; later(H)
+    await s.tick()
     assert.deepEqual(calls, ['C', 'B'], 'not the pool')
-  } finally { fs.rmSync(dataDir, { recursive: true, force: true }) }
+  })
+})
+
+test('the network check leaves an account that lasts alone; once it is out or dead, the check every minute moves to the same quarantine account', async () => {
+  const dead = { fiveHour: null, weekly: null, error: 'Login expired — sign in again', loginExpired: true }
+  for (const [name, gone] of Object.entries({ out: OUT, dead })) {
+    const usage = { A: u(20, 30), B: u(5, 10, { ...SOON, weekIn: DAY }), C: u(5, 40) }
+    await sampler(usage, ['B'], async ({ s, calls, later }) => {
+      assert.equal((await s.enforce()).why, "the quarantine account's sign-in ends soon", name)
+      await s.tick()
+      assert.deepEqual(calls, [], `${name}: A still has room`)
+      usage.A = gone; later(60e3)
+      assert.equal((await s.enforce()).action, 'none', name)
+      await s.tick()
+      assert.deepEqual(calls, ['B'], name)
+    })
+    usage.B = u(5, 10, { ...LATER, weekIn: DAY }); usage.A = u(20, 30)
+    await sampler(usage, ['B'], async ({ s, calls }) => { await s.enforce(); assert.deepEqual(calls, ['B'], `${name}: at once when its sign-in lasts`) })
+  }
 })

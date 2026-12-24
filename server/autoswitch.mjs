@@ -38,10 +38,12 @@
  * says "Login for <account> expired; switched to <other>. Sign in again to use it."
  *
  * A sign-in about to end (it can end within ENDING_SOON_MS: `signInBy` on the reading, login-ends.mjs): the account that
- * would be picked gives way to one of the same priority that also has room and whose sign-in lasts. In the last resort the
- * most room still comes first and the date only breaks a tie (an account with 3 % left would be out at once). An optional
- * move (rebalance, `prefer`) from a sign-in that lasts to one of the same priority that ends soon isn't made. It is never
- * a reason to stay on an account that is out, or to take the pool or a company seat instead.
+ * would be picked gives way to one that also has room and whose sign-in lasts. The user's own settings win: quarantine and
+ * low priority come before the date, which only chooses between accounts they treat alike. In the last resort the most room
+ * comes before it too, and the date only breaks a tie (an account with 3 % left would be out at once). An optional move
+ * (rebalance, `prefer`) from a sign-in that lasts to one of the same priority that ends soon isn't made: once the active
+ * account is out or dead, the check every minute makes it. The date is never a reason to stay on an account that is out,
+ * or to take the pool or a company seat instead.
  *
  * A limit stop counts only until the window it names is reset on the active account (limitOver): with every account out and
  * the fleet paused, nobody works, so nothing else would ever clear the old stop and the pause would never lift.
@@ -77,8 +79,6 @@
  *     one's weighted urgency (or, as before, whose week resets REBALANCE_LEAD_MS sooner). Coming back
  *     needs the reverse margin, so the two never trade places on a small change; the cooldown and the
  *     15-minute rebalance check apply as always. A hand-picked account is still never rebalanced away.
- *   - The mark comes before a sign-in about to end: a regular account that ends soon still beats a low-priority one that
- *     lasts, and an active low-priority account is still left for a regular one that ends soon.
  *   - The network ban (off a quarantine account on the work Wi-Fi) ignores priority: it's a rule.
  *   - Reserve: at least LOW_PRIORITY_KEEP % of both windows is always left on a low-priority account. Its readings go
  *     through `withReserve`, which counts the reserve as already used, so every rule here (out, fallback, draining,
@@ -461,13 +461,13 @@ export function decide({ enabled, active, saved, activeUsage, usage, limitHit, l
   const room = (id) => 100 - usage.get(id).weekly.used
   const endsSoon = (u) => u?.signInBy != null && u.signInBy - now <= ENDING_SOON_MS
   const ends = (id) => (endsSoon(usage.get(id)) ? 1 : 0)
-  const fbOrder = (a, b) => (company.has(a) ? ends(a) - ends(b) : 0) || rank(a) - rank(b) || room(b) - room(a) || at(a, 'weekly') - at(b, 'weekly') // between company seats one that lasts comes first
+  const fbOrder = (a, b) => rank(a) - rank(b) || (company.has(a) ? ends(a) - ends(b) : 0) || room(b) - room(a) || at(a, 'weekly') - at(b, 'weekly') // between company seats one that lasts comes first
   const samePriority = (a, b) => lowPriority.has(a) === lowPriority.has(b)
-  /** When the best of `ids` (by `by`) ends soon: only the ones like it that last, if any. In the last resort (fbOrder) those with as much room. */
+  /** When the best of `ids` (by `by`) ends soon: only the ones that last and that the user's settings treat alike, if any. In the last resort (fbOrder) those with as much room. */
   const lasting = (ids, by) => {
     const best = [...ids].sort(by)[0]
     if (!best || !ends(best)) return ids
-    const some = ids.filter((id) => !ends(id) && samePriority(id, best) && (by !== fbOrder || (rank(id) === rank(best) && room(id) === room(best))))
+    const some = ids.filter((id) => !ends(id) && samePriority(id, best) && rank(id) === rank(best) && (by !== fbOrder || room(id) === room(best)))
     return some.length ? some : ids
   }
   // Low priority: `weak` counts at LOW_PRIORITY_WEIGHT (not one that must be drained before its reset).
