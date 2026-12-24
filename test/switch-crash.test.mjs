@@ -966,3 +966,115 @@ test('a \'switching\' line without a process id, from the version before, is set
   w.line({})
   assert.equal(await w.settles(), true)
 })
+
+// ---- the next switch comes while a switch cut short is still open ----
+
+/** Dies before the line of a switch off the pool, which then stays open: `why` 'login' (it can't be told) or 'process' (the id is in use). J1 is restarted by hand since. */
+async function stillOpen(t, why, jobs = [J1, J2, J3]) {
+  const w = world(t, { jobs, flagged: jobs })
+  await w.dieDuring('B', atLine(w))
+  if (why === 'process') {
+    const other = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' })
+    await once(other, 'spawn')
+    t.after(() => other.kill())
+    w.write(...w.lines().map((e) => ({ ...e, pid: other.pid, startedAt: processStart(other.pid) ?? Date.now() })))
+  } else w.identify = () => { throw new Error('offline') }
+  w.t += 5 * MIN
+  w.jobs[J1].liveSince = w.t
+  w.t += 5 * MIN
+  assert.deepEqual([await w.account.lastChangeAt(), w.log()], [0, []], 'open')
+  w.identify = null // the login is known again, but not looked at before the next switch (UNSURE_MS)
+  return w
+}
+
+for (const why of ['login', 'process']) {
+  test(`the next account switch restarts the jobs an open switch left on the pool, but none restarted since (${why})`, async (t) => {
+    const w = await stillOpen(t, why)
+    await w.switchTo('A')
+    assert.deepEqual([switchLine(w).account, switchLine(w).restart, w.log().filter((e) => e.action === 'switch').length], ['A', { jobs: [J2, J3], profile: true }, 1])
+    await w.minutes(20)
+    assert.deepEqual([w.restarted(), models(w)], [[J2, J3], ['own', 'own', 'own']])
+    assert.deepEqual([J1, J2, J3].map((j) => w.account.restartDue(j)), [false, false, false])
+  })
+
+  test(`the next account switch is cut short too: its line carries those jobs, or they stay with the first one (${why})`, async (t) => {
+    const w = await stillOpen(t, why)
+    await w.dieDuring('A', atLine(w))
+    const S = w.lines().at(-1).at
+    assert.deepEqual([w.lines().at(-1).late, w.restarted()], [[J2, J3], []])
+    await w.minutes(20)
+    assert.deepEqual([switchLine(w).account, switchLine(w).at, switchLine(w).restart, w.restarted()], ['A', S, { jobs: [J2, J3], profile: true }, [J2, J3]])
+
+    const x = await stillOpen(t, 'login')
+    await x.dieDuring('A', (stop) => { x.onActivate = stop }) // before anything changed: B is still the login
+    await x.minutes(20)
+    assert.deepEqual(x.log().filter((e) => e.action === 'switch').map((e) => [e.account, e.restored, e.at === NOW]), [['A', true, false], ['B', false, true]])
+    assert.deepEqual([x.restarted(), await x.account.lastChangeAt()], [[J2, J3], NOW])
+  })
+}
+
+test('a switch that was refused or put back does not hide an open one from before it', async (t) => {
+  const w = await stillOpen(t, 'login')
+  w.onActivate = () => { throw Object.assign(new Error('expired'), { code: 'login_expired' }) }
+  await assert.rejects(w.switchTo('A'), /expired|login/)
+  w.onActivate = null
+  w.check = () => ({ ok: false, reason: 'signed in to a different account' })
+  assert.equal((await w.switchTo('A')).restored, true)
+  w.check = null
+  assert.deepEqual([w.restarted(), w.live], [[], 'B'])
+  w.start()
+  await w.minutes(20)
+  assert.deepEqual([switchLine(w).account, switchLine(w).cutShort, await w.account.lastChangeAt(), w.restarted()], ['B', true, NOW, [J2, J3]])
+})
+
+test('two switches in a row stay open: the third still restarts the jobs the first one left on the pool', async (t) => {
+  const w = await stillOpen(t, 'login')
+  await w.dieDuring('A', atLine(w))
+  w.identify = () => { throw new Error('offline') }
+  assert.deepEqual([await w.account.lastChangeAt(), w.log()], [0, []])
+  w.identify = null
+  await w.switchTo('B')
+  await w.minutes(20)
+  assert.deepEqual([switchLine(w).restart, w.restarted()], [{ jobs: [J2, J3], profile: true }, [J2, J3]])
+})
+
+test('an open switch between two accounts leaves the next one nothing to restart', async (t) => {
+  const w = world(t, { pool: false })
+  await w.dieDuring('B', atLine(w))
+  w.identify = () => { throw new Error('offline') }
+  assert.equal(await w.account.lastChangeAt(), 0)
+  w.identify = null
+  await w.switchTo('A')
+  await w.minutes(20)
+  assert.deepEqual([switchLine(w).restart, w.restarted()], [{ jobs: [] }, []])
+})
+
+test('a switch that did not go through is looked into once, also when the log can\'t be written', async (t) => {
+  const w = world(t)
+  await w.dieDuring('B', (stop) => { w.onActivate = stop })
+  let tries = 0
+  w.onLine = () => { tries++; throw new Error('disk full') }
+  assert.deepEqual([await w.account.lastChangeAt(), await w.account.lastChangeAt(), tries], [0, 0, 1])
+})
+
+test('an open switch whose settings had not changed leaves the next one nothing to restart', async (t) => {
+  const w = world(t, { flagged: [J1, J2] })
+  await w.switchTo('personal')
+  await w.pass(H)
+  w.respawns.length = 0
+  await w.dieDuring('pool', atFile(w, 'settings.json')) // still on the account
+  w.write(...w.lines().map((e, i, all) => (i === all.length - 1 ? { ...e, pid: process.ppid, startedAt: processStart(process.ppid) ?? Date.now() } : e)))
+  assert.equal(await w.account.lastChangeAt(), NOW + CHECK_MS)
+  await w.switchTo('B')
+  await w.minutes(20)
+  assert.deepEqual([switchLine(w).restart, w.restarted()], [{ jobs: [] }, []])
+})
+
+test('an Undo after an open switch needs no restarts: the jobs still run on what it puts back', async (t) => {
+  for (const why of ['login', 'process']) {
+    const w = await stillOpen(t, why)
+    await w.account.undo()
+    assert.deepEqual([w.settings().ANTHROPIC_AUTH_TOKEN, w.live, models(w), w.log().map((e) => e.action)], ['tok', 'A', ['pool', 'pool', 'pool'], ['undo']])
+    assert.deepEqual([await w.minutes(20), w.restarted()], [[], []])
+  }
+})

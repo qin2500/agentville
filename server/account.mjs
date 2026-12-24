@@ -601,12 +601,12 @@ export function createAccount({
   const changeOf = (e, told = new Set()) => (e?.action === 'undo' || (e?.action === 'switch' && !e.restored)
     ? { at: e.at, restart: Array.isArray(e.restart?.jobs) ? e.restart : null, done: new Set(), tries: new Map(), told } : null)
   /**
-   * That last change. A 'switching' line without a switch line after it is a switch that was cut short: settled first. While
+   * That last change. A 'switching' line without a switch line of its own is a switch that was cut short: settled first. While
    * that can't be done (`locked`: the caller is a switch itself, which holds `busy`) it is the change before, and not kept.
    */
   async function lastChange({ locked = false } = {}) {
     if (change) return change
-    const { found, cut } = await readLog()
+    const { found, cuts: [cut] } = await readLog()
     if (change || settling) return change || settling // a switch recorded, or another caller that got here first
     if (!cut) return (change = found)
     if ((busy && !locked) || permBusy() || isBlocked() || clock() - unsureAt < UNSURE_MS) return found
@@ -617,20 +617,27 @@ export function createAccount({
     }).finally(() => { settling = null })
     return settling
   }
-  /** -> `found`: the last change in the log; none at all: at 0, and nothing to restart. `cut`: a 'switching' line with no switch line since. */
+  /**
+   * -> `found`: the last change in the log; none at all: at 0, and nothing to restart. `cuts`: the 'switching' lines since then
+   * without a line of their own, newest first. A switch that was put back ends only its own: what was before it stands again.
+   */
   async function readLog() {
     const told = new Set()
-    let found = null, cut = null, ended = false
+    let found = null, ended = false
+    const cuts = []
     const log = await fsp.readFile(path.join(dataDir, 'account-log.jsonl'), 'utf8').catch(() => '')
     for (const line of log.trim().split('\n').reverse()) {
       let e
       try { e = JSON.parse(line) } catch { continue }
-      if (e?.action === 'switching' && !ended) cut ??= e
+      if (e?.action === 'switching') {
+        if (!ended && Array.isArray(e.line?.restart?.jobs)) cuts.push(e)
+        ended = false
+      }
       if (e?.action === 'switch') ended = true
       if ((found = changeOf(e, told))) break
       if (e?.action === 'restart' && Array.isArray(e.results)) for (const r of e.results) if (r?.detail === IN_TERMINAL) told.add(r.id)
     }
-    return { found: found || changeOf({ action: 'undo', at: 0 }), cut: Array.isArray(cut?.line?.restart?.jobs) ? cut : null }
+    return { found: found || changeOf({ action: 'undo', at: 0 }), cuts }
   }
 
   /**
@@ -648,7 +655,7 @@ export function createAccount({
       // one's that was given out again. One that can't be told from the writer counts as the writer (holderLive).
       if (cut.pid !== process.pid && await holderLive(cut)) { unsureAt = clock(); return before }
       const latest = await readLog() // it may have written its line just before it ended
-      if (latest.cut?.backup !== cut.backup) return latest.found
+      if (latest.cuts[0]?.backup !== cut.backup) return latest.found
       const profile = profileOf(await readSettings())
       let there = profile === to // the stored login alone may have changed: not in use on the pool
       // Off the pool the stash is written before the settings, and a rollback removes it before it puts them back.
@@ -660,12 +667,12 @@ export function createAccount({
       }
       const dir = path.join(backupRoot, path.basename(String(cut.backup)))
       if (!there) {
-        change = before
+        if (latest.cuts.length === 1) change = before // else the one under it is looked into next
         // Not the login: a rollback puts it back first, and the user may have signed in since.
         const skip = ['credential.json', 'oauth-account.json', ...(profile === from ? ['settings.json'] : [])]
         const back = await safeRestore(dir, { skip })
         await audit({ ...line, restart: undefined, restored: back.ok || profile === from, ...back.extra, reason: 'Agentville stopped in the middle of the switch', results: [] }).catch(unlogged)
-        return change
+        return change || before
       }
       const meta = await fsp.readFile(path.join(dir, 'meta.json'), 'utf8').then(JSON.parse).catch(() => ({ changed: [] }))
       const at = meta.touchedAt || cut.at, record = toucher(dir, meta, () => at)
@@ -1178,6 +1185,7 @@ export function createAccount({
     const logged = recording()
     try {
       const before = await lastChange({ locked: true }) // it may still have files to finish
+      const open = change ? [] : (await readLog()).cuts // switches cut short that can't be settled yet: the line below ends them
       const settings = await readSettings()
       const from = profileOf(settings)
       const toProfile = body.to === 'pool' ? 'pool' : 'personal'
@@ -1223,7 +1231,10 @@ export function createAccount({
       // restart on a profile change. Account -> account restarts only jobs with changed settings.
       const profileChange = toProfile !== from
       // A job that still waits for its restart from the change before (to or from the pool) needs it all the more.
-      const waits = (id) => before.restart?.profile && before.restart.jobs.includes(id) && !before.done.has(id) && (agents || []).some((a) => a?.jobId === id && a.liveSince > 0 && a.liveSince < before.at)
+      // So does one from before an open switch to the profile the settings name now.
+      const startedBefore = (id, at) => (agents || []).some((a) => a?.jobId === id && a.liveSince > 0 && a.liveSince < at)
+      const waits = (id) => (before.restart?.profile && before.restart.jobs.includes(id) && !before.done.has(id) && startedBefore(id, before.at))
+        || open.some(({ at, line: l }) => l.from !== l.to && l.to === from && l.restart.jobs.includes(id) && startedBefore(id, at))
       const late = jobs.map((j) => j.short).filter((id) => !profileChange && waits(id))
       // A profile change (to or from the pool) only reaches a job through a restart: such a job is never given up on.
       const how = { ...((profileChange || late.length > 0) && { profile: true }), ...(defer && { defer: true }) }
