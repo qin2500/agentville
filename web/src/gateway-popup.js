@@ -26,6 +26,7 @@ function installStyle() {
     #gw-popup pre { max-height: 200px; white-space: pre-wrap; overflow: auto; font-family: var(--mono); font-size: 12px; }
     #gw-popup textarea { resize: vertical; }
     #gw-popup small { color: var(--text-muted); font-variant-numeric: tabular-nums; }
+    #gw-popup .gw-hold:disabled { border-color: transparent; background: none; color: var(--text-muted); cursor: default; }
     #gw-popup .gw-to { color: var(--text-muted); }
     #gw-popup [role=alert] { color: var(--error); }
     #gw-popup .gw-verdict { padding: 6px 8px; border-radius: var(--radius); background: var(--surface-2); }
@@ -136,6 +137,7 @@ export function createGatewayPopup({ fetchFn = (...a) => fetch(...a), toast, ope
   function makeCard(item, incoming, id) {
     const el = document.createElement('article');
     const title = incoming ? `Message from ${item.from}` : `${item.agentName} wants to send ${destination(item)}`;
+    el.dataset.card = id;
     el.setAttribute('role', 'dialog');
     el.setAttribute('aria-label', title);
     el.innerHTML = `<strong>${esc(title)}</strong>${incoming ? `<div class="gw-verdict" data-call="${esc(item.decision || 'keep')}">${esc(verdictText(item))}${item.reason ? `<br><small>${esc(item.reason)}</small>` : ''}</div><span class="gw-to"></span>` : ''}<div>${esc(item.subject || '')}</div>
@@ -145,7 +147,7 @@ export function createGatewayPopup({ fetchFn = (...a) => fetch(...a), toast, ope
         <small class="gw-clock"></small>` : '<small class="gw-clock"></small>'}
       <div role="alert"></div>
       <div><button type="button" class="primary">${incoming ? 'Send to agent' : 'Approve and send'}</button>
-      ${incoming ? '<button type="button" class="ghost gw-keep" title="Keep it in the mailbox without sending it to an agent">Keep</button>' : '<button type="button" class="ghost gw-hold" title="Stop it sending by itself; it waits for you">Hold</button>'}
+      ${incoming ? '<button type="button" class="ghost gw-keep" title="Keep it in the mailbox without sending it to an agent">Keep</button>' : '<button type="button" class="ghost gw-hold" hidden title="Stop it sending by itself; it waits for you">Hold</button>'}
       <button type="button" class="ghost gw-reject">Reject</button></div>`;
     const select = el.querySelector('select'), note = el.querySelector('textarea');
     const send = el.querySelector('.primary'), reject = el.querySelector('.gw-reject'), keep = el.querySelector('.gw-keep');
@@ -154,8 +156,13 @@ export function createGatewayPopup({ fetchFn = (...a) => fetch(...a), toast, ope
     const hold = el.querySelector('.gw-hold');
     if (!incoming) {
       card.item = item;
-      card.tick = () => { clock.textContent = sendClock(card.item); if (hold) hold.hidden = !card.item.autoAt || card.item.held; };
-      if (hold) hold.onclick = async () => {
+      card.tick = () => {
+        clock.textContent = sendClock(card.item);
+        if (!card.item.held) hold.hidden = !card.item.autoAt;
+        // It stays, as a label: without it, Reject would move under the pointer.
+        else if (!hold.hidden) { hold.textContent = 'Held'; hold.disabled = true; }
+      };
+      hold.onclick = async () => {
         hold.disabled = true;
         try {
           const r = await fetchFn('/api/gateway/outbox/hold', { method: 'POST', headers: { 'content-type': 'application/json', 'X-Agentville-UI': '1' }, body: JSON.stringify({ id: item.id }) });

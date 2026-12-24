@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { test, expect } from './fixtures.mjs'
 import AxeBuilder from '@axe-core/playwright'
-import { clearStorage, HOME, IDS, SECRET, SHOTS, prepareHome, prepareBigHome, startServer, tmpDir, nextPort, clearOverrides, row, claudeId, openMenu, menuItem } from './helpers.mjs'
+import { clearStorage, HOME, IDS, SECRET, SHOTS, prepareHome, prepareBigHome, startServer, tmpDir, nextPort, clearOverrides, row, claudeId, openMenu, menuItem, clickActing } from './helpers.mjs'
 
 const isMobile = (testInfo) => testInfo.project.name === 'mobile'
 const tmp = tmpDir
@@ -34,7 +34,7 @@ test('overrides: rename, role and hide/undo from the UI persist across reload', 
   await menuItem(page, 'hide').click()
   await expect(page.locator('#toast')).toContainText('hidden')
   await expect(row(page, id)).toHaveCount(0)
-  await page.locator('#toast button', { hasText: 'Undo' }).click()
+  await clickActing(page.locator('#toast button', { hasText: 'Undo' }))
   await expect(row(page, id)).toHaveCount(1)
   await page.screenshot({ path: `${SHOTS}/${testInfo.project.name}-after-overrides.png` })
 })

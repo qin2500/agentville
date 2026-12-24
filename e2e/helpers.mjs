@@ -179,6 +179,12 @@ export async function openMenu(page, id) {
   return m
 }
 /** A menu action by its data-cm key (term, open, showvillage, copy, fork, stop, important, edit, hide, unhide). */
+/** Clicks a button that sends, restarts or stops something as a person would: not in the half second after it came up (meant-clicks.js). */
+export async function clickActing(button) {
+  await button.waitFor()
+  await button.page().waitForTimeout(600)
+  await button.click()
+}
 export const menuItem = (page, act) => page.locator(`#ctxmenu .cm-item[data-cm="${act}"]`)
 /** Where an agent's villager stands on screen (world px -> canvas CSS px), or null when it isn't drawn. */
 /**

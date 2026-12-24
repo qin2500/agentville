@@ -3,7 +3,7 @@
 import { test, expect } from './fixtures.mjs'
 import fs from 'node:fs'
 import path from 'node:path'
-import { SHOTS, nextPort, startServer, tmpDir } from './helpers.mjs'
+import { SHOTS, nextPort, startServer, tmpDir, clickActing } from './helpers.mjs'
 import { makeAccountHome } from '../test/fixtures/account-home.mjs'
 import { fakeAnthropic, UUID, TOKEN_MARK } from '../test/fixtures/fake-anthropic.mjs'
 
@@ -107,7 +107,7 @@ test('an account that runs out is switched automatically, with a banner and Undo
     await expect(page.locator('#pop-spend')).toContainText('a@example.com → c@example.com')
     await expect(page.locator('#pop-spend input[data-sp-auto]')).toBeChecked()
     await page.keyboard.press('Escape')
-    await toast.getByRole('button', { name: 'Undo' }).click()
+    await clickActing(toast.getByRole('button', { name: 'Undo' }))
     await expect(toast).toContainText('Account settings restored')
     await expect(page.locator('#btn-account')).toHaveText(/a@example\.com/, { timeout: 10000 })
     expect(fs.readFileSync(s.credFile, 'utf8')).toBe(creds.A)

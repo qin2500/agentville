@@ -2,6 +2,7 @@ import { BUCKETS, icon, esc, clock, h, reducedMotionQuery, isPrompt, hasNotice, 
 import { createPanel } from './panel.js';
 import { createVillage } from './village.js';
 import { guardDoubleClicks } from './double-click.js';
+import { guardClicks } from './meant-clicks.js';
 import { createFleet } from './fleet.js';
 import { createAccount } from './account.js';
 import { createUsagePause } from './usage-pause.js';
@@ -172,6 +173,7 @@ const ENGINE2 = engineActive(location.search, store);
 // parity: debug.dockdemo
 if (ENGINE2 && dockDemo()) Object.defineProperty(S, 'dock', { configurable: true, enumerable: true, get: () => demoDock(Date.now(), (S.agents || []).filter(a => a.bucket === 'resting' && !a.hidden)), set() {} });
 const village = (ENGINE2 ? (await import('./village-engine.js')).createEngine : createVillage)(guardDoubleClicks(app, $('cv')));
+guardClicks();
 const fleet = createFleet(app);
 const account = createAccount(app, panel);
 createUsagePause();

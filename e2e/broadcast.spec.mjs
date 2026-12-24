@@ -6,7 +6,7 @@ import net from 'node:net'
 import path from 'node:path'
 import { test, expect } from './fixtures.mjs'
 import AxeBuilder from '@axe-core/playwright'
-import { IDS, claudeId, prepareHome, startServer, tmpDir, nextPort } from './helpers.mjs'
+import { IDS, claudeId, prepareHome, startServer, tmpDir, nextPort, clickActing } from './helpers.mjs'
 
 const SHOTS = '/tmp/vshots'
 fs.mkdirSync(SHOTS, { recursive: true })
@@ -116,7 +116,7 @@ test('filter, preview, confirm the exact text and recipients, then per-agent res
   await expect(sheet.locator('#bc-recipients .bcrow')).toHaveCount(3)
   expect(frames.boss, 'nothing is sent before the confirm').toHaveLength(0)
   await shot(page, testInfo, 'confirm')
-  await sheet.locator('[data-bc="send"]').click()
+  await clickActing(sheet.locator('[data-bc="send"]'))
   await expect(sheet.locator(`#bc-results [data-bc-id="${claudeId('boss')}"] [data-bc-stat]`)).toHaveText('Delivered')
   await expect(sheet.locator(`#bc-results [data-bc-id="${claudeId('leadBlocked')}"] [data-bc-stat]`)).toHaveText('Delivered')
   await expect(sheet.locator(`#bc-results [data-bc-id="${claudeId('soloTurn')}"] [data-bc-stat]`)).toHaveText('Sent, waiting for receipt…')
@@ -144,7 +144,7 @@ test('unticked agents get nothing; a set that changes after review must be confi
   await shot(page, testInfo, 'changed')
   await sheet.locator('[data-bc="review"]').click()
   await expect(sheet.locator('h2')).toHaveText('Send this to 1 agent?')
-  await sheet.locator('[data-bc="send"]').click()
+  await clickActing(sheet.locator('[data-bc="send"]'))
   await expect(sheet.locator('h2')).toHaveText('Delivered to 1 of 1')
   expect(frames.boss).toHaveLength(1)
   expect(frames.soloTurn).toHaveLength(0)
