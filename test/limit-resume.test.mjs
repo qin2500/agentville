@@ -401,3 +401,80 @@ test('cut off again: told again at once after a reply, else after REPEAT_MS and 
   w.agents.push(job('claude-code:busy', { tempStop: { at: w.t, retryAt: w.t + 30_000 } }))
   assert.deepEqual(await w.tick(), ['busy'])
 })
+
+/** Job a has no process, and this login refused it until `reset`; the account can't be read (`unread`), but Anthropic answers. */
+const blindRig = (extra = {}) => {
+  const w = rig(), at = w.t, reset = at + 60 * MIN
+  w.agents = [job('claude-code:a', { live: false, ended: true, limitStopAt: at, refusedReset: reset, ...extra })]
+  Object.assign(w, { t: at + MIN, reset, unread: true, up: true, asked: 0, left: [], over: () => (w.t >= reset ? reset : 0) })
+  w.start = () => { w.lr = w.make({ unread: () => w.unread, online: async () => { w.asked++; return w.up }, over: (a) => w.over(a), onLeft: async (l) => { w.left.push(...l.map((a) => [a.id.slice(12), (w.t - reset) / MIN])); return l.map((a) => a.id) } }) }
+  w.until = async (min) => { while (w.t < reset + min * MIN) { await w.lr.tick(); w.t += MIN } }
+  w.start()
+  return w
+}
+
+test('an ended job on an account that can\'t be read is named after the reset its refusal named: once, also when the account can be read again and after a restart', async () => {
+  const w = blindRig()
+  await w.until(0)
+  assert.deepEqual([w.left, w.asked], [[], 0], 'not before, and nobody asks for the network')
+  await w.until(5)
+  assert.deepEqual(w.left, [['a', 1]])
+  w.start()
+  await w.until(30)
+  Object.assign(w, { room: true, readAt: w.t, unread: false })
+  await w.until(200)
+  assert.deepEqual([w.left, w.sent], [[['a', 1]], []])
+})
+
+test('a restart between the two ticks that must reach Anthropic: named a tick later, once', async () => {
+  const w = blindRig()
+  await w.until(1)
+  w.start()
+  await w.until(30)
+  assert.deepEqual(w.left, [['a', 2]])
+})
+
+for (const [why, set, extra] of [
+  ['its refusal named no reset', {}, { refusedReset: null }],
+  ['another login refused it (a switch since)', { over: () => true }],
+  ['its refusal still counts', { over: () => 0 }],
+  ['the account can be read', { unread: false }],
+  ['the pool throttled it', {}, { limitStopAt: 0, tempStop: { at: 1_000_000_000, retryAt: 1_000_000_000 + 60 * MIN } }],
+  ['the fleet is paused', { holding: true }],
+  ['every account is out', { blocked: { why: 'all accounts low', until: 0 } }],
+  ['a handoff has it', { owners: { 'claude-code:a': 'handoff' } }],
+]) test(`an ended job on an account that can't be read is not named without a reading: ${why}`, async () => {
+  const w = blindRig(extra)
+  Object.assign(w, set)
+  await w.until(120)
+  assert.deepEqual(w.left, [])
+  Object.assign(w, { room: true, readAt: w.t, unread: false, over: () => true, holding: false, blocked: null, owners: {} })
+  await w.until(130)
+  assert.equal(w.left.length, 1, 'but once there is room')
+})
+
+test('an ended job on an account that can\'t be read waits for the reset its refusal named, also if usage was back earlier', async () => {
+  const w = blindRig()
+  w.over = () => w.reset - 40 * MIN
+  await w.until(10)
+  assert.deepEqual(w.left, [['a', 1]])
+})
+
+test('of two ended jobs on an account that can\'t be read, only the one is named whose reset has passed', async () => {
+  const w = blindRig()
+  w.agents.push({ ...w.agents[0], id: 'claude-code:b', name: 'n-b', refusedReset: null })
+  w.over = (a) => (a.id === 'claude-code:b' ? true : w.t >= w.reset && w.reset)
+  await w.until(100)
+  assert.deepEqual(w.left, [['a', 1]])
+})
+
+test('an ended job on an account that can\'t be read is not named while the network is away, nor for one moment of it', async () => {
+  const w = blindRig()
+  w.up = false
+  await w.until(60)
+  w.up = true; await w.until(61); w.up = false; await w.until(90)
+  assert.deepEqual(w.left, [])
+  w.up = true
+  await w.until(100)
+  assert.deepEqual(w.left, [['a', 91]])
+})

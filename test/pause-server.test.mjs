@@ -68,9 +68,9 @@ async function world(t, { ago = 3 * H, jobs = { [J1]: MIN, [J2]: MIN, [J3]: MIN 
   w.atWork = (short) => { state(short, { state: 'working', tempo: 'active' }); session(short, 'busy') }
   /** The model answers `short`, which works on. */
   w.reply = (short, at = w.now) => { append(short, { type: 'assistant', timestamp: iso(at), message: { role: 'assistant', model: 'claude-opus-5-5', stop_reason: 'tool_use', content: [{ type: 'text', text: 'On it.' }] } }); w.atWork(short) }
-  /** A request of `short` fails with `text`: Claude Code ends the turn and parks the job. */
-  w.fails = (short, text, at = w.now) => {
-    append(short, { type: 'assistant', timestamp: iso(at), isApiErrorMessage: true, error: 'rate_limit', message: { role: 'assistant', model: '<synthetic>', stop_reason: 'stop_sequence', content: [{ type: 'text', text }] } })
+  /** A request of `short` fails with `text`: Claude Code ends the turn and parks the job. `quotaLimits`: what Anthropic said of its limit. */
+  w.fails = (short, text, at = w.now, quotaLimits) => {
+    append(short, { type: 'assistant', timestamp: iso(at), isApiErrorMessage: true, error: 'rate_limit', ...(quotaLimits && { quotaLimits }), message: { role: 'assistant', model: '<synthetic>', stop_reason: 'stop_sequence', content: [{ type: 'text', text }] } })
     state(short, { state: 'blocked', tempo: 'blocked', detail: text }, at)
     session(short, 'idle')
   }
@@ -529,6 +529,30 @@ test('a pause on an account goes on for more than a day, and it can\'t be read b
   assert.deepEqual((await w.notices()).map((n) => n[1]), [STUCK_NOTICE.title, STUCK_NOTICE.title])
   assert.equal(w.probes().flat().length, 1)
   assert.deepEqual(Object.values(w.got).flat(), ['continue'])
+})
+
+test('no pause, as the account has room; two jobs that a model\'s limit stopped have ended, and by its reset the account can\'t be read: they are named then, once', async (t) => {
+  const w = await world(t, { ago: 30 * H, jobs: { [J1]: MIN, [J2]: MIN }, people: { A: { email: 'a@example.com', five: 10, week: 40 } }, before: (w) => {
+    fs.writeFileSync(w.home.files.settings, JSON.stringify({ ...SETTINGS, env: { KEEP_ME: 'yes', ...PERSONAL_ROUTING_ENV } }))
+    fs.appendFileSync(path.join(w.dataDir, 'account-log.jsonl'), JSON.stringify({ at: w.since + 1, action: 'switch', from: 'pool', to: 'personal', account: UUID.A, auto: true, verified: true, restored: false, restart: { jobs: [], profile: true } }) + '\n')
+  } })
+  const reset = w.now + 6 * H, named = () => w.notice(LEFT_TITLE)
+  for (const short of [J1, J2]) w.fails(short, 'You\'ve hit your Opus limit · resets 3pm', w.now, { status: 'rejected', resetsAt: Math.floor(reset / 1000), rateLimitType: 'seven_day_opus' })
+  await w.tick()
+  for (const short of [J1, J2]) w.ends(short)
+  for (let i = 0; i < 10; i++) { w.pass(MIN); await w.tick() }
+  assert.deepEqual([w.server.sampler.reading().error, await named()], [undefined, []], 'the account can be read, and the limit still counts')
+  w.pass(reset - w.now - 5 * MIN) // nobody was at work, so the login has run out
+  await w.tick()
+  assert.match(w.server.sampler.reading().error, /expired/)
+  for (let i = 0; i < 3; i++) { w.pass(MIN / 2); await w.tick() }
+  assert.deepEqual([w.server.usagePause.holding(), await named()], [false, []], 'not before the reset')
+  for (let i = 0; i < 8; i++) { w.pass(MIN); await w.tick() }
+  const said = await named()
+  assert.deepEqual(said.map(([short]) => short).sort(), [J1, J2])
+  assert.ok(said.every(([, , at]) => at >= reset && at < reset + 5 * MIN), JSON.stringify(said))
+  for (let i = 0; i < 5; i++) { w.pass(H); await w.tick() }
+  assert.deepEqual([await named(), Object.values(w.got).flat()], [said, []], 'once, and nobody is told anything')
 })
 
 // ---- a switch off the pool that was cut short and can't be settled: the ways out for its jobs (the notice of onOpenSwitch) ----

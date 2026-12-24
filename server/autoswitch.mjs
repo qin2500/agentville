@@ -1275,6 +1275,8 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     // Unreadable, and nothing known keeps it out: only a reply since shows that it works. Asked for (askOne) when nobody works who could give one.
     const mark = Math.max(0, ...passed.map(([, t]) => t), ...refused.filter((a) => !refusedFor(a)).map(refusedAt), ...up.map((a) => a.netStopAt || 0)) || state.stuck?.at || at
     const open = Boolean(u.error) && online && !seat.company && !loginExpired && !stillOut && !limited.some((a) => !refusedFor(a))
+    // For serve.mjs, which names ended jobs without a reading then: nothing known keeps it out, with auto-switch off neither (`kept` isn't there then).
+    latest.unread = Boolean(u.error) && !stillOut && !(lastGood?.id === u.id && lastGood.since === since && outNow(fresh(lastGood, at))) && !limited.some((a) => !refusedFor(a))
     const replied = open && lastReplyOn(up, login) > mark
     await noteModels(u.id, { limited, up, login, u, at })
     const idle = (cutOff || up.some((a) => a.limitStopAt > 0)) && !up.some((a) => a.bucket === 'building')

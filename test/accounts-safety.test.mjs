@@ -8,6 +8,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { spendReset } from '../server/free-reset.mjs'
 import { createAccounts, keychainStore, usageReader, ACTIVE_BACKOFF_CAP_MS, withOauth, KEYCHAIN_MAX_BYTES } from '../server/accounts.mjs'
 
 process.env.AGENTVILLE_TEST = '1'
@@ -424,5 +425,21 @@ test('reachable: Anthropic refusing a call without a login (401), never a region
       assert.equal(seen.length, 1)
       assert.ok(!JSON.stringify(seen).includes(MARK))
     } finally { fs.rmSync(root, { recursive: true, force: true }) }
+  }
+})
+
+test('a free reset on a saved account whose login is about to expire, or on the one in use whose login Claude Code has renewed: Claude Code gets the login as it is after the check of its resets', async () => {
+  const now = Date.now(), file = (o) => JSON.stringify({ claudeAiOauth: o })
+  const window = (used) => ({ utilization: used, resets_at: new Date(now + 3600e3).toISOString() })
+  const usage = () => reply(200, { five_hour: window(100), seven_day: window(20), cedar_ember: { eligible: true, at_limit: true, grants: [{ id: 'g1', type: 'full', label: 'full', resets_total: 1, resets_left: 1, ends_at: new Date(now + 86400e3).toISOString(), clears: ['five_hour', 'seven_day'], usable_now: true }] } })
+  for (const [key, n, slotB, live] of [['B', 'new', oauth('B', 1, now + 30e3), oauth('A', 1, now + 3600e3)], ['A', 2, oauth('B', 1, now + 3600e3), oauth('A', 2, now + 3600e3)]]) {
+    const t = setup({ live: file(live), slots: { A: file(oauth('A', 1, now + 1800e3)), B: file(slotB) }, fetchOpts: { usage } })
+    try {
+      const got = []
+      const r = await spendReset({ id: UUID[key], accounts: t.accounts, bin: async () => '/bin/claude', use: async (o) => { got.push(o.oauth.refreshToken); return { outcome: 'unavailable', message: 'none', oauth: null } } })
+      assert.equal(r.outcome, 'unavailable')
+      assert.deepEqual(got, [`${MARK}rt-${key}-${n}`], 'the login from before was spent when it was renewed')
+      assert.equal(t.slot(key).claudeAiOauth.refreshToken, got[0], 'and it is the saved one')
+    } finally { t.done() }
   }
 })

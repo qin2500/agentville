@@ -20,7 +20,7 @@ export const plain = (s) => String(s).replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)
 export const squash = (s) => plain(s).toLowerCase().replace(/[\u2018\u2019]/g, "'").replace(/\s+/g, '')
 
 // Outcome patterns, written without spaces (see squash). Checked in this order.
-const UNCONFIRMED = ["couldn'tconfirmtheresetwentthrough", "stillcouldn'tconfirmyourreset", 'yourearlierresetmaystillbegoingthrough', 'alreadybeingreset']
+const UNCONFIRMED = ["couldn'tconfirmtheresetwentthrough", "stillcouldn'tconfirmyourreset", 'yourearlierresetmaystillbegoingthrough', 'yourearliertrymayhavegonethrough', 'alreadybeingreset']
 const USED = ['resetused', 'weeklylimitsreset', 'limitsreset', 'yourlimitsareclear', '5-hourlimitreset']
 const UNAVAILABLE = ["isn'tavailable", 'nothingwasused', 'noresettouse', 'yourresetonlyworksatausagelimit', 'thislimitmayhaveliftedalready', 'yourlimithadalreadyresetonitsown', "can'tbeused", "couldn'treset", "thatisn'taresetname", 'nolongeronoffer']
 const MESSAGES = {
@@ -120,8 +120,9 @@ export async function useLimitReset({ oauth, kind = '', confirm = true, bin, spa
     const shown = plain(screen).replace(/[ \t]+/g, ' ').replace(/\n{2,}/g, '\n').trim().slice(-1500)
     if (!confirm && outcome === 'unavailable') return { outcome, message: 'Not confirmed: nothing was used', oauth: await renewed(cred, oauth), screen: shown }
     const login = await renewed(cred, oauth)
-    // A login that Claude Code removed was refused, so it is taken for one that used nothing (assumed, never seen after a "Yes").
-    if (!outcome && saidYes && login !== false) outcome = 'unconfirmed'
+    // After a "Yes" also when the login file is gone: on macOS Claude Code removes it once it has stored a login it renewed in the
+    // Keychain. A login that Anthropic refuses has words of its own ("Couldn't reset your limits with this login").
+    if (!outcome && saidYes) outcome = 'unconfirmed'
     if (!outcome) {
       if (login === false) return { outcome: 'failed', message: 'This login has expired; sign in again', oauth: null, screen: shown }
       return { outcome: 'failed', message: exited ? 'Claude Code stopped before answering' : 'Claude Code did not answer in time', oauth: login || null, screen: shown }

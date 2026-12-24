@@ -145,6 +145,14 @@ test('spendReset: nothing used is reported in Claude Code\'s words', async () =>
   assert.deepEqual([r.outcome, r.message], ['unavailable', 'Claude Code says no reset is available right now'])
 })
 
+test('spendReset: the check of its resets renews the login: Claude Code gets the new one', async () => {
+  const accounts = fakeAccounts({ readings: [acct('a', 10, 99), acct('a', 0, 0, null)] }), read = accounts.readingFor, given = []
+  let login = { accessToken: 'old', refreshToken: 'spent' }
+  Object.assign(accounts, { slotLogin: async () => login, readingFor: async () => { login = { accessToken: 'new', refreshToken: 'good' }; return read() } })
+  await spendReset({ id: 'a', accounts, use: async (o) => { given.push(o.oauth); return { outcome: 'used', message: '', oauth: null } }, bin: async () => '/bin/claude' })
+  assert.deepEqual(given, [{ accessToken: 'new', refreshToken: 'good' }])
+})
+
 test('spendReset: no grant, no login, unknown account or no claude: nothing is run', async () => {
   let ran = 0
   const use = async () => { ran++; return { outcome: 'used' } }
