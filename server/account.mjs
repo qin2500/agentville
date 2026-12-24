@@ -21,7 +21,8 @@
  * jobs to restart; the results follow in a 'restart' line. So the restarts left over by a crash, and the ones that
  * failed, are finished later (resumeRestarts). Before anything is changed a 'switching' line says what is about to happen: if
  * Agentville stops between the two, the next one finds out whether the login had changed, finishes the files and writes the
- * switch line with the time of the switch (lastChange). An Undo has no such line.
+ * switch line with the time of the switch (lastChange). The line names the process that wrote it: while that one runs, the
+ * switch is still its own. An Undo has no such line.
  *
  * Every edit is preceded by a backup set (including Claude's credential; newest 10 kept). A
  * rollback or Undo puts back only what that switch changed, and for job files only the
@@ -41,6 +42,7 @@ import { uuidOf } from './account-seat.mjs'
 // A namespace import: `companyBlock` is looked up when it is used (see companyGuard below).
 import * as autoswitchRules from './autoswitch.mjs'
 import { createSwitchCompact } from './switch-compact.mjs'
+import { holderLive, processStart } from './engine.mjs'
 import { MANAGED, ownerOfAgent, ownerOfTokens } from './owner-registry.mjs'
 
 /**
@@ -604,6 +606,19 @@ export function createAccount({
    */
   async function lastChange({ locked = false } = {}) {
     if (change) return change
+    const { found, cut } = await readLog()
+    if (change || settling) return change || settling // a switch recorded, or another caller that got here first
+    if (!cut) return (change = found)
+    if ((busy && !locked) || permBusy() || isBlocked() || clock() - unsureAt < UNSURE_MS) return found
+    settling = settle(cut, found).catch((e) => {
+      console.warn(`[account] a switch that was cut short is not settled: ${stderrLine(e?.message)}`)
+      unsureAt = clock()
+      return found
+    }).finally(() => { settling = null })
+    return settling
+  }
+  /** -> `found`: the last change in the log; none at all: at 0, and nothing to restart. `cut`: a 'switching' line with no switch line since. */
+  async function readLog() {
     const told = new Set()
     let found = null, cut = null, ended = false
     const log = await fsp.readFile(path.join(dataDir, 'account-log.jsonl'), 'utf8').catch(() => '')
@@ -615,16 +630,7 @@ export function createAccount({
       if ((found = changeOf(e, told))) break
       if (e?.action === 'restart' && Array.isArray(e.results)) for (const r of e.results) if (r?.detail === IN_TERMINAL) told.add(r.id)
     }
-    if (change || settling) return change || settling // a switch recorded, or another caller that got here first
-    found ??= changeOf({ action: 'undo', at: 0 }) // no change at all: at 0, and nothing to restart
-    if (!Array.isArray(cut?.line?.restart?.jobs)) return (change = found)
-    if ((busy && !locked) || permBusy() || isBlocked() || clock() - unsureAt < UNSURE_MS) return found
-    settling = settle(cut, found).catch((e) => {
-      console.warn(`[account] a switch that was cut short is not settled: ${stderrLine(e?.message)}`)
-      unsureAt = clock()
-      return found
-    }).finally(() => { settling = null })
-    return settling
+    return { found: found || changeOf({ action: 'undo', at: 0 }), cut: Array.isArray(cut?.line?.restart?.jobs) ? cut : null }
   }
 
   /**
@@ -637,6 +643,11 @@ export function createAccount({
     const mine = !busy // no switch starts meanwhile
     busy = true
     try {
+      // Another server may be in the middle of it. Its own switches a server knows by `busy`, so its own process id is a dead
+      // one's that was given out again. One that can't be told from the writer counts as the writer (holderLive).
+      if (cut.pid !== process.pid && await holderLive(cut)) { unsureAt = clock(); return before }
+      const latest = await readLog() // it may have written its line just before it ended
+      if (latest.cut?.backup !== cut.backup) return latest.found
       let there = profileOf(await readSettings()) === to // the stored login alone may have changed: not in use on the pool
       if (there && !moved && id) {
         const live = await accounts.readLive().then((text) => (text ? accounts.identify(text, { network: true }) : '')).catch(() => null)
@@ -1212,7 +1223,8 @@ export function createAccount({
 
       const { dir, touch } = await backup(allJobs, `switch to ${toAccount ? 'account' : body.to}`, { text: liveText, id: liveId })
       // What is about to change, for the next start if this one ends before the switch line below (settle).
-      await audit({ at: clock(), action: 'switching', backup: path.basename(dir), line: { action: 'switch', from, to: toProfile, account: toAccount, ...meta, restart: { jobs: jobs.map((j) => j.short), ...how } }, late, terminal }).catch(unlogged)
+      const startedAt = processStart(process.pid) ?? Date.now() - process.uptime() * 1000
+      await audit({ at: clock(), action: 'switching', pid: process.pid, startedAt, backup: path.basename(dir), line: { action: 'switch', from, to: toProfile, account: toAccount, ...meta, restart: { jobs: jobs.map((j) => j.short), ...how } }, late, terminal }).catch(unlogged)
       let changedJobs
       try {
         // The stored login's tokens may have rotated since it was saved: keep its slot current.

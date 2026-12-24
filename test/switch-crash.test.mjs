@@ -10,7 +10,11 @@ import fs from 'node:fs'
 import fsp from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
 import { createAccount } from '../server/account.mjs'
+import { processStart } from '../server/engine.mjs'
+import { WIN } from './support/posix.mjs'
 
 const MIN = 60_000, H = 60 * MIN
 const NOW = 1_800_000_000_000
@@ -567,7 +571,9 @@ test('the \'switching\' line is on disk before anything is changed, and names wh
   let seen
   w.onActivate = () => { seen = w.lines() }
   await w.switchTo('B', { reason: 'off_pool' })
-  assert.deepEqual(seen, [{ at: NOW, action: 'switching', backup: fs.readdirSync(path.join(w.dataDir, 'account-backups'))[0],
+  const born = Date.now() - process.uptime() * 1000
+  assert.ok(Math.abs(seen[0].startedAt - born) < 2000, `${seen[0].startedAt - born} ms`)
+  assert.deepEqual(seen, [{ at: NOW, action: 'switching', pid: process.pid, startedAt: seen[0].startedAt, backup: fs.readdirSync(path.join(w.dataDir, 'account-backups'))[0],
     line: { action: 'switch', from: 'pool', to: 'personal', account: 'B', auto: true, restart: { jobs: [J1, J2], profile: true, defer: true } }, late: [], terminal: [J3] }])
 })
 
@@ -790,4 +796,77 @@ test('a file that can\'t be finished doesn\'t hold back the line: the login has 
   w.onWrite = null
   await w.minutes(20)
   assert.deepEqual(w.restarted(), [J1, J2])
+})
+
+// ---- two servers at once ----
+
+/** A switch off the pool with every file changed and no line yet, written by another process: `w.line({ pid, startedAt })` says which. */
+async function halfway(t) {
+  const w = world(t)
+  await w.dieDuring('B', atLine(w))
+  const [cut] = w.lines()
+  w.line = (by) => { const { pid, startedAt, ...rest } = cut; w.write({ ...rest, ...by }) }
+  w.other = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' })
+  await once(w.other, 'spawn')
+  w.kill = async () => { if (w.other.exitCode === null && !w.other.signalCode) { w.other.kill(); await once(w.other, 'exit') } }
+  t.after(w.kill)
+  /** Asked again, after the wait between two looks. -> did it settle the switch? */
+  w.settles = async () => { w.t += 30_000; const at = await w.account.lastChangeAt(); assert.equal(at === NOW, w.log().length === 1); return at === NOW }
+  return w
+}
+
+test('a switch that another server is in the middle of is left to it; once that one is gone it is settled', async (t) => {
+  const w = await halfway(t), pid = w.other.pid
+  w.line({ pid, startedAt: processStart(pid) ?? Date.now() })
+  const files = [w.settings(), w.job(J1)]
+  assert.equal(await w.settles(), false)
+  assert.deepEqual([(await w.account.resumeRestarts(w.scan())).queued, w.account.isBusy(), w.settings(), w.job(J1)], [[], false, ...files])
+  assert.equal(await w.settles(), false)
+  await w.kill()
+  assert.equal(await w.account.lastChangeAt(), 0, 'looked into every 30 s')
+  assert.equal(await w.settles(), true)
+  assert.equal(switchLine(w).cutShort, true)
+  assert.deepEqual([switchLine(w).pid, switchLine(w).startedAt], [undefined, undefined])
+})
+
+test('another server writes its line and ends just as this one looks into the switch: no second line', async (t) => {
+  const w = await halfway(t), pid = w.other.pid
+  w.line({ pid, startedAt: processStart(pid) ?? Date.now() })
+  const theirs = { ...w.lines()[0].line, at: NOW + 7000, verified: true, restored: false }
+  const read = fsp.readFile
+  let reads = 0
+  t.mock.method(fsp, 'readFile', async (file, ...rest) => {
+    const text = await read(file, ...rest)
+    if (path.basename(String(file)) === 'account-log.jsonl' && !reads++) { w.write(...w.lines(), theirs); await w.kill() }
+    return text
+  })
+  assert.equal(await w.account.lastChangeAt(), NOW + 7000)
+  assert.deepEqual([w.log(), w.account.isBusy()], [[theirs], false])
+})
+
+test('a process id alone proves nothing: used again since, or from before this boot', async (t) => {
+  const w = await halfway(t), pid = w.other.pid
+  w.line({ pid, startedAt: Date.now() - os.uptime() * 1000 - H })
+  assert.equal(await w.settles(), true, 'before this boot')
+  if (WIN) return // no start time there
+  const again = await halfway(t)
+  again.line({ pid: again.other.pid, startedAt: Date.now() - 60_000 })
+  assert.equal(await again.settles(), true, 'the process with that id started later')
+})
+
+test('when that process started can\'t be read (always on Windows): it counts as the other server while it lives', async (t) => {
+  const w = await halfway(t), PATH = process.env.PATH
+  w.line({ pid: w.other.pid, startedAt: Date.now() - 60_000 })
+  t.after(() => { process.env.PATH = PATH })
+  process.env.PATH = '' // no `ps`
+  assert.equal(processStart(w.other.pid), null)
+  assert.equal(await w.settles(), false)
+  await w.kill()
+  assert.equal(await w.settles(), true)
+})
+
+test('a \'switching\' line without a process id, from the version before, is settled at once', async (t) => {
+  const w = await halfway(t)
+  w.line({})
+  assert.equal(await w.settles(), true)
 })
