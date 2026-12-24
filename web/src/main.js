@@ -23,6 +23,7 @@ import { createBroadcast } from './broadcast.js';
 import { createDock } from './dock.js';
 import { createPeek } from './peek.js';
 import { createZen } from './zen.js';
+import { keepBarWhole } from './top-bar.js';
 import { createBubbles } from './bubbles.js';
 import { transitions } from './notify.js';
 import { viewsFrom, nextView } from './views.js';
@@ -1039,6 +1040,7 @@ function escape(e, inField) {
 }
 
 // ---------- boot ----------
+keepBarWhole(document.querySelector('.top'));
 S.selected = readHash();
 render();
 village.setActive();

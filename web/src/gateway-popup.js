@@ -71,7 +71,7 @@ export function createGatewayPopup({ fetchFn = (...a) => fetch(...a), toast, ope
   btn.hidden = true;
   btn.title = 'Gateway messages and approvals';
   btn.setAttribute('aria-controls', 'gw-popup');
-  btn.innerHTML = '✉ Messages <b>0</b>';
+  btn.innerHTML = '✉<span class="gw-word"> Messages</span> <b>0</b>';
   document.getElementById('btn-settings')?.before(btn);
 
   const stack = document.createElement('section');

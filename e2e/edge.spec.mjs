@@ -157,6 +157,36 @@ for (const [name, opts] of [
   })
 }
 
+for (const [width, everything] of [[640], [720], [800], [1000], [1100], [1440], [640, true], [1000, true], [1100, true], [1440, true]]) {
+  test(`top bar at ${width} px${everything ? ' with everything in it' : ''}: every button can be clicked`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 450 })
+    await page.goto('/')
+    for (const id of ['spend', 'account', 'fleet']) await expect(page.locator(`#btn-${id}`)).toBeVisible()
+    const top = page.locator('header.top')
+    if (everything) await top.evaluate((bar) => {
+      const $ = (id) => document.getElementById(id)
+      for (const b of bar.querySelectorAll('button')) b.hidden = false
+      $('btn-warnings').textContent = '⚠ 2'
+      $('btn-browser').textContent = '🌐 3'
+      $('btn-account').querySelector('.acct-name').textContent = 'A long account name'
+      $('btn-spend').querySelector('.sp-k').insertAdjacentHTML('afterend', '<span class="sp-proj"> · 5h out ≈ 12:45 PM</span>')
+      $('btn-fleet').innerHTML = 'Fleet<span class="fl-p"> · Paused</span><span class="caret"> ▾</span>'
+    })
+    const bar = await top.evaluate((el) => {
+      const lost = [...el.querySelectorAll('button')].filter((b) => {
+        if (!b.checkVisibility()) return false
+        const r = b.getBoundingClientRect()
+        return r.left < 0 || r.right > innerWidth || [r.left + 2, (r.left + r.right) / 2, r.right - 2].some((x) => !b.contains(document.elementFromPoint(x, (r.top + r.bottom) / 2)))
+      })
+      return { lost: lost.map((b) => b.id || b.textContent), height: el.offsetHeight, below: document.getElementById('main').getBoundingClientRect().top, tight: el.dataset.tight }
+    })
+    expect(bar.lost).toEqual([])
+    expect(bar.below).toBe(bar.height)
+    if (!everything || width > 640) expect(bar.height).toBe(44) // words go first, so that the village stays where it is
+    if (!everything && width === 1440) expect(bar.tight ?? '').toBe('')
+  })
+}
+
 test('reduced motion: the village stops animating when idle', async ({ browser }, testInfo) => {
   test.skip(isMobile(testInfo), 'desktop')
   const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, reducedMotion: 'reduce' })
