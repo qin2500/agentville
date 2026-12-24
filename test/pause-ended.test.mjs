@@ -45,7 +45,7 @@ function world(agents, { read, active = read.A, spend = null, pool = () => false
     profile, poolAvailable: async () => pool(w.t), lastChangeAt: async () => w.since, isBusy: () => false,
     async switchTo(body) { say(`to ${body.to}`); line({ auto: true, from: w.on, to: body.to }); Object.assign(w, { on: body.to, since: w.t }); return { restored: false, results: [] } },
     accounts: {
-      activeUsage: async () => ({ id: w.on, saved: true, receivedAt: w.t, ...(w.on === 'A' ? active : read[w.on] || company[w.on])(w.t) }), reachable: async () => true, cachedUsage: all,
+      activeUsage: async () => (w.noLogin ? null : { id: w.on, saved: true, receivedAt: w.t, ...(w.on === 'A' ? active : read[w.on] || company[w.on])(w.t) }), reachable: async () => true, cachedUsage: all,
       load: async () => [...all().keys()].map((id) => ({ id, label: id, orgKind: company[id] ? 'company' : 'personal' })), list: async () => ({ active: w.on }), usage: async () => ({ accounts: [...all()].map(([id, x]) => ({ id, ...x })) }),
     },
   }
@@ -416,6 +416,50 @@ test('all have ended, and the other account with room has refused their models t
   const before = moves(w).length
   await w.until(26 * H)
   assert.equal(moves(w).length, before, JSON.stringify(w.log))
+})
+
+test('the one that runs is missing in a scan or done for 2 minutes: the fleet doesn\'t move for the ended ones', async (t) => {
+  for (const [name, gap, back, before] of [
+    ['missing', { live: false }, { live: true }],
+    ['done', { bucket: 'resting' }, { bucket: 'building' }],
+    // Before that nobody ran, and while there was no login, where it isn't looked at, that one was opened again.
+    ['missing, looked at for the first time since', { live: false }, { live: true }, async (w, j3) => {
+      j3.live = false
+      await w.until(100 * MIN)
+      Object.assign(w, { noLogin: true }); j3.live = true
+      await w.until(2 * H)
+      w.noLogin = false
+    }],
+  ]) {
+    const w = await nobodyRuns(t, { more: [job('j3', { replyModel: 'haiku' })], pool: (x) => x >= NOW + 2 * H, read: { A: (x) => ({ fiveHour: win(10, x + 3 * H), weekly: win(65, NOW + 6 * DAY) }) } }), j3 = w.agents[2]
+    if (before) await before(w, j3)
+    else await works(w, 'j3', 3 * H)
+    const from = w.t - NOW
+    Object.assign(j3, gap)
+    await w.until(from + 2 * MIN)
+    Object.assign(j3, back)
+    await works(w, 'j3', 8 * H)
+    assert.deepEqual(moves(w), [], `${name}: ${JSON.stringify(w.log)}`)
+  }
+})
+
+test('all have ended on the company seat: it is left for a personal account with room, also for one that lacks their models', async (t) => {
+  t.mock.method(console, 'warn', () => {})
+  const w = world([job('j1')], { read: { A: (x) => (x > NOW + 10 * MIN && x < NOW + 4 * H ? full(x) : roomy(x)), B: full }, company: { C: seat } })
+  await w.until(5 * MIN)
+  Object.assign(w.agents[0], stop(LATE, 'opus', w.t), { refusals: [w.t] })
+  await w.until(H)
+  assert.equal(w.on, 'C', JSON.stringify(w.log))
+  Object.assign(w.agents[0], { bucket: 'stalled', netStopAt: w.t, replyModel: 'opus' }) // so it waits when it ends
+  w.end('j1')
+  await w.until(8 * H)
+  assert.deepEqual(moves(w), [['C', 0], ['A', 4]], JSON.stringify(w.log))
+})
+
+test('all have ended on the pool, and no account has room to leave it for: no free reset for them', async (t) => {
+  const w = await nobodyRuns(t, { pool: (x) => x >= NOW + 30 * MIN, cut: true, spend: () => {}, read: { A: (x) => ({ fiveHour: win(10, x + 3 * H), weekly: win(65, NOW + 6 * DAY) }), B: (x) => ({ ...full(x), ...(x >= NOW + 3 * H && grants(1)) }) } })
+  await w.until(20 * H)
+  assert.deepEqual([moves(w), w.log.filter(([, x]) => x.startsWith('free'))], [[['pool', 1]], []], JSON.stringify(w.log))
 })
 
 test('auto-switch off: nobody is moved, and they are named at their own reset', async (t) => {

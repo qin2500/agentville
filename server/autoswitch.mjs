@@ -767,8 +767,14 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
   const lostOf = (scan) => (scan || []).filter((a) => { try { return a && !a.live && lost(a) } catch { return false } })
   /** Those and the ones that wait since a stop of their own. */
   const endedOf = (scan, settled = false) => (scan || []).filter((a) => { try { return a && !a.live && (lost(a) || stranded(a, settled)) } catch { return false } })
-  /** Whom an account has to suit: the agents `up`; when nobody runs, those that wait without a process, as the user opens them next. Next to one that runs they never count. */
-  const needOf = (up, scan) => { const ended = up.length ? [] : endedOf(scan); return ended.length ? ended : up }
+  /** Whom an account has to suit: the agents `up`; when nobody runs, those that wait without a process, as the user opens them next. Next to one that runs they never count, nor next to an open one that only waits. */
+  const needOf = (up, scan) => {
+    nobodySince = up.length ? 0 : nobodyBefore || now()
+    const ended = up.length ? [] : endedOf(scan)
+    return ended.length ? ended : up
+  }
+  // Since when nobody runs, as this tick and the one before saw it. 0: somebody did, or that tick ended before it looked.
+  let nobodySince = 0, nobodyBefore = 0
   /**
    * The agents of a scan that take part in what is decided here: live and not resting. An agent told to wait is quiet until the
    * pause ends, and after a day it rests (classify.mjs) although it still waits; or its last turn before that counts as done, and it
@@ -1018,6 +1024,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
   /** One sample and decision, then the "nowhere to go" state (info().blocked) kept in step with it. */
   async function tick() {
     asking = null
+    nobodyBefore = nobodySince; nobodySince = 0
     // Restarts of the last switch that a crash or a failure left undone, also with auto-switch off (account.mjs).
     if (typeof account.resumeRestarts === 'function') try { await account.resumeRestarts(await agents()) } catch (e) { console.error(`restarts: ${e?.code || 'failed'}`) }
     const d = await decideTick()
@@ -1278,9 +1285,10 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     view = { since, resetAt, answered }
     const limited = refused.filter((a) => !resetAt(a) && !answered(a)) // the rest is history: while it counted, one such job kept the whole fleet paused after the reset (2026-12-23)
     // Nobody runs: then what this account refused the ended ones for their models counts, else they would wait for its reset while the
-    // pool or another account could be used.
-    const need = needOf(up, scan)
-    const ended = need === up ? [] : endedOf(scan, true).filter((a) => refusedFor(a) && stateOn(a, login) === 'stopped' && !resetAt(a))
+    // pool or another account could be used. Only after ANSWER_MS of that: the last one that runs may just be missing in a scan, or in a
+    // restart. Not on a company seat, which is left as soon as a personal account has room.
+    const need = seat.company ? up : needOf(up, scan)
+    const ended = need === up || at - nobodySince < ANSWER_MS ? [] : endedOf(scan, true).filter((a) => refusedFor(a) && stateOn(a, login) === 'stopped' && !resetAt(a))
     // Unreadable, and nothing known keeps it out: only a reply since shows that it works. Asked for (askOne) when nobody works who could give one.
     const mark = Math.max(0, ...passed.map(([, t]) => t), ...refused.filter((a) => !refusedFor(a)).map(refusedAt), ...up.map((a) => a.netStopAt || 0)) || state.stuck?.at || at
     const open = Boolean(u.error) && online && !seat.company && !loginExpired && !stillOut && !limited.some((a) => !refusedFor(a))
@@ -1497,7 +1505,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     // Off a pool that works for an account that lacks a model: a move for a model, so not soon after another one.
     // Nobody runs: an account that lacks the models of the ended ones is none for them, and the company seat never is.
     const need = needOf(up, scan)
-    const targets = (rows, who = need) => new Map([...targetsOf(usageMap(rows, company, at), who, at)].filter(([, x]) => !(x.lacks && !poolOut && hopped(at))))
+    const targets = (rows) => new Map([...targetsOf(usageMap(rows, company, at), need, at)].filter(([, x]) => !(x.lacks && !poolOut && hopped(at))))
     if (poolOut) {
       const { since, until, models } = state.poolOut, { at: last = 0, asked = {} } = state.probe?.since === login.since ? state.probe : {}
       // The one asked last got a reply, for a model that wasn't refused: the next question, for one that was, needn't wait.
@@ -1524,8 +1532,8 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     }
     if (d.why !== 'on the pool: no account has room yet') return d
     // On the pool with nowhere to go: a free reset (each account tried at most every RESET_RETRY_MS) gets off it.
-    // Not when only the models of the ended ones keep the fleet from an account.
-    if (!account.isBusy() && (need === up || decideT({ ...base, saved, usage: targets((await account.accounts.usage()).accounts, up) }).action !== 'switch')) {
+    // Not for the ended ones.
+    if (!account.isBusy() && need === up) {
       const r = await resetFirst({ at, from: 'pool', info: { active: { id: 'pool' }, limitHit: [] }, all: await account.accounts.usage(), why: 'off_pool', skip: resetSkip(company, base), up })
       if (r) return r
     }
