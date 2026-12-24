@@ -34,7 +34,7 @@ export const KEYCHAIN_SERVICE = 'Claude Code-credentials'
 const CLIENT_ID = '9d1c250a-e61b-44d9-88ed-5944d1962f5e'
 const USAGE_TTL_MS = 60_000
 /** Inactive saved accounts' usage is polled less often than the active one's. */
-const INACTIVE_USAGE_TTL_MS = 5 * 60_000
+export const INACTIVE_USAGE_TTL_MS = 5 * 60_000
 const ID_RE = ACCOUNT_ID_RE
 /** A profile account uuid (never carries an organization suffix). */
 const UUID_RE = /^[A-Za-z0-9-]{8,64}$/

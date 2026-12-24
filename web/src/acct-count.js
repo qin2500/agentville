@@ -25,3 +25,6 @@ export function tallyHTML({ total, up, known }) {
   const text = known ? `${up} of ${total} up` : `${total} account${total === 1 ? '' : 's'}`;
   return `<span class="acct-tally${known && !up ? ' none' : ''}" role="status" title="${tip}" aria-label="${text}">${text}</span>`;
 }
+
+/** Why the company account isn't used although it would be next (autoswitch.mjs info().seatOut), '' when nothing keeps it out. */
+export const seatOutText = (autoSwitch) => (autoSwitch?.enabled && autoSwitch.seatOut ? `Company account not used: its ${autoSwitch.seatOut}` : '');

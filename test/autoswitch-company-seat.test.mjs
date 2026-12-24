@@ -12,7 +12,7 @@ import os from 'node:os'
 import path from 'node:path'
 import {
   decide, createSampler, companyBlock, parkTarget, NO_TARGET_WHY, PARK_NOTE, OFF_COMPANY_NOTE, EXTRA_ROSE,
-  COMPANY_OUT_AT, COMPANY_MIN_FIVE_ROOM, COMPANY_ACTIVE_MAX_AGE_MS, COMPANY_CANDIDATE_MAX_AGE_MS, OUT_AT,
+  COMPANY_OUT_AT, COMPANY_MIN_FIVE_ROOM, COMPANY_MAX_AGE_MS, OUT_AT,
 } from '../server/autoswitch.mjs'
 import { shouldPause } from '../server/usage-pause.mjs'
 
@@ -44,11 +44,10 @@ test('companyBlock: usable only on a fresh reading with extra usage off and marg
   for (const extra of [{ enabled: true }, null, {}, { enabled: 'no' }, undefined]) assert.ok(companyBlock({ ...cu(10, 20), extraUsage: extra }, NOW), JSON.stringify(extra))
 })
 
-test('companyBlock B2: the reading must be under 3 min old (active) or 5 min (candidate); a held-over reading is not fresh', () => {
-  const a = cu(10, 20, { receivedAt: NOW - COMPANY_ACTIVE_MAX_AGE_MS - 1 })
+test('companyBlock B2: the reading must be under 3 min old, for a candidate too (autoswitch-seat-age.test.mjs); a held-over reading is not fresh', () => {
+  const a = cu(10, 20, { receivedAt: NOW - COMPANY_MAX_AGE_MS - 1 })
   assert.ok(companyBlock(a, NOW, { active: true }))
-  assert.equal(companyBlock(a, NOW), null, 'a 3-min-old reading still counts for a candidate')
-  assert.ok(companyBlock(cu(10, 20, { receivedAt: NOW - COMPANY_CANDIDATE_MAX_AGE_MS - 1 }), NOW))
+  assert.ok(companyBlock(a, NOW), 'nor does it count for a candidate')
   // A 6 h old held-over reading (stale: true) whose reset has passed: never room, no reset-to-zero.
   const held = { ...cu(100, 20, { receivedAt: NOW - 6 * H }), stale: true, fiveHour: { used: 100, resetsAt: NOW - H } }
   assert.ok(companyBlock(held, NOW))

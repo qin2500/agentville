@@ -148,7 +148,8 @@
  *
  * Company accounts (any saved Claude entry whose orgKind isn't 'personal': a Team/Enterprise seat, or unknown): the LAST
  * RESORT, below low-priority accounts, and never into extra usage (pay-as-you-go billed to the company).
- *   - Usable only by companyBlock: a reading received under 3 min ago (active) / 5 min (candidate), that says
+ *   - Usable only by companyBlock: a reading received under 3 min ago (to enter: that stays so until the next check may come,
+ *     or the fleet would leave it again at once; one that is only too old is read again first, `seatAnew`), that says
  *     `extraUsage.enabled === false` (on or unknown is out), with every window in `reading.windows` (five_hour,
  *     seven_day, seven_day_opus, ...) under COMPANY_OUT_AT (90 %). A candidate also needs 25 % of the 5-hour window and
  *     10 % of every weekly window left. fresh()'s reset-to-zero is never applied to a company reading.
@@ -181,7 +182,7 @@
  */
 import fsp from 'node:fs/promises'
 import path from 'node:path'
-import { writeAtomic } from './accounts.mjs'
+import { ACTIVE_BACKOFF_CAP_MS, INACTIVE_USAGE_TTL_MS, writeAtomic } from './accounts.mjs'
 import { pickReset, refills } from './free-reset.mjs'
 import { CRED_CACHE_MS, lastAnswerOn, lastReplyOn, onLoginFrom, refusalsOf, refusedAt, stateOn } from './login-evidence.mjs'
 import { REST_MS, stopReset } from './classify.mjs'
@@ -297,8 +298,9 @@ export const PARK_NOTE = 'off the company account: parked on the personal accoun
 export const COMPANY_OUT_AT = 90 // % used on ANY window: out
 export const COMPANY_MIN_FIVE_ROOM = 25 // % of the 5-hour window a candidate must have left
 export const COMPANY_MIN_WEEK_ROOM = 10 // % of every weekly window a candidate must have left
-export const COMPANY_ACTIVE_MAX_AGE_MS = 3 * 60e3 // the active seat's reading counts only while younger than this
-export const COMPANY_CANDIDATE_MAX_AGE_MS = 5 * 60e3 // a candidate seat's reading, likewise
+export const COMPANY_MAX_AGE_MS = 3 * 60e3 // a seat's reading counts only while younger than this, to stay and to enter (companyBlock)
+export const SEAT_OLD = 'usage reading is out of date'
+const SEAT_READ_MS = 50e3 // a seat that only an old reading keeps out is read again at most this often: once a tick
 export const EXTRA_ROSE = 'extra usage rose while it was live'
 export const HELD_OUT = 'kept out until its next reset after a limit hit or extra usage'
 
@@ -329,8 +331,8 @@ export function companyUsed(reading) {
 
 /**
  * Whether a company seat may be used: null when it may, else a short reason. Usable only when its latest reading
- * is fresh (received under COMPANY_ACTIVE_MAX_AGE_MS ago for the active seat, COMPANY_CANDIDATE_MAX_AGE_MS for a
- * candidate), says extra usage is off (`extraUsage.enabled === false`: on or unknown is out), and every window
+ * is fresh (received under COMPANY_MAX_AGE_MS ago; for a candidate it must still be when the next check may come: after a
+ * failed one that takes ACTIVE_BACKOFF_CAP_MS, and the fleet would leave the seat again before it), says extra usage is off (`extraUsage.enabled === false`: on or unknown is out), and every window
  * (`reading.windows`) is under COMPANY_OUT_AT. A candidate also needs COMPANY_MIN_FIVE_ROOM % of the 5-hour window and
  * COMPANY_MIN_WEEK_ROOM % of every weekly window left. Missing data (no reading, an error, no `receivedAt`, no
  * `windows`) is never room. fresh()'s reset-to-zero is never applied here: a passed reset means only "read again".
@@ -342,7 +344,7 @@ export function companyBlock(reading, now, { active = false } = {}) {
   if (Number(reading.companyHold) > now) return HELD_OUT // the sampler's hold after a limit hit or extra usage (S-new-4)
   const at = Number(reading.receivedAt)
   if (!(at > 0)) return 'no fresh usage reading'
-  if (now - at > (active ? COMPANY_ACTIVE_MAX_AGE_MS : COMPANY_CANDIDATE_MAX_AGE_MS)) return 'usage reading is out of date'
+  if (now + (active ? 0 : ACTIVE_BACKOFF_CAP_MS) - at > COMPANY_MAX_AGE_MS) return SEAT_OLD
   const x = reading.extraUsage
   if (!x || typeof x.enabled !== 'boolean') return 'extra usage setting unknown'
   if (x.enabled !== false) return 'extra usage is on'
@@ -1098,13 +1100,37 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
   }
   const headroomLeft = async () => { await refreshHeadroom(now()); return headroom ? headroom.left : 0 }
 
+  /**
+   * The company seat that only the age of its reading keeps the fleet off: with a new one `look` (what decide says to a usage Map) would
+   * go there. Its id or null; the page says so (info().seatOut).
+   */
+  let seatOld = null, seatSeen = null
+  function oldSeat(look, usage, company, at) {
+    const old = (id) => company.has(id) && companyBlock(usage.get(id), at) === SEAT_OLD
+    const d = [...usage.keys()].some(old) ? look(new Map([...usage].map(([id, x]) => [id, old(id) ? { ...x, receivedAt: at } : x]))) : {}
+    return (seatSeen = d.action === 'switch' && old(d.to) ? d.to : null)
+  }
+  /** Read such a seat again, that one alone (accounts.mjs keeps to the check budget): an inactive account's reading can be INACTIVE_USAGE_TTL_MS old. True: look again. */
+  const seatReads = new Map()
+  async function seatAnew(look, usage, company, at) {
+    const id = oldSeat(look, usage, company, at)
+    if (!id || typeof account.accounts.readingFor !== 'function' || at - (seatReads.get(id) ?? -Infinity) < SEAT_READ_MS) return false
+    seatReads.set(id, at)
+    const x = await account.accounts.readingFor(id)
+    if (!(Number(x?.receivedAt) > usage.get(id).receivedAt)) return false
+    seatSeen = null
+    return true
+  }
+
   /** One sample and decision, then the "nowhere to go" state (info().blocked) kept in step with it. */
   async function tick() {
     asking = null; away = false
     nobodyBefore = nobodySince; nobodySince = 0
     // Restarts of the last switch that a crash or a failure left undone, also with auto-switch off (account.mjs).
     if (typeof account.resumeRestarts === 'function') try { await account.resumeRestarts(await agents()) } catch (e) { console.error(`restarts: ${e?.code || 'failed'}`) }
+    seatSeen = null
     const d = await decideTick()
+    seatOld = seatSeen
     await noteBlocked(d)
     await noteRan(now())
     if (asking && d.action !== 'switch') await askOne(asking)
@@ -1510,6 +1536,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     const all = await account.accounts.usage({ fresh: true })
     const usage = targets(all.accounts)
     const d = decideT({ ...base, usage, busy: account.isBusy() })
+    if (d.action !== 'switch' || d.to === 'pool') oldSeat((x) => decideT({ ...base, usage: x }), usage, company, at) // just asked for a new reading: none came
     if (d.waitUntil && state.waitUntil !== d.waitUntil) { state.waitUntil = d.waitUntil; state.waitSetAt = at; await save() }
     // Stopped on a model's limit with nowhere to go: no pause, as the others go on, and each of these at its model's reset.
     const halted = (x) => ({ ...x, halted: { why: `out of ${model}`, until: Math.min(...limitAgents.map(stopReset).filter((t) => t > at)) } })
@@ -1625,8 +1652,10 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
       const d = await burnTick({ at, reading: null, list, company, up, jobs: withProcess(scan), waits: poolOut || isHolding(), info: { active: { id: 'pool' }, limitHit: [] } })
       if (d) return d
     }
+    const look = (x) => decideT({ ...base, usage: x })
     let usage = targets((await account.accounts.usage()).accounts)
-    let d = decideT({ ...base, usage })
+    let d = look(usage)
+    if (d.action !== 'switch' && await seatAnew(look, usage, company, at)) { usage = targets((await account.accounts.usage()).accounts); d = look(usage) }
     if (d.action === 'switch') {
       const all = await account.accounts.usage({ fresh: true })
       usage = targets(all.accounts)
@@ -1986,8 +2015,10 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     const args = { enabled: state.enabled, active, saved: list.map((a) => a.id), limitHit: false,
       busy: account.isBusy(), lastAutoAt: state.lastAutoAt, retryAt: state.retryAt || 0, poolAvailable: false, now: at, onWork: st.current.work, quarantine, lowPriority: lowOf(list), reserves: reservesOf(list), company, activeCompany: false, prefer: true }
     // The active account is never a company seat here (above), so no activeUsage: decide reads its cached one.
-    const decideOn = (rows) => decideT({ ...args, activeUsage: null, usage: new Map(rows.map((x) => [x.id, company.has(x.id) ? x : atLeast(x, state.levels?.[x.id], at)])) })
+    const look = (usage) => decideT({ ...args, activeUsage: null, usage })
+    const usageOf = (rows) => new Map(rows.map((x) => [x.id, company.has(x.id) ? x : atLeast(x, state.levels?.[x.id], at)])), decideOn = (rows) => look(usageOf(rows))
     let d = decideOn(all.accounts)
+    if (d.action !== 'switch' && await seatAnew(look, usageOf(all.accounts), company, at)) { all = await account.accounts.usage(); d = decideOn(all.accounts) }
     // A company seat is taken only on a fresh read that still says it is usable (S5): confirm before switching.
     if (d.action === 'switch' && d.lastResort) {
       all = await account.accounts.usage({ fresh: true })
@@ -2034,7 +2065,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     const list = await account.accounts.load()
     const net = network ? (await network.status()).current : { work: false }
     const company = companyOf(list, provider), t = now()
-    const d = decideT({ enabled: true, active: latest.id, saved: list.map((a) => a.id), activeUsage: { fiveHour: { used: 100 } }, manual: false, usage: usageMap([...account.accounts.cachedUsage()].map(([id, x]) => ({ ...x, id })), company, t),
+    const d = decideT({ enabled: true, active: latest.id, saved: list.map((a) => a.id), activeUsage: { fiveHour: { used: 100 } }, manual: false, usage: usageMap([...account.accounts.cachedUsage()].map(([id, x]) => ({ ...x, id, ...(company.has(id) && !x.stale && t - x.receivedAt <= INACTIVE_USAGE_TTL_MS && { receivedAt: t }) })), company, t), // the seat: it is read again before a move
       ratio: costOf(latest.id), limitHit: false, busy: false, lastAutoAt: null, poolAvailable: await poolOk(t), now: t, onWork: net.work, quarantine: new Set(list.filter((a) => a.quarantine).map((a) => a.id)), lowPriority: lowOf(list), reserves: reservesOf(list), company, activeCompany: false })
     if (d.action !== 'switch') return null
     return { to: d.to, label: d.to === 'pool' ? 'Pool' : list.find((a) => a.id === d.to)?.label || 'another saved account', ...(d.note && { note: d.note }) }
@@ -2046,6 +2077,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
       // too_big (the Keychain item is full) first; otherwise every account is out: { why, until (ms, or null when unknown) }.
       blocked: tb ? { reason: 'too_big', size: tb.size ?? headroom?.size ?? null, max: tb.max ?? headroom?.max ?? null }
         : state.stuck ? { why: state.stuck.why, until: state.stuck.until ?? null } : null,
+      seatOut: seatOld ? SEAT_OLD : null, // the company seat would be next, but only an old reading of it is known
       headroom: headroom ? { size: headroom.size, max: headroom.max, left: headroom.left } : null }
   }
 

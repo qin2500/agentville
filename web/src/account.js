@@ -11,7 +11,7 @@ import { signInText } from './sign-in-view.js';
 import { patchAccount, LOW_PRIORITY_TIP, RESERVE_TIP, needsSignIn } from './acct-items.js';
 import { CLAUDE_USAGE_URL, WATCH_TEXT, remainingGrants, resetSummary } from './free-reset-view.js';
 import { resetGlow } from './reset-glow.js';
-import { accountTally, tallyHTML } from './acct-count.js';
+import { accountTally, seatOutText, tallyHTML } from './acct-count.js';
 import { handoffsHTML, loadHandoffs, handoffAction } from './handoffs.js';
 
 const LOGIN = 'claude auth login';
@@ -65,7 +65,8 @@ export function createAccount(app, { open: openAgent, termName }) {
       const at = Number(b.until);
       const when = at > 0 ? ` · resumes ~${new Date(at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}` : '';
       const noPool = b.why === 'all accounts low' ? ' (the pool was not chosen; switch to it by hand from this menu if you want it)' : '';
-      return { text: `Auto-switch can't move: ${String(b.why || 'no account to switch to').replace(/[.\s]+$/, '')}${noPool}${when}`, blocked: true };
+      const seat = seatOutText(A.list.autoSwitch);
+      return { text: `Auto-switch can't move: ${String(b.why || 'no account to switch to').replace(/[.\s]+$/, '')}${noPool}${when}${seat && ` · ${seat}`}`, blocked: true };
     }
     const u = A.usage.get(current());
     const hi = [['5-hour', u?.fiveHour], ['weekly', u?.weekly]].filter(([, w]) => w && !w.none && Math.round(w.used) >= 95);
@@ -79,6 +80,8 @@ export function createAccount(app, { open: openAgent, termName }) {
     const h = a?.headroom;
     const t = trouble();
     if (t.text) return `<p class="acct-warn compact" role="alert" data-trouble><b>${esc(t.text)}</b></p>`;
+    const seat = seatOutText(a);
+    if (seat) return `<p class="acct-note" data-seat-out>${esc(seat)}.</p>`;
     return h && h.left < 300 ? `<p class="acct-note" data-headroom>Login entry room: ${esc(h.left)} characters left (${esc(h.size)} of ${esc(h.max)}).</p>` : '';
   }
 

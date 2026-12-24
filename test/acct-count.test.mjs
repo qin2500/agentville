@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { accountTally, tallyHTML } from '../web/src/acct-count.js'
+import { accountTally, seatOutText, tallyHTML } from '../web/src/acct-count.js'
 // vpn-settings.js imports ui.js, which reads matchMedia when it loads.
 globalThis.matchMedia ??= () => ({ matches: false, addEventListener() {}, addListener() {} })
 const { vpnSettingsHTML } = await import('../web/src/vpn-settings.js')
@@ -41,4 +41,9 @@ test('the NordVPN settings section: nothing without NordVPN, set up when untrust
   assert.match(on, /<h4>NordVPN<\/h4>/); assert.match(on, /now Connected/); assert.match(on, /data-vpn="enabled" data-on="0"/)
   assert.match(vpnSettingsHTML({ supported: true, app: true, enabled: false, helper: { trusted: true } }), /data-on="1"[^>]*>Turn on</)
   assert.match(vpnSettingsHTML({ supported: true, app: true, enabled: true, helper: { trusted: true } }, { err: 'nope <b>' }), /nope &lt;b&gt;/)
+})
+
+test('why the company account is not used: only while auto-switch is on and an old reading keeps it out', () => {
+  assert.equal(seatOutText({ enabled: true, seatOut: 'usage reading is out of date' }), 'Company account not used: its usage reading is out of date')
+  for (const a of [undefined, null, {}, { enabled: true, seatOut: null }, { enabled: false, seatOut: 'usage reading is out of date' }]) assert.equal(seatOutText(a), '')
 })
