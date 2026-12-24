@@ -7,13 +7,8 @@ export function remainingGrants(resets, now = Date.now()) {
   return (resets?.grants || []).filter(g => g.left > 0 && (g.endsAt == null || g.endsAt > now));
 }
 
+/** Where a reset is used: Claude Code doesn't use these, at a limit or below it. */
 export const CLAUDE_USAGE_URL = 'https://claude.ai/settings/usage';
-
-/** Where a reset is spent: Claude Code's /limit-reset only works at a limit ('code'); below it, claude.ai ('web'). */
-export function resetRoute(reading) {
-  const full = w => !!w && !w.none && w.used >= 100;
-  return reading?.resets?.atLimit || full(reading?.fiveHour) || full(reading?.weekly) ? 'code' : 'web';
-}
 
 export const WATCH_TEXT = { watching: 'Watching for the free reset…', used: 'Free reset used', 'not-seen': 'Not seen yet — check claude.ai' };
 

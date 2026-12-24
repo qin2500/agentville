@@ -22,18 +22,22 @@ export const squash = (s) => plain(s).toLowerCase().replace(/[\u2018\u2019]/g, "
 // Outcome patterns, written without spaces (see squash). Checked in this order.
 const UNCONFIRMED = ["couldn'tconfirmtheresetwentthrough", "stillcouldn'tconfirmyourreset", 'yourearlierresetmaystillbegoingthrough', 'yourearliertrymayhavegonethrough', 'alreadybeingreset']
 const USED = ['resetused', 'weeklylimitsreset', 'limitsreset', 'yourlimitsareclear', '5-hourlimitreset']
+// Claude Code doesn't use the resets this account holds, only the website does. The second one is its answer about its own weekly 5-hour reset, so it says that only when another was asked for.
+const WEBSITE = 'anyresetsyouhaveareat', OTHER = "5-hourlimitresetisn'tavailable"
 const UNAVAILABLE = ["isn'tavailable", 'nothingwasused', 'noresettouse', 'yourresetonlyworksatausagelimit', 'thislimitmayhaveliftedalready', 'yourlimithadalreadyresetonitsown', "can'tbeused", "couldn'treset", "thatisn'taresetname", 'nolongeronoffer']
 const MESSAGES = {
   used: 'Claude Code says the reset was used',
   unconfirmed: "The reset may have been used; Agentville couldn't tell. Check this account's usage.",
   unavailable: 'Claude Code says no reset can be used right now; nothing was used',
+  website: "Claude Code can't use this reset, and nothing was used: it is waiting on claude.ai",
 }
 const PICKER = 'whichresetdoyouwanttouse'
 const CONFIRM_YES = 'yes,usemy'
 
-/** The outcome a screen (after the command) shows, or ''. */
-export function outcomeOf(screen) {
+/** The outcome a screen (after the command) shows, or ''. `kind`: which reset was asked for (useLimitReset). */
+export function outcomeOf(screen, kind = '5-hour') {
   const t = squash(screen)
+  if (t.includes(WEBSITE) || (kind !== '5-hour' && t.includes(OTHER))) return 'website'
   if (UNCONFIRMED.some((p) => t.includes(p))) return 'unconfirmed'
   // "5-hour limit reset · next reset available …" is the 5-hour reset's status line, not a success.
   const unavailable = UNAVAILABLE.some((p) => t.includes(p))
@@ -93,7 +97,8 @@ export function optionOf(screen, want) {
  * Run `/limit-reset [kind]` under `oauth` (a slot's claudeAiOauth). `kind`: 'full' | 'weekly' | '5-hour' | 'fable' | ''.
  * `clears`: the windows that reset refills, `only`: the account holds no other. "Yes" only when what Claude Code asks about is that one (`fits`).
  * `confirm: false` answers "No, keep it" (a dry run). `spawnPty(bin, args, opts)` defaults to node-pty.
- * -> `{ outcome: 'used' | 'unconfirmed' | 'unavailable' | 'failed', message, oauth (renewed login or null), screen }`.
+ * -> `{ outcome: 'used' | 'unconfirmed' | 'unavailable' | 'website' | 'failed', message, oauth (renewed login or null), screen }`.
+ * 'website': Claude Code doesn't use such resets, only claude.ai does; nothing was used.
  * 'failed' only while nothing can have been used: without a clear answer after "Yes" it is 'unconfirmed'.
  */
 export async function useLimitReset({ oauth, kind = '', clears = [], only = false, confirm = true, bin, spawnPty, timeoutMs = 60_000, startupMs = 8_000, tmpRoot = os.tmpdir() } = {}) {
@@ -157,7 +162,8 @@ export async function useLimitReset({ oauth, kind = '', clears = [], only = fals
         child.write(String(n))
         continue
       }
-      outcome = outcomeOf(screen)
+      outcome = outcomeOf(screen, kind)
+      if (saidYes && outcome === 'website') outcome = 'unconfirmed'
       if (outcome) break
     }
     const shown = [...seenBefore, screen].map((x) => plain(x).replace(/[ \t]+/g, ' ').replace(/\n\s*\n/g, '\n').trim().slice(-1500)).filter(Boolean).join('\n---\n')

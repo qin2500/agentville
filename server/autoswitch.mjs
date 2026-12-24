@@ -176,7 +176,7 @@ import { pickReset, refills } from './free-reset.mjs'
 import { CRED_CACHE_MS, lastAnswerOn, lastReplyOn, onLoginFrom, refusalsOf, refusedAt, stateOn } from './login-evidence.mjs'
 import { REST_MS, stopReset } from './classify.mjs'
 import { ANSWER_MS, isStopped, problem } from './usage-pause.mjs'
-import { burnGrant, burnNotice, burnOver, ordinary, outcomeOf, planBurn, spent, triedNow } from './reset-burn.mjs'
+import { burnGrant, burnNotice, burnOver, onWebsite, ordinary, outcomeOf, planBurn, spent, triedNow } from './reset-burn.mjs'
 import { project, projectWeekly, weeklyPerFive, binding, RATIO_PRIOR } from './projection.mjs'
 
 export const OUT_AT = 99 // % used: the account is really out (the only thing that moves us off a manual pick)
@@ -209,6 +209,7 @@ export { CRED_CACHE_MS }
 /** Claude Code answers within about 75 s, and two readings of the usage come on top. Nobody would move the agents meanwhile, so no tick waits longer for it. */
 export const BURN_SPEND_MS = 150e3
 export const BURN_LOOK_MS = 5 * 60e3
+const WEBSITE_MS = 7 * 24 * 3600e3 // burn: Claude Code doesn't use these resets
 const RESET_NOTICE_ID = 'agentville:free-reset' // free-reset-web.mjs NOTICE_ID: a notice that belongs to no agent
 /** Nudges after an account switch wait until this long after it: the cache plus a margin. */
 export const NUDGE_AFTER_SWITCH_MS = CRED_CACHE_MS + 5e3
@@ -1644,6 +1645,9 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
   const resetSkip = (company, base) => new Set([...company, ...Object.keys(state.burn?.tried || {}).filter((id) => spent(state.burn.tried[id], state.resetProven === true)), ...(base.onWork && base.quarantine ? base.quarantine : [])])
   /** The last automatic free reset, if it was used (or may have been: 'unconfirmed') less than RESET_SHOWS_MS ago: the usage may not show it yet. */
   const lateReset = (at) => { const l = state.lastReset; return l && ['used', 'unconfirmed'].includes(l.outcome) && at >= l.at && at - l.at < RESET_SHOWS_MS ? l : null }
+  /** Claude Code said that only claude.ai uses these resets: it isn't asked again for WEBSITE_MS (a newer one may). */
+  const website = (at) => at - (state.resetOnWebsite || -Infinity) < WEBSITE_MS
+  const sayWebsite = (at) => { state.resetOnWebsite = at; if (state.burn) state.burn.off = 'website' }
   const resetTried = new Map() // account id -> when an automatic attempt there used nothing, or lifted a model's limit (free-reset.mjs RESET_RETRY_MS)
 
   /**
@@ -1658,6 +1662,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
    */
   async function resetFirst({ at, from, info, all, why, skip, up }) {
     if (!freeReset || provider !== 'claude' || state.burn?.off === 'wrong') return null // Claude Code used another reset than the one meant: none is spent any more
+    if (website(at) || onWebsite(state.burn)) return null
     const labels = new Map((await account.accounts.load()).map((a) => [a.id, a.label]))
     if (state.lastReset?.models || state.lastReset?.outcome === 'unconfirmed') resetTried.set(state.lastReset.id, state.lastReset.at) // also after a restart
     // Not while the usage may still have to show the last one, or they would go one after the other. For one used on this login
@@ -1677,7 +1682,9 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
       if (outcomeOf(r, all?.accounts?.find((x) => x.id === pick.id), pick.grant, at) === 'used') state.resetProven = true
       if (r.outcome !== 'used') {
         resetTried.set(pick.id, at)
+        if (r.outcome === 'website') sayWebsite(at)
         await save()
+        if (r.outcome === 'website') return null
         if (r.outcome === 'unconfirmed') return null // it may have been used: no other one until that is clear
         continue
       }
@@ -1715,6 +1722,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
   async function burnTick({ at, reading, list, company, up, jobs, waits, refusedFrom = 0, byHand = false, out = false, ended = false, info }) {
     if (!freeReset || provider !== 'claude' || !state.enabled) return null
     if (burnOver(state.burn, at)) { delete state.burn; await save() }
+    const was = state.burn || (website(at) ? { off: 'website', told: { website: at } } : null) // for a new round free-reset-web.mjs gives the notice
     const from = reading ? reading.id : 'pool'
     const rows = (all) => {
       const usage = usageMap(all.accounts, company, at)
@@ -1726,7 +1734,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
       })
     }
     const works = up.some((a) => a.bucket === 'building')
-    const plan = (accounts) => planBurn({ burn: state.burn, accounts, active: from, now: at, works, waits: waits && jobs.length > 0, refusedFrom, byHand, proven: state.resetProven === true })
+    const plan = (accounts) => planBurn({ burn: was, accounts, active: from, now: at, works, waits: waits && jobs.length > 0, refusedFrom, byHand, proven: state.resetProven === true })
     const keep = async (burn, stays) => {
       if (state.burn?.heldAt && burn.aside[from] === at) delete state.lastModelHopAt // they have waited for their model long enough (HELD_MS): not for the next hop as well
       const next = Object.keys(burn.seen).length ? { ...burn, stays: stays ? from : null } : undefined
@@ -1767,6 +1775,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     const late = new Promise((done) => { timer = setTimeout(done, BURN_SPEND_MS, { outcome: 'unconfirmed', message: 'Claude Code took too long; the usage will show whether the reset was used' }); timer.unref?.() })
     try { r = await Promise.race([freeReset.spend(id, grant.id), late]) } catch (e) { r = { outcome: 'failed', message: e?.message || 'Failed' } } finally { clearTimeout(timer) }
     const outcome = outcomeOf(r, u, grant, now())
+    if (outcome === 'website') sayWebsite(at)
     await note(outcome)
     if (outcome !== 'used') resetTried.set(id, at)
     else state.resetProven = true

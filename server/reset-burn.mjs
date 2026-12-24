@@ -30,6 +30,8 @@
  * - An account whose usage stands for STANDS_MS while agents work is set aside for ASIDE_MS, and one where most of them
  *   can't run for a model's own limit (`lacks`) as long as that lasts.
  * - An account picked by hand since it began stays until it is out, whatever this would do.
+ * - Claude Code says that it doesn't use such resets, only claude.ai does (`burn.off` 'website'), or never used one ('untested'): it
+ *   all ends, today's rules apply, and the user hears which accounts still hold one: at once and LEFT_NOTICE_MS before the end.
  */
 import { refills } from './free-reset.mjs'
 
@@ -200,17 +202,27 @@ export function leftOver(burn, accounts, now) {
   }).filter(Boolean)
 }
 
+/** Claude Code doesn't use these resets: the user has to, on claude.ai. */
+export const onWebsite = (burn) => ['website', 'untested'].includes(burn?.off)
+
 const clock = new Intl.DateTimeFormat('en-US', { hour: 'numeric', minute: '2-digit' })
 const count = (n) => (n === 1 ? '1 free reset' : `${n} free resets`)
 const BY_HAND = 'You can still use one by hand on claude.ai, under Settings, Usage.'
 
 /**
  * The notice that is due, `{ kind, title, message }`, or null. Each kind comes once a round (the caller sets `burn.told[kind]`):
- * 'start' when it begins, 'left' LEFT_NOTICE_MS before the end when some are left (also when it never began, as nobody
+ * 'website' when only claude.ai can use them (also after 'done'; it comes again LEFT_NOTICE_MS before the end), 'start' when it begins, 'left' LEFT_NOTICE_MS before the end when some are left (also when it never began, as nobody
  * worked), 'done' when it began and there is nothing more to do.
  */
 export function burnNotice({ burn, accounts, now }) {
   const told = burn?.told || {}, tried = Object.values(burn?.tried || {})
+  if (onWebsite(burn)) {
+    const used = (x) => accounts.find((a) => a.id === x.id)?.weekly?.used ?? burn.seen[x.id].week?.used ?? 0
+    const all = leftOver(burn, accounts, now).filter((x) => x.ends > now).sort((a, b) => used(b) - used(a)), first = Math.min(...all.map((x) => x.ends))
+    if (!all.length || (told.website && !(first - now <= LEFT_NOTICE_MS && first - told.website > LEFT_NOTICE_MS))) return null
+    return { kind: 'website', title: `${count(all.length)} to use on claude.ai`,
+      message: `Sign in to claude.ai as each account, then Settings, Usage. ${all.some((x) => x.ends > first) ? 'The first ends' : all.length > 1 ? 'They end' : 'It ends'} at ${clock.format(first)}. Most of the week used first: ${all.map((x) => `${x.label} (${Math.round(used(x))}%)`).join(', ')}`.slice(0, 500) }
+  }
   if (!burn || told.done) return null
   const left = leftOver(burn, accounts, now), open = left.filter((x) => x.open)
   const ends = Math.min(...left.map((x) => x.ends)), names = left.map((x) => `${x.label} (${x.why})`).join(', ')

@@ -9,7 +9,7 @@ import { pauseToggleHTML } from './usage-pause.js';
 import { createAccountMenu } from './acctmenu.js';
 import { signInText } from './sign-in-view.js';
 import { patchAccount, LOW_PRIORITY_TIP, RESERVE_TIP, needsSignIn } from './acct-items.js';
-import { CLAUDE_USAGE_URL, WATCH_TEXT, kindLabel, remainingGrants, resetRoute, resetSummary } from './free-reset-view.js';
+import { CLAUDE_USAGE_URL, WATCH_TEXT, remainingGrants, resetSummary } from './free-reset-view.js';
 import { resetGlow } from './reset-glow.js';
 import { accountTally, tallyHTML } from './acct-count.js';
 import { handoffsHTML, loadHandoffs, handoffAction } from './handoffs.js';
@@ -207,16 +207,11 @@ export function createAccount(app, { open: openAgent, termName }) {
         <button class="primary" type="submit" data-key="reserve-save" ${r.ok ? '' : 'disabled'}>Save</button><button class="ghost" type="button" ${k('edit-cancel', a.id)}>Cancel</button></form>`;
     }
     if (A.edit.mode === 'free-reset') {
-      const grant = resetGrant(a.id);
-      if (!grant) return '';
-      if (resetRoute(A.usage.get(a.id)) === 'web') {
-        // The desktop app opens links in its browser panel; there the system browser is offered too.
-        const mine = /Electron/.test(navigator.userAgent) ? `<button class="linkbtn" type="button" ${k('free-reset-mine', a.id)}>Open in my browser</button>` : '';
-        return `<div class="acct-edit confirm"><p>Open claude.ai signed in as ${esc(a.label)}, go to Settings → Usage, and click the free reset. Agentville will check it went through.</p>
+      if (!resetGrant(a.id)) return '';
+      // The desktop app opens links in its browser panel; there the system browser is offered too.
+      const mine = /Electron/.test(navigator.userAgent) ? `<button class="linkbtn" type="button" ${k('free-reset-mine', a.id)}>Open in my browser</button>` : '';
+      return `<div class="acct-edit confirm"><p>Open claude.ai signed in as ${esc(a.label)}, go to Settings → Usage, and click the free reset. Agentville will check it went through.</p>
         <button class="primary" type="button" ${k('free-reset-web', a.id)}>Open claude.ai</button>${mine}<button class="ghost" type="button" ${k('edit-cancel', a.id)}>Cancel</button></div>`;
-      }
-      return `<div class="acct-edit confirm"><p>Use a free reset on ${esc(a.label)}? ${esc(grant.label || kindLabel(grant.type))}. Claude Code will refill this account's limits. It only works while the account is at a usage limit; otherwise nothing is used.</p>
-        <button class="primary" type="button" ${k('free-reset-confirm', a.id)}>Use free reset</button><button class="ghost" type="button" ${k('edit-cancel', a.id)}>Cancel</button></div>`;
     }
     return `<div class="acct-edit confirm"><p>Remove ${esc(a.label)}? Agentville forgets its saved login; the account itself isn't affected.</p>
       <button class="primary danger" type="button" ${k('remove-confirm', a.id)}>Remove</button><button class="ghost" type="button" ${k('edit-cancel', a.id)}>Cancel</button></div>`;
@@ -460,14 +455,6 @@ export function createAccount(app, { open: openAgent, termName }) {
         return act('mark the network', () => send('POST', '/api/network/work', { work }), work ? 'Marked as the work Wi-Fi' : 'No longer marked as the work Wi-Fi')
           .then(() => pop.querySelector('[data-am="net-work"]')?.focus());
       }
-      case 'free-reset-confirm': {
-        if (A.working || !resetGrant(id)) return;
-        A.edit = null;
-        return act('free-reset', async () => {
-          const result = await json('/api/accounts/free-reset', { method: 'POST', headers: { 'content-type': 'application/json', 'x-agentville-ui': '1' }, body: JSON.stringify({ id }) });
-          app.toast(result.message);
-        }).then(() => loadUsage(true, true)).then(() => focusRow(id));
-      }
       case 'free-reset-web': case 'free-reset-mine': {
         // Opened first, inside the click, so it is not blocked as a pop-up.
         window.open(CLAUDE_USAGE_URL, '_blank', t.dataset.am === 'free-reset-mine' ? 'va-external' : 'noopener');
@@ -509,7 +496,7 @@ export function createAccount(app, { open: openAgent, termName }) {
         case 'rename': A.edit = { id, mode: 'rename', value: a.label || '' }; renderMenu(); return pop.querySelector('#acct-rename')?.select();
         case 'free-reset':
           if (A.working || !resetGrant(id)) return;
-          A.edit = { id, mode: action }; renderMenu(); return pop.querySelector('[data-am="free-reset-confirm"]')?.focus();
+          A.edit = { id, mode: action }; renderMenu(); return pop.querySelector('[data-am="free-reset-web"]')?.focus();
         case 'remove': A.edit = { id, mode: 'remove' }; renderMenu(); return pop.querySelector('[data-am="remove-confirm"]')?.focus();
         case 'reserve': A.edit = { id, mode: 'reserve', value: String(a.weeklyReserve || 0) }; renderMenu(); return pop.querySelector('#acct-reserve')?.select();
         case 'relogin': if (A.working || A.view === 'busy' || anyAdding()) return; return relogin(id);

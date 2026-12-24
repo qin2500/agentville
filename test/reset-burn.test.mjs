@@ -148,9 +148,9 @@ test('no reset has ever worked on this computer: the first account without one e
     const p = after(outcome)
     assert.equal(brief(p), 'none', outcome); assert.equal(p.burn.off, 'untested')
     const n = burnNotice({ burn: p.burn, accounts: list, now: NOW })
-    assert.equal(n.kind, 'done')
+    assert.deepEqual([n.kind, n.title], ['website', '3 free resets to use on claude.ai'])
     for (const id of ['A', 'B', 'C']) assert.match(n.message, new RegExp(`acct ${id} `))
-    assert.match(n.message, /by hand on claude\.ai/)
+    assert.doesNotMatch(n.message, /not/i)
   }
   assert.equal(brief(after('gone')), 'go C', 'used on claude.ai: says nothing about it')
   assert.equal(brief(after('used')), 'go C')

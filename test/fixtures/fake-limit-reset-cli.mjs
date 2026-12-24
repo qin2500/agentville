@@ -23,6 +23,7 @@ process.stdin.on('data', (d) => {
       if (!line.startsWith('/limit-reset')) { out('\r\n❯ '); line = ''; continue }
       if (script === 'silent') { stage = 'done'; continue }
       if (script === 'unavailable') { out('\r\n ⎿ A5-hourlimitresetisn\'tavailablerightnow.\r\n❯ '); stage = 'done'; continue }
+      if (script === 'website') { out("\r\n ⎿ Claude Code can't reset your weekly limit · any resets you have are at \x1b]8;;https://claude.ai/settings/usage\x07https://claude.ai/settings/usage\x1b]8;;\x07\r\n❯ "); stage = 'done'; continue }
       if (script === 'expired') { fs.rmSync(cred, { force: true }); stage = 'done'; continue }
       if (script === 'picker-confirm-used' || script === 'rotate') { stage = 'picker'; out('\r\n Which reset do you want to use?\r\n ❯ 1. Use a weekly reset (1 left, until Mar 9)\r\n   2. Use a full reset (1 left, until Dec 25)\r\n'); continue }
       confirmScreen(); continue

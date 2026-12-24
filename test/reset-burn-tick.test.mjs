@@ -8,7 +8,8 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { BURN_LOOK_MS, BURN_SPEND_MS, createSampler, roomNow } from '../server/autoswitch.mjs'
-import { RETRY_MS } from '../server/reset-burn.mjs'
+import { RETRY_MS, TEST_TRIES } from '../server/reset-burn.mjs'
+import { createAccounts } from '../server/accounts.mjs'
 
 const NOW = 1_800_000_000_000, MIN = 60e3, H = 3600e3
 const grant = (o) => ({ id: 'dec', type: 'full', label: 'One full limit reset', left: 1, total: 1, usableNow: true, needsLimit: false, endsAt: NOW + 9 * H, clears: ['five_hour', 'seven_day'], why: null, ...o })
@@ -129,19 +130,91 @@ test('Claude Code hangs: the check goes on after a while, the reset counts as un
   assert.equal(w.state().burn.tried.B, undefined, 'no other one until that is clear')
 })
 
+/** What the usage check of the account in use says right after a start, when Anthropic answers it with `status` (or not at all). */
+async function firstReading(t, status) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'village-reset-read-')), was = process.env.AGENTVILLE_CLAUDE_HOME
+  process.env.AGENTVILLE_CLAUDE_HOME = root // a fake home: without one the account code is off in tests
+  const login = JSON.stringify({ claudeAiOauth: { accessToken: 'at-x', refreshToken: 'rt-x', expiresAt: Date.now() + 8 * H, scopes: [], subscriptionType: 'max' } })
+  const fetch = async (url) => { if (!status) throw new TypeError('fetch failed'); const code = String(url).includes('/usage') ? status : 404; return { status: code, ok: false, headers: { get: () => null }, json: async () => ({}) } }
+  const accounts = createAccounts({ dataDir: root, claudeHome: () => root, exclusive: (fn) => fn(), poolState: async () => ({ active: false, available: false }), store: { read: async () => login, write: async () => {} }, fetch })
+  const { error, unreachable } = await accounts.activeUsage().finally(() => { fs.rmSync(root, { recursive: true, force: true }); if (was === undefined) delete process.env.AGENTVILLE_CLAUDE_HOME; else process.env.AGENTVILLE_CLAUDE_HOME = was })
+  assert.ok(error)
+  return { error, ...(unreachable && { unreachable }), fiveHour: null, weekly: null }
+}
+
+test('after a restart the usage check of the account in use is only answered with "too many": the fleet still goes to a free reset', async (t) => {
+  for (const [status, went] of [[429, ['A']], [503, []], [0, []]]) {
+    const w = rig(t, { usage: { X: await firstReading(t, status), A: u(97), B: u(30) } })
+    for (let i = 0; i < 5; i++) await w.tick()
+    assert.deepEqual([w.went, w.asked], [went, []], `HTTP ${status}`)
+  }
+  // Nothing to go to: it stays where it is, and a reset on an account nobody can read is not used.
+  const w = rig(t, { usage: { X: await firstReading(t, 429), A: plain(30) } })
+  for (let i = 0; i < 5; i++) await w.tick()
+  assert.deepEqual([w.went, w.asked], [[], []])
+  // Its jobs are refused: today's rules find them an account at once.
+  const r = rig(t, { usage: { X: await firstReading(t, 429), A: plain(30) } })
+  r.agents = [{ id: 'a', live: true, bucket: 'waiting', role: 'lead', limitStopAt: NOW - MIN, refusedReset: NOW + 3 * H }]
+  await r.tick(); await r.tick()
+  assert.deepEqual(r.went, ['A'])
+})
+
 test('no reset has ever worked here: two tries on the first account end it, with one notice; one used by hand counts as proof', async (t) => {
   const usage = () => ({ X: plain(20), A: u(100), B: u(100) })
   const w = rig(t, { usage: usage(), state: { enabled: true }, spend: () => 'unavailable' })
   for (let i = 0; i < 30; i++) await w.tick()
   assert.deepEqual(w.asked.map((a) => a[0]), ['A', 'A'])
-  assert.match(w.notices[1].message, /acct A .*acct B .*by hand on claude\.ai/)
-  assert.deepEqual(w.notices.map((n) => n.title), ['Using up free resets', 'No free reset used'])
+  assert.match(w.notices[1].message, /claude\.ai.*acct A .*acct B /)
+  assert.deepEqual(w.notices.map((n) => n.title), ['Using up free resets', '2 free resets to use on claude.ai'])
   const x = rig(t, { usage: usage(), state: { enabled: true }, spend: () => 'unavailable' })
   await x.sampler.resetWorked(); await x.tick(); await x.tick()
   assert.deepEqual(x.asked.map((a) => a[0]), ['A', 'B'])
   const y = rig(t, { usage: usage(), state: { enabled: true } })
   await y.tick()
   assert.equal(y.state().resetProven, true)
+})
+
+test('Claude Code says that only claude.ai uses them: asked once, nobody is moved for it any more, and one notice names all', async (t) => {
+  const usage = { X: plain(20), A: u(100), B: u(97), C: u(30), L: u(60), R: u(94), Q: u(90) }
+  const w = rig(t, { usage, meta: { L: { lowPriority: true }, R: { weeklyReserve: 20 }, Q: { quarantine: true } }, state: { enabled: true }, spend: () => 'website' })
+  for (let i = 0; i < 40; i++) await w.tick()
+  assert.deepEqual([w.asked.map((a) => a[0]), w.went], [['A'], ['B', 'X']], "today's rules take them off the nearly full one")
+  assert.equal(w.state().burn.off, 'website')
+  const said = w.notices.filter((n) => n.title === '6 free resets to use on claude.ai')
+  assert.equal(said.length, 1)
+  assert.match(said[0].message, /acct A \(100%\), acct B \(97%\), acct R \(94%\), acct Q \(90%\), acct L \(60%\), acct C \(30%\)/)
+  // 6 hours before the end once more, without the one used on claude.ai meanwhile.
+  w.usage.A = u(0, 0, { resets: null })
+  while (w.t < NOW + 23 * H) await w.tick(10 * MIN)
+  assert.deepEqual(w.notices.slice(-2).map((n) => n.title), ['6 free resets to use on claude.ai', '5 free resets to use on claude.ai'])
+  assert.doesNotMatch(w.notices.at(-1).message, /acct A/)
+  assert.deepEqual(w.asked.length, 1)
+})
+
+test('an earlier version ended it after two refusals and told so: after the update the accounts are named, and nothing is asked', async (t) => {
+  const seen = (id, used) => [id, { ends: NOW + 15 * H, grant: 'dec', week: { used, resetsAt: NOW + 70 * H } }]
+  const usage = { X: plain(20), A: u(45, 100, { resets: { atLimit: true, grants: [grant({ endsAt: NOW + 15 * H })] } }), B: u(85, 0, { resets: { atLimit: false, grants: [grant({ endsAt: NOW + 15 * H })] } }) }
+  const burn = { seen: Object.fromEntries([seen('A', 45), seen('B', 85)]), aside: {}, refused: {}, here: null, told: { start: NOW - 2 * H, done: NOW - H }, at: NOW - 2 * H, off: 'untested', proven: false, stays: null, heldAt: null, idleAt: null,
+    tried: { A: { at: NOW - H, outcome: 'unavailable', tries: TEST_TRIES, grant: 'dec', ends: NOW + 15 * H, ordinary: true, left: 1, full: { fiveHour: { used: 100, resetsAt: NOW + 4 * H } }, others: {} } } }
+  const w = rig(t, { usage, state: { enabled: true, burn } })
+  await w.tick()
+  assert.deepEqual(w.notices.map((n) => n.title), ['2 free resets to use on claude.ai'])
+  assert.match(w.notices[0].message, /They end at .*acct B \(85%\), acct A \(45%\)/)
+  for (let i = 0; i < 60; i++) await w.tick()
+  assert.deepEqual([w.notices.length, w.asked, w.went], [1, [], []])
+  while (w.t < NOW + 14 * H) await w.tick(10 * MIN)
+  assert.deepEqual([w.notices.length, w.asked, w.went], [2, [], []], 'once more 6 hours before the end')
+})
+
+test('every account out: after that answer the next step follows at once, and Claude Code is asked again a week later', async (t) => {
+  const far = { resets: { atLimit: true, grants: [grant({ endsAt: NOW + 40 * 24 * H })] }, weekly: { used: 100, resetsAt: NOW + 30 * 24 * H } }
+  const w = rig(t, { usage: { X: { ...plain(100), weekly: { used: 100, resetsAt: NOW + 30 * 24 * H } }, A: u(100, 0, far), B: u(100, 0, far) }, pool: true, state: { enabled: true }, spend: () => 'website' })
+  await w.tick()
+  assert.deepEqual([w.asked.map((a) => a[0]), w.went], [['A'], ['pool']], 'in the same tick, and the second account is not asked')
+  for (let i = 0; i < 20; i++) await w.tick(30 * MIN)
+  assert.equal(w.asked.length, 1)
+  w.t = NOW + 7 * 24 * H + MIN; await w.tick(); await w.tick()
+  assert.equal(w.asked.length, 2)
 })
 
 test('no reset has ever worked here: one hiccup, then it works, and the others follow', async (t) => {

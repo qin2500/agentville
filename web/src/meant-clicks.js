@@ -13,7 +13,7 @@ const ACTS = [
   '[data-bc="send"]', '[data-fleet-act="mark"]', // message many agents
   '[data-restore-act="run"]', '[data-restore="dismiss"]', // restart them after a crash
   '[data-na="start"]', '[data-as="run"]', '[data-as="bypass"]', // start, fork, stop or restart one
-  '[data-acct="switch"]', '[data-acct="undo"]', '[data-am="remove-confirm"]', '[data-am="free-reset-confirm"]', '[data-am^="handoff-"]',
+  '[data-acct="switch"]', '[data-acct="undo"]', '[data-am="remove-confirm"]', '[data-am^="handoff-"]',
   '[data-tact="stop"]', '[data-tact="popout"]', '[data-tact="reconnect"]', '[data-tact="pclose"]', // × ends a plain terminal
   '[data-upd="apply"]', '#toast button',
 ].join();

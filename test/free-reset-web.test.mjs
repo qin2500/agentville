@@ -3,21 +3,12 @@ import assert from 'node:assert/strict'
 import { mkdtemp } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { resetRoute } from '../web/src/free-reset-view.js'
 import { createResetWeb, seenUsed, WATCH_EVERY_MS } from '../server/free-reset-web.mjs'
 
 const NOW = Date.parse('2026-12-22T16:00:00Z')
 const H = 3600e3
 const reading = (five, week, left = 1, o = {}) => ({ fiveHour: { used: five, resetsAt: NOW + H }, weekly: { used: week, resetsAt: NOW + 72 * H },
   ...(left && { resets: { atLimit: false, grants: [{ id: 'g', left, total: 1, endsAt: NOW + 60 * H }] } }), ...o })
-
-test('at a limit goes through Claude Code, below it through claude.ai', () => {
-  assert.equal(resetRoute(reading(10, 99)), 'web')
-  assert.equal(resetRoute(reading(100, 40)), 'code')
-  assert.equal(resetRoute(reading(10, 100)), 'code')
-  assert.equal(resetRoute({ ...reading(10, 40), resets: { atLimit: true, grants: [] } }), 'code')
-  assert.equal(resetRoute({ fiveHour: { used: 0, none: true }, weekly: { used: 89 } }), 'web')
-})
 
 test('seenUsed: fewer resets left, or the week fell below 50%', () => {
   assert.equal(seenUsed(reading(10, 95), reading(10, 95, 0), 'g', NOW), true)

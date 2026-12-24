@@ -31,6 +31,9 @@ const skip = !pty && 'node-pty is not available'
 
 test('outcomeOf reads the screens without spaces', () => {
   assert.equal(outcomeOf("⎿ A5-hourlimitresetisn'tavailablerightnow."), 'unavailable')
+  assert.equal(outcomeOf("A 5-hour limit reset isn't available right now.", 'full'), 'website', 'another reset was asked for')
+  assert.equal(outcomeOf("A 5-hour limit reset isn't available right now.", '5-hour'), 'unavailable')
+  for (const kind of ['full', 'weekly', '5-hour']) assert.equal(outcomeOf("Claude Code can't reset your weekly limit · any resets you have are at https://claude.ai/settings/usage", kind), 'website')
   assert.equal(outcomeOf('Reset used · 0 left'), 'used')
   assert.equal(outcomeOf('Weekly limits reset'), 'used')
   assert.equal(outcomeOf("Couldn't confirm the reset went through"), 'unconfirmed')
@@ -127,11 +130,13 @@ test('confirm: false never says Yes', { skip }, async () => {
   assert.deepEqual(sent.filter((x) => x.stage === 'confirm').map((x) => x.k), ['2'])
 })
 
-test('not available: reported in plain words, nothing pressed after the command', { skip }, async () => {
-  const { r, sent } = await run('unavailable')
-  assert.equal(r.outcome, 'unavailable')
-  assert.match(r.message, /nothing was used/)
-  assert.deepEqual(sent.filter((x) => x.stage !== 'prompt' && x.stage !== 'done'), [])
+test('only claude.ai uses it: reported in plain words, nothing pressed after the command', { skip }, async () => {
+  for (const script of ['unavailable', 'website']) {
+    const { r, sent } = await run(script)
+    assert.equal(r.outcome, 'website', script)
+    assert.match(r.message, /nothing was used.*claude\.ai/)
+    assert.deepEqual(sent.filter((x) => x.stage !== 'prompt' && x.stage !== 'done'), [])
+  }
 })
 
 test('unconfirmed', { skip }, async () => {

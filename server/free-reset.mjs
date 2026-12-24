@@ -76,7 +76,7 @@ export function confirmed(before, after, grantId) {
 /**
  * Spend one reset on saved account `id`. `accounts`: { load, slotLogin(id), saveSlotLogin(id, oauth), readingFor(id, { maxAgeMs }) };
  * `use`: limit-reset.mjs useLimitReset; `bin`: () => path of the claude executable. `grantId`: the grant to spend
- * (default: the one that ends soonest). -> `{ outcome: 'used' | 'unconfirmed' | 'unavailable' | 'failed', message,
+ * (default: the one that ends soonest). -> `{ outcome: 'used' | 'unconfirmed' | 'unavailable' | 'website' | 'failed', message,
  * grant?, before?, after? }`; never throws for an expected failure.
  */
 export async function spendReset({ id, grantId = '', accounts, use, bin, now = Date.now }) {
