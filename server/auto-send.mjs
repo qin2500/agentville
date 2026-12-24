@@ -64,10 +64,27 @@ export function createPauses({ leaseMs = PAUSE_LEASE_MS } = {}) {
   }
 }
 
+/** Longer than this since the last look, though a timer looks every 2 s: the computer slept. */
+export const SLEPT_MS = 10_000
+
 /**
- * When a pending item sends by itself (ms), or null: off, held, or too old when first seen. `since` is the server's start
- * or the last change of the setting, whichever is later. The full time runs from there at the earliest: before, there was
- * no countdown to see, and nothing to hold.
+ * Notices that the computer slept. Every timer that acts by itself calls it first, and `onWake(now)` runs before that
+ * timer looks at a message: one that came due during the sleep must not go in the same moment, before anyone sees it.
+ * All timers share one check. A 10 s timer with its own would take each of its normal looks for a wake.
+ */
+export function createWakeCheck(onWake, start = Date.now()) {
+  let looked = start
+  return (now = Date.now()) => {
+    const slept = now - looked > SLEPT_MS
+    looked = now
+    if (slept) onWake(now)
+  }
+}
+
+/**
+ * When a pending item sends by itself (ms), or null: off, held, or too old when first seen. `since` is the server's start,
+ * the last change of the setting or the computer's last wake, whichever is latest. The full time runs from there at the
+ * earliest: before, there was no countdown to see, and nothing to hold.
  */
 export function autoAt(item, seconds, now = Date.now(), since = 0) {
   if (!seconds || item?.status !== 'pending' || item.held) return null

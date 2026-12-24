@@ -30,9 +30,11 @@ export function artifactRowHTML(a, now = Date.now()) {
 export function createArtifacts(app) {
   const pop = document.getElementById('pop-artifacts');
   const A = { list: null, err: '', q: '', open: null };
-  let viewer = null, lastFocus = null;
+  let viewer = null, lastFocus = null, loading = null;
 
-  async function load() {
+  /** `loading` is the newest list on its way; a click waits for it. */
+  const load = () => loading = read();
+  async function read() {
     try {
       const res = await fetch('/api/artifacts', { cache: 'no-store' });
       if (!res.ok) throw new Error(`Server returned ${res.status}`);
@@ -57,12 +59,16 @@ export function createArtifacts(app) {
   }
 
   pop.addEventListener('input', e => { if (e.target.matches('.art-q')) { A.q = e.target.value; renderList(); } });
-  pop.addEventListener('click', e => {
-    const row = e.target.closest('[data-art]');
-    if (!row) return;
-    const a = (A.list || []).find(x => x.id === row.dataset.art);
+  pop.addEventListener('click', async e => {
+    const id = e.target.closest('[data-art]')?.dataset.art;
+    const find = () => (A.list || []).find(x => x.id === id);
+    const local = a => !!(a?.viewable && a.viewUrl);
+    // The rows may be from before the server restarted, with addresses it no longer opens: wait for the list on its way.
+    // Not for a claude.ai link: a browser lets a click open a window only right away.
+    if (local(find())) await loading;
+    const a = find();
     if (!a) return;
-    if (a.viewable && a.viewUrl) openViewer(a);
+    if (local(a)) openViewer(a);
     else { const href = safeHref(a.url); if (href) window.open(href, '_blank', 'noopener'); }
   });
 

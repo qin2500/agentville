@@ -1,11 +1,11 @@
-// A message that waited while the server was off, or under another setting, has its full time again before it goes by
-// itself: until then nobody could see its countdown or hold it. The rule, then the real server on a clock of our own.
+// A message that waited while the server was off, under another setting or while the computer slept has its full time again
+// before it goes by itself: until then nobody could see its countdown or hold it. The rule, then the real server on a clock of our own.
 import test, { mock } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { autoAt, createPauses, dueNow, STALE_MS } from '../server/auto-send.mjs'
+import { autoAt, createPauses, createWakeCheck, dueNow, STALE_MS } from '../server/auto-send.mjs'
 import { makeAccountHome } from './fixtures/account-home.mjs'
 
 const T = 1_800_000_000_000, S = 1000, MIN = 60_000
@@ -58,6 +58,32 @@ test('a change while the pointer is over the pop-up: the full time, and earlier 
   assert.equal(autoAt(p.apply(item(), change + 5 * S), 10, change + 5 * S, change), change + 14 * S, 'only the 4 s since the change')
 })
 
+/** The wakes noticed when a timer looks at these moments (ms after T). */
+function wakes(looks) {
+  const seen = [], check = createWakeCheck((now) => seen.push(now - T), T)
+  for (const at of looks) check(T + at)
+  return seen
+}
+const every2s = (from, n) => Array.from({ length: n }, (_, i) => from + i * 2 * S)
+
+for (const [name, slept, goes] of [['5 min', 5 * MIN, true], ['11 min', 11 * MIN, false]]) {
+  test(`the computer slept ${name}: a message written just before ${goes ? 'has its full time after the wake' : 'is too old and waits for the owner'}`, () => {
+    const wake = 4 * S + slept
+    assert.deepEqual(wakes([...every2s(2 * S, 2), ...every2s(wake, 60)]), [wake], 'noticed once, at the first look')
+    const at = T + wake, written = item({ createdAt: T + S })
+    assert.equal(dueNow([written], 15, at, T).length === 1, goes, 'before: gone at the first look, unless it is too old')
+    assert.equal(autoAt(written, 15, at, at), goes ? at + 15 * S : null)
+  })
+}
+
+test('awake all the time, a timer that comes 3 s late, a clock set back: no wake', () => {
+  assert.deepEqual(wakes(every2s(2 * S, 5000)), [])
+  assert.deepEqual(wakes([2 * S, 7 * S, 9 * S, 14 * S]), [])
+  assert.deepEqual(wakes([2 * S, 12 * S]), [], '10 s is not a sleep yet')
+  assert.deepEqual(wakes([2 * S, 12 * S + 1]), [12 * S + 1])
+  assert.deepEqual(wakes([2 * S, -MIN, -MIN + 2 * S]), [])
+})
+
 /** The real server on a data folder with waiting messages. `at(ms)` sets the clock, `restart()` is a new server. */
 async function gateway(run) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agentville-full-time-'))
@@ -99,6 +125,12 @@ readline.createInterface({ input: process.stdin }).on('line', (l) => { const m =
       const { outbox, awaiting } = (await (await fetch(`${base}/api/agents`, { headers: { origin: base } })).json()).gateway
       return Object.fromEntries([...outbox.map((o) => [o.id, o.autoAt]), ...awaiting.map((m) => [m.key, m.deadline])])
     },
+    /** What is on disk now, without another look. */
+    routed: () => new Map(JSON.parse(fs.readFileSync(path.join(dataDir, 'gateway-routed.json'), 'utf8'))),
+    gone: () => fs.existsSync(log),
+    /** The timers' own looks, as they run every 2 s (send) and 10 s (route). */
+    send: () => server.sendTick(),
+    route: () => server.routeTick(),
     /** What has gone after the server has looked once more. */
     async sent() { await server.autoSendOutbox(); return fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n') : [] },
     async states() { await server.routeGatewayMail(); return Object.fromEntries(JSON.parse(fs.readFileSync(path.join(dataDir, 'gateway-routed.json'), 'utf8')).map(([k, r]) => [k, r.status])) },
@@ -174,3 +206,74 @@ test('the server: incoming messages, after a start and after each change', () =>
   g.at(now + 9 * MIN)
   assert.deepEqual(await g.states(), all('auto-rejected'))
 }))
+
+for (const first of ['send', 'route']) {
+  test(`the server: after a sleep each message has its full time, whichever timer comes first (${first})`, () => gateway(async (g) => {
+    const mail = { key: 'm-1', tag: 'history', kind: 'message', exchangeId: 'ex-1', from: 'robin', subject: 'm-1', tier: 'fyi', body: 'b', replyToken: null, receivedAt: T, readBy: [] }
+    g.put('gateway-route-settings.json', { autoSendSeconds: 15, autoMinutes: 2 })
+    g.put('gateway-mail.json', { messages: [mail], offsets: {} })
+    g.put('gateway-routed.json', [['m-1', { status: 'awaiting', deadline: T + 2 * MIN, decision: 'reject', reason: 'spam', at: T }]])
+    g.put('gateway-outbox.json', [g.ask('goes', T), g.ask('held', T), g.ask('too old', T - STALE_MS)])
+    await g.restart()
+    g.at(T + 2 * S)
+    await g.send()
+    await g.post('outbox/pause', { ids: ['goes'], paused: true }) // the pointer was on the pop-up as the lid closed
+    const wake = T + 3 * S + 5 * MIN
+    g.at(wake)
+    await g[first](); await g.send(); await g.route()
+    assert.deepEqual(await g.shown(), { goes: wake + 15 * S, held: wake + 15 * S, 'too old': null, 'm-1': wake + 2 * MIN }, 'the page counts to the new times')
+    assert.deepEqual([await g.sent(), await g.states()], [[], { 'm-1': 'awaiting' }])
+    for (let s = 2; s <= 14; s += 2) { g.at(wake + s * S); await g.send(); if (s === 4) await g.post('outbox/hold', { id: 'held' }) }
+    assert.deepEqual(await g.sent(), [])
+    g.at(wake + 15 * S)
+    await g.send()
+    assert.deepEqual(await g.sent(), ['goes'], 'on time, and only the one nobody held')
+    for (let s = 17; s < 120; s += 2) { g.at(wake + s * S); await g.send() }
+    assert.deepEqual(await g.states(), { 'm-1': 'awaiting' })
+    g.at(wake + 2 * MIN)
+    await g.route()
+    assert.deepEqual([await g.sent(), await g.states()], [['goes'], { 'm-1': 'auto-rejected' }])
+  }))
+}
+
+/** The looks of both timers for `ms` after `from`: up to 50 ms late each time, as timers are, and once the 2 s one is 3 s late. */
+function looks(from, ms) {
+  const out = []
+  for (const [timer, every] of [['send', 2 * S], ['route', 10 * S]]) {
+    for (let at = from, i = 1; ; i++) {
+      at += every + (i * 37) % 51 + (timer === 'send' && i === 400 ? 3 * S : 0)
+      if (at > from + ms) break
+      out.push({ at, timer })
+    }
+  }
+  return out.sort((a, b) => a.at - b.at)
+}
+
+for (const first of [null, 'send', 'route']) {
+  const slept = first ? `, after a sleep of 5 min (${first} first)` : ''
+  test(`the server: an hour awake with late timers and no other restart of the time, in and out${slept}`, () => gateway(async (g) => {
+    const mail = { key: 'm-1', tag: 'history', kind: 'message', exchangeId: 'ex-1', from: 'robin', subject: 'm-1', tier: 'fyi', body: 'b', replyToken: null, receivedAt: T, readBy: [] }
+    g.put('gateway-route-settings.json', { autoSendSeconds: 3600, autoMinutes: 60 })
+    g.put('gateway-mail.json', { messages: [mail], offsets: {} })
+    g.put('gateway-routed.json', [['m-1', { status: 'awaiting', deadline: T + 60 * MIN, decision: 'reject', reason: 'spam', at: T }]])
+    g.put('gateway-outbox.json', [g.ask('out', T)])
+    await g.restart()
+    let from = T
+    if (first) {
+      for (const { at, timer } of looks(T, MIN)) { g.at(at); await g[timer]() }
+      from = T + 6 * MIN
+      g.at(from)
+      await g[first]()
+    }
+    const went = {}
+    for (const { at, timer } of looks(from, 60 * MIN + 15 * S)) {
+      g.at(at)
+      await g[timer]()
+      if (g.gone()) went.out ??= at - from
+      if (g.routed().get('m-1').status !== 'awaiting') went.in ??= at - from
+    }
+    // At the first look of its own timer after the hour.
+    assert.ok(went.out >= 60 * MIN && went.out < 60 * MIN + 2.1 * S, `the outgoing one after ${went.out} ms`)
+    assert.ok(went.in >= 60 * MIN && went.in < 60 * MIN + 10.1 * S, `the incoming one after ${went.in} ms`)
+  }))
+}
