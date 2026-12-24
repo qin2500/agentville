@@ -21,7 +21,7 @@
  *   accounts names none: only once somebody gets a reply there, or the agent is on another login;
  * - when the network cut it off (`netStopAt`): the network works again. That has to be known: from a reply any agent got since the
  *   last such error, else from `online()`, and in two ticks in a row since it was cut off, as a moment of network would only
- *   cost each a try;
+ *   cost each a try. Only while auto-switch is on (`auto()`), unlike the other stops;
  * - no handoff owns it (`owner(id, stopAt)` is 'pause': a non-terminal or done handoff, or a hand-back that
  *   already resumed it, means the handoff flow resumes it, never this module);
  * - it did not get a "continue" in the last REPEAT_MS: an agent that stops again right after one is left to the
@@ -85,11 +85,11 @@ export function stoppedAgents(agents, { told = {}, now = Date.now(), selfId = nu
  * `over(agent, told)`: the time (ms) its limit was reset, true when it may go on for another reason (it was refused on the login
  * before, others get replies), which doesn't clear its tries, or 0 while the refusal stands;
  * `early(agent)`: a "continue" now would be lost or refused (autoswitch.mjs has both); `online()`: the network works, by a plain
- * request to the API;
+ * request to the API; `auto()`: auto-switch is on;
  * `onLimit(id, { tries, retryAt })`: that agent reached TRIES_MAX, once until its count starts again.
  */
 export function createLimitResume({ dataDir, agents, canRequest, readingAt = () => 0, changedAt = () => 0, blocked = () => null,
-  holding = () => false, owner = () => 'pause', over = () => 0, early = () => false, online = () => false, onLimit = () => {}, deliverTo, selfId = null, log = () => {}, now = Date.now,
+  holding = () => false, owner = () => 'pause', over = () => 0, early = () => false, online = () => false, auto = () => true, onLimit = () => {}, deliverTo, selfId = null, log = () => {}, now = Date.now,
   sleep = (ms) => new Promise((r) => setTimeout(r, ms)), repeatMs = REPEAT_MS, settleMs = SETTLE_MS, maxTries = MAX_TRIES,
   staggerMs = STAGGER_MS, text = RESUME_TEXT }) {
   const file = path.join(dataDir, 'limit-resume.json')
@@ -224,7 +224,7 @@ export function createLimitResume({ dataDir, agents, canRequest, readingAt = () 
       && ownerOf(a.id, a.stopAt) === 'pause' // a handoff owns it otherwise: only the hand-back resumes it
     const waiting = first.filter(due)
     if (!waiting.length) return []
-    if (waiting.some((a) => a.net)) netWorked = await netWorks(all)
+    if (waiting.some((a) => a.net) && await safe(auto, false)) netWorked = await netWorks(all)
     const reaches = (a) => !a.net || (netWorked > 0 && worked > a.stopAt)
     if (!waiting.some(reaches)) return []
     // Re-check against a fresh scan: still stopped, still messageable.

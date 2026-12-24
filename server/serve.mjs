@@ -738,7 +738,7 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
     blocked: async () => (await sampler.info()).blocked,
     // Not in the middle of a switch either: its restarts would cut the answer short.
     holding: () => usagePause.holding() || Boolean(sendingBlocked()) || dryRun() || account.isBusy(),
-    over: (a, told) => sampler.over(a, told), early: (a) => sampler.early(a), online: () => account.accounts.reachable(),
+    over: (a, told) => sampler.over(a, told), early: (a) => sampler.early(a), online: () => account.accounts.reachable(), auto: async () => (await sampler.info()).enabled,
     onLimit: (id, { tries, retryAt }) => raiseNotice([id], { title: 'No answer', message: `Told to continue ${tries} times without an answer. It is not asked again before ${new Date(retryAt).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })}; a message from you starts it sooner.` }),
     // A handoff in flight, done, or undone after the stop owns the agent: only the hand-back resumes it.
     owner: (id, since) => (handoffs?.inFlight(id) ? 'pending' : handoffs?.resumeOwner ? handoffs.resumeOwner(id, since) : 'pause'),

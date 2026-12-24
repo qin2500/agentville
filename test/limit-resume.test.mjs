@@ -218,6 +218,18 @@ test('a reply on any agent since the last such error shows that the network work
   assert.deepEqual([await w.tick(), w.checks], [['busy'], checks], 'no matter for a job stopped for another reason')
 })
 
+test('auto-switch off: a job the network cut off is not told, and nobody asks for the network; one stopped for another reason is', async () => {
+  let on = false
+  const w = cutOff(1, { auto: async () => { if (on === null) throw new Error('boom'); return on } })
+  w.up = true
+  w.agents.push(job('claude-code:busy', { tempStop: { at: w.t, retryAt: w.t + 30_000 } }), job('claude-code:out', { limitStopAt: w.t }))
+  assert.deepEqual([await w.tick(), await w.tick(), await w.tick(REPEAT_MS)], [['busy', 'out'], [], []])
+  on = null
+  assert.deepEqual([await w.tick(), w.checks], [[], 0], 'nor when it is not known')
+  on = true
+  assert.deepEqual([await w.tick(), await w.tick()], [[], ['0']], 'on again: twice in a row')
+})
+
 test('the network goes away again while they are told: the rest wait', async () => {
   const n = 2 * NET_FRESH_MS / STAGGER_MS, w = cutOff(n)
   w.up = true

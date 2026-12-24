@@ -386,7 +386,7 @@ list its children's new ids. At most 2 run at once, 2 s apart (like `usage-pause
 - `sub-limit` and the stale-login nudges skip agents whose `handoff.state` is non-terminal.
 - `limit-resume` (Claude only) is the safety net: once usage is back it sends the resume text once to any live
   top-level agent still stopped on the limit, whether or not a switch or a pause saw the outage. It does the same for
-  one that the network cut off, once the network works again. It asks the same
+  one that the network cut off, once the network works again (only while auto-switch is on). It asks the same
   `resumeOwner` (plus `inFlight`) and stays silent unless the answer is `pause`. Every other path that sends a
   "continue" calls its `noteSent`, so no stop is answered twice.
 - The automatic hand-back waits for the source provider's raw "out" signal (its `episode`) to clear, not only for

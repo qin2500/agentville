@@ -327,9 +327,8 @@ test('with auto-switch off a throttled job is still told to continue: that is no
   assert.deepEqual([w.got, w.probes()], [{ [J1]: [RESUME_TEXT], [J2]: [], [J3]: [] }, []])
 })
 
-test('jobs the network cut off are told to continue once the API host answers again, also with auto-switch off', async (t) => {
+test('jobs the network cut off are told to continue once the API host answers again; with auto-switch off nobody is', async (t) => {
   const w = await world(t), host = process.env.AGENTVILLE_ANTHROPIC_API
-  await w.autoSwitch(false)
   process.env.AGENTVILLE_ANTHROPIC_API = 'http://127.0.0.1:1' // nothing answers there
   w.pass(MIN)
   w.fails(J1, "API Error: Can't reach the API server — check your internet or DNS (ENOTFOUND)")
@@ -338,6 +337,10 @@ test('jobs the network cut off are told to continue once the API host answers ag
   assert.deepEqual(w.got, { [J1]: [], [J2]: [], [J3]: [] })
   assert.deepEqual(shown(await w.agents()), [])
   process.env.AGENTVILLE_ANTHROPIC_API = host
+  await w.autoSwitch(false)
+  for (let i = 0; i < 3; i++) { await w.tick(); w.pass(MIN) }
+  assert.deepEqual(w.got, { [J1]: [], [J2]: [], [J3]: [] }, 'auto-switch is off')
+  await w.autoSwitch(true)
   await w.tick()
   assert.deepEqual(w.got[J1], [], 'it must last a minute')
   for (let i = 0; i < 3; i++) { await w.tick(); w.pass(MIN) }
