@@ -3,7 +3,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { test, expect } from './fixtures.mjs'
-import { clearStorage, HOME, IDS, claudeId, row, clearOverrides, openMenu, prepareHome, startServer, nextPort, tmpDir, teamView, clickActing } from './helpers.mjs'
+import { clearStorage, HOME, IDS, claudeId, row, clearOverrides, openMenu, prepareHome, startServer, nextPort, tmpDir, teamView, clickActing, villagerPoint } from './helpers.mjs'
 
 const ID = claudeId('leadBlocked') // "DB Lead", a background job → `claude attach <short>`
 const OTHER = claudeId('leadCi') // "CI Lead", also a job
@@ -125,11 +125,7 @@ test('double-clicking a villager opens it in the built-in terminal', async ({ pa
   test.skip(testInfo.project.name === 'mobile', 'desktop layout')
   await page.locator('#cv').focus()
   for (let i = 0; i < 3 && (await page.evaluate(() => window.villageDebug().zoom)) < 2; i++) await page.keyboard.press('+')
-  // Screen position of the agent's sprite, from the debug view (world px -> canvas CSS px).
-  const pt = await page.evaluate((id) => {
-    const d = window.villageDebug(), h = d.hits.find((x) => x.id === id), v = d.view, cv = document.getElementById('cv').getBoundingClientRect()
-    return h && { x: cv.left + (h.x + h.w / 2 - v.vx) * v.k * v.px, y: cv.top + (h.y + h.h / 2 - v.vy) * v.k * v.px }
-  }, ID)
+  const pt = await villagerPoint(page, ID) // waits until the new zoom is drawn: a click measured on the picture before it misses
   expect(pt, 'the agent is on screen').toBeTruthy()
   await page.mouse.dblclick(pt.x, pt.y)
   await expect(page.locator('#stage')).toBeVisible()
