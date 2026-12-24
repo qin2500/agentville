@@ -14,7 +14,7 @@ import { isLocalRequest } from './local-request.mjs'
 import { defaultDataDir } from './datadir.mjs'
 import { createNotifications, parseNotify, resolveSession } from './notify.mjs'
 import { createWorldPlan, worldPlanRoute } from './world-plan.mjs'
-import { build, dropQuiet, QUIET_REMOVE_MS } from './classify.mjs'
+import { build, dropQuiet, QUIET_REMOVE_MS, REASONS } from './classify.mjs'
 import { createStore } from './overrides.mjs'
 import { createLoops } from './loops.mjs'
 import { createHelper } from './helper.mjs'
@@ -1424,7 +1424,9 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
         const snap = await snapshot()
         const a = snap.agents.find((x) => x.id === decodeURIComponent(tj[1]))
         const fresh = !since || (snap.serverTime || 0) > since + 1500
-        const state = !fresh ? 'pending' : !a ? 'gone' : a.live ? 'live' : a.lifecycle === 'stopped' ? 'stopped' : 'pending'
+        // The snapshot has no lifecycle, only what `classify` made of it.
+        const stopped = a?.bucket === 'resting' && a.reason === REASONS.stopped
+        const state = !fresh ? 'pending' : !a ? 'gone' : a.live ? 'live' : stopped ? 'stopped' : 'pending'
         return send(res, 200, { state })
       }
       const tm = /^\/api\/term\/([^/]+)(\/popout)?$/.exec(url.pathname)

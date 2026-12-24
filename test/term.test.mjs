@@ -530,3 +530,15 @@ test('attaching mid-stream gets a snapshot: the alternate screen and the mouse m
     assert.equal(c2.out.split('echo: after snap').length, 2)
   } finally { await srv.stop(id); await srv.close() }
 })
+
+test('a pane whose job was stopped hears it at once, instead of "restarting" until it gives up', async () => {
+  const srv = await ownServer()
+  const file = path.join(claudeHome, 'jobs', 'aaaaaaa1', 'state.json')
+  const before = fs.readFileSync(file, 'utf8')
+  const job = async () => (await (await fetch(`${srv.b}/api/term/${encodeURIComponent(cc(ids.job))}/job`)).json()).state
+  try {
+    assert.equal(await job(), 'pending', 'it is not running, but nobody stopped it')
+    fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(before), state: 'stopped', updatedAt: new Date().toISOString() }))
+    await until(async () => (await job()) === 'stopped')
+  } finally { fs.writeFileSync(file, before); await srv.close() }
+})
