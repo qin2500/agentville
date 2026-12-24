@@ -378,6 +378,8 @@ export const POOL_RETRY_MS = 30 * 60e3
 export const POOL_STOP_MS = 5 * 3600e3
 /** A refusal on the pool counts at once when every agent on it is stopped; else after this long, if none got a reply since. */
 export const POOL_DOUBT_MS = 5 * 60e3
+/** For so long after a free reset was used, the usage may still say what it said before. */
+export const RESET_SHOWS_MS = 10 * 60e3
 /**
  * With everyone stopped or waiting, one agent is asked to go on, or nothing would show that requests work again: once what
  * refused them was reset, this often on a pool that named no reset, and never sooner than PROBE_GAP_MS after the last one
@@ -457,6 +459,14 @@ const RESET_DROP = 5 // usage never falls within a window: this many points less
 const WINDOW_MS = { fiveHour: 5 * 3600e3, weekly: 7 * 24 * 3600e3 }
 /** The window a harness limit string names: 'weekly', 'fiveHour', or null when it names none. */
 const limitWindow = (text) => (/\bweekly\b/i.test(text) ? 'weekly' : /\b(session|5-hour|five-hour)\b/i.test(text) ? 'fiveHour' : null)
+/**
+ * Reading `x` with those `windows` that still read as used (from 50 %, where free-reset.mjs confirmed() draws the line too) taken as
+ * unused: a free reset has cleared them since. `was`: which ones, so the first reading that shows it is still seen as the drop. Pure.
+ */
+const refilled = (x, windows) => {
+  const old = windows.filter((k) => x?.[k]?.used >= 50)
+  return old.length ? { ...x, was: old, ...Object.fromEntries(old.map((k) => [k, { ...x[k], used: 0, resetsAt: null }])) } : x
+}
 /**
  * When the window that refused agent `a` was reset on the active account since (ms), so its stop says nothing any more; 0:
  * it wasn't. `u`: a good reading of that account; `seen`: { fiveHour, weekly }, when its usage was last seen dropping. The
@@ -1222,15 +1232,18 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     const loginExpired = loginDead(u) || tokenDead || authLate.length > 0
     if (loginExpired) latest.loginExpired = true // the dead-login notice (afterTick) sees every kind of evidence
     const authHit = loginExpired ? authStops.map((a) => a.id) : []
+    // A free reset refilled this account a moment ago: a window it cleared that still reads as used is one from before it (resetFirst).
+    const late = lateReset(at), cleared = late?.outcome === 'used' && late.id === u.id ? late.cleared || Object.keys(WINDOW_MS) : []
+    const sinceReset = (x) => refilled(x, cleared)
     // The active account's good readings while it is out or a job is stopped: usage dropping between two of them is a reset
     // (its own or a free one). Persisted, so a restart in between still sees it. `since`: only ever this stay on the account.
     if (readGood && u.id) {
       const before = state.outRead?.id === u.id && state.outRead.since === since ? state.outRead : null
       const seen = state.resetSeen?.id === u.id ? state.resetSeen : { id: u.id }
-      const dropped = Object.keys(WINDOW_MS).filter((k) => !u[k]?.none && before?.[k]?.used - u[k]?.used >= RESET_DROP) // `none`: the reply left the window out
+      const dropped = Object.keys(WINDOW_MS).filter((k) => !u[k]?.none && (before?.[k]?.used - u[k]?.used >= RESET_DROP || (before?.was?.includes(k) && u[k]?.used < 50))) // `none`: the reply left the window out
       // `early`: the week started again before its own end, so it was a free reset, which lifts one model's limit too.
-      if (dropped.length) state.resetSeen = { ...seen, ...Object.fromEntries(dropped.map((k) => [k, at])), ...(dropped.includes('weekly') && before.weekly.resetsAt > at && { early: at }) }
-      lastGood = { id: u.id, since, fiveHour: u.fiveHour, weekly: u.weekly }
+      if (dropped.length) state.resetSeen = { ...seen, ...Object.fromEntries(dropped.map((k) => [k, at])), ...(dropped.includes('weekly') && (before.weekly.resetsAt > at || before.was?.includes('weekly')) && { early: at }) }
+      lastGood = sinceReset({ id: u.id, since, fiveHour: u.fiveHour, weekly: u.weekly })
       const next = state.stuck || stops.length || refused.length ? lastGood : undefined
       if (JSON.stringify(next) !== JSON.stringify(state.outRead)) { state.outRead = next; await save() }
     }
@@ -1238,11 +1251,11 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     const outNow = (x) => Boolean(hardOut(reserveFor(x, u.id, lowOf(list), company, reservesOf(list)), false, tuning))
     const held = kept && !loginExpired ? fresh(kept, at) : null
     const stillOut = Boolean(held && outNow(held))
-    const passed = held && !stillOut ? Object.keys(WINDOW_MS).filter((k) => kept[k]?.resetsAt <= at).map((k) => [k, kept[k].resetsAt]) : []
+    const passed = held && !stillOut ? Object.keys(WINDOW_MS).filter((k) => kept[k]?.resetsAt && kept[k].resetsAt <= at).map((k) => [k, kept[k].resetsAt]) : []
     // When what refused an agent was reset: by the refusal's own word, by the readings, or by the reset the last good one named.
     // One model's limit is no window of the reading: only a free reset can end it early, not the week's own end.
     const seen = { ...(state.resetSeen?.id === u.id && state.resetSeen), ...Object.fromEntries(passed) }
-    const good = readGood ? u : held && !stillOut ? held : null
+    const good = readGood ? sinceReset(u) : held && !stillOut ? held : null
     const resetAt = (a) => {
       if (a.refusedReset && a.refusedReset <= at) return a.refusedReset
       const t = refusedAt(a)
@@ -1287,8 +1300,9 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     // A window whose reset has passed counts as unused (a held-over reading can predate it): otherwise a stale 100 %
     // keeps "waiting for the 5-hour reset" alive past the reset and the stopped jobs get "continue" every tick.
     // Never on a company seat: its reading is taken as it is (companyBlock judges its age), or as none when unread.
-    const eff = held && (stillOut || (online && !blind)) ? held : seat.company ? (seat.unread ? null : u) : extrapolate(fresh(u, at), { ageMs, perHour: pace.perHour, ratio: pace.ratio })
-    const projectedMs = pace.fiveEtaMs
+    const read = held && (stillOut || (online && !blind)) ? held : seat.company ? (seat.unread ? null : u) : extrapolate(fresh(u, at), { ageMs, perHour: pace.perHour, ratio: pace.ratio })
+    const eff = sinceReset(read)
+    const projectedMs = eff === read ? pace.fiveEtaMs : null
     // A limit stop soon after an account-to-account switch, with room on the active account: the job went
     // out on the old login (Claude's 30 s credential cache). Not a reason to switch again. Once the cache
     // has expired, each such job gets one "continue" for this switch; a job that stops on the limit again
@@ -1550,27 +1564,42 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
 
   /** Accounts a free reset is never spent on: company seats (their own last-resort rules), quarantine ones on the work Wi-Fi. */
   const resetSkip = (company, base) => new Set([...company, ...(base.onWork && base.quarantine ? base.quarantine : [])])
+  /** The last automatic free reset, if it was used (or may have been: 'unconfirmed') less than RESET_SHOWS_MS ago: the usage may not show it yet. */
+  const lateReset = (at) => { const l = state.lastReset; return l && ['used', 'unconfirmed'].includes(l.outcome) && at >= l.at && at - l.at < RESET_SHOWS_MS ? l : null }
   const resetTried = new Map() // account id -> when an automatic attempt there used nothing, or lifted a model's limit (free-reset.mjs RESET_RETRY_MS)
 
   /**
    * Every account is out: spend a free reset (free-reset.mjs pickReset: the grant ending soonest, on an account it
    * refills) and go there, before the pool. Where most of the agents `up` can't go on for a model's limit, only one that lifts
-   * the limits of all the models they use there too. At most two attempts per tick (each runs Claude Code for up to a minute).
+   * the limits of all the models they use there too. At most two attempts per tick (each runs Claude Code for up to a minute),
+   * and none for RESET_SHOWS_MS after one that was used or may have been, unless something else keeps the fleet from working on that
+   * account (a login that died, a window it didn't clear). A refusal since that names its window doesn't count while the usage still
+   * shows the old numbers: nobody can tell then whether it is about the time before. If it is really out again, that ends after these minutes.
    * Returns the tick's result, or null when no reset was used (the caller goes on to the pool, or says blocked).
    * `state.lastReset` records the latest attempt for the menu.
    */
   async function resetFirst({ at, from, info, all, why, skip, up }) {
     if (!freeReset || provider !== 'claude') return null
     const labels = new Map((await account.accounts.load()).map((a) => [a.id, a.label]))
-    if (state.lastReset?.models) resetTried.set(state.lastReset.id, state.lastReset.at)
+    if (state.lastReset?.models || state.lastReset?.outcome === 'unconfirmed') resetTried.set(state.lastReset.id, state.lastReset.at) // also after a restart
+    // Not while the usage may still have to show the last one, or they would go one after the other. For one used on this login
+    // decideTick knows that: something else keeps them from working here.
+    const late = lateReset(at)
+    if (late && !(late.outcome === 'used' && late.id === from)) return null
     for (let n = 0; n < 2; n++) {
       const pick = pickReset({ accounts: (all?.accounts || []).map((x) => (mostOut(x.id, x, up, at) ? { ...x, modelsOut: inUse(up).filter((m) => modelOutOn(x.id, x, m, at)) } : x)), skip, tried: resetTried, now: at })
       if (!pick) return null
       let r
       try { r = await freeReset.spend(pick.id, pick.grant.id) } catch (e) { r = { outcome: 'failed', message: e?.message || 'Failed' } }
       const label = labels.get(pick.id) || ''
-      state.lastReset = { at, id: pick.id, label, grant: pick.grant.label, outcome: r.outcome, message: r.message, auto: true }
-      if (r.outcome !== 'used') { resetTried.set(pick.id, at); await save(); continue }
+      const cleared = Object.keys(WINDOW_MS).filter((k) => refills(pick.grant, [k]))
+      state.lastReset = { at, id: pick.id, label, grant: pick.grant.label, outcome: r.outcome, message: r.message, auto: true, ...(r.outcome === 'used' && { cleared }) }
+      if (r.outcome !== 'used') {
+        resetTried.set(pick.id, at)
+        await save()
+        if (r.outcome === 'unconfirmed') return null // it may have been used: no other one until that is clear
+        continue
+      }
       if (pick.models) { // its models' limits too: no reading may show that, so the next one waits like after one that did nothing
         const done = now() // it took a while: what was refused meanwhile is over too
         delete state.modelOut[pick.id]
@@ -1580,8 +1609,11 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
       if (pick.id === from) { // the active account itself was refilled: stay
         // What was refused until now is over in the windows it clears. The readings may not show that: without one from before the reset none
         // drops, and the week can keep its end.
-        const done = now(), cleared = Object.keys(WINDOW_MS).filter((k) => refills(pick.grant, [k]))
+        const done = now()
         state.resetSeen = { ...(state.resetSeen?.id === from && state.resetSeen), id: from, ...Object.fromEntries(cleared.map((k) => [k, done])) }
+        // Nor may the last good reading, from before the reset, say that it is out, however long none follows.
+        lastGood = refilled(lastGood, cleared)
+        state.outRead = refilled(state.outRead, cleared)
         state.last = { at, from, to: from, fromLabel: label, toLabel: label, why: 'free_reset', note: `free reset used on ${label || 'this account'}` }
         await save()
         return { action: 'none', why: 'free reset used', result: state.last }

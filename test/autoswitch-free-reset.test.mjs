@@ -8,7 +8,8 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { createSampler, POOL_NOTE } from '../server/autoswitch.mjs'
-import { RESET_RETRY_MS } from '../server/free-reset.mjs'
+import { RESET_RETRY_MS, spendReset } from '../server/free-reset.mjs'
+import { useLimitReset } from '../server/limit-reset.mjs'
 
 const NOW = 1_800_000_000_000
 const MIN = 60e3, H = 3600e3, DAY = 24 * H
@@ -107,6 +108,24 @@ test('a reset that is not used, no pool: blocked as before; retried only after R
     assert.equal(r.spent.length, 1, 'not again within the retry time')
     r.advance(RESET_RETRY_MS); d = await r.sampler.tick()
     assert.equal(r.spent.length, 2)
+  } finally { r.done() }
+})
+
+test('Claude Code gives no answer after "Yes": the second account is not tried, nor the first one again', async () => {
+  let yes = 0, show
+  const spawnPty = () => ({ onData: (f) => { show = f; f('❯ ') }, onExit: () => {}, kill: () => {}, write: (k) => { if (k === '\r') show('Use a full reset?\n ❯ 1. Yes, use my full reset\n   2. No, keep it\n'); else if (k === '1') yes++ } })
+  const spend = (id, env) => spendReset({ id, bin: async () => '/fake/claude', use: (o) => useLimitReset({ ...o, spawnPty, startupMs: 500, timeoutMs: 800 }),
+    accounts: { load: async () => [{ id, label: id }], slotLogin: async () => ({ accessToken: 'at', refreshToken: 'rt' }), saveSlotLogin: async () => {}, readingFor: async () => env.usage.get(id) } })
+  const r = rig({ spend })
+  try {
+    r.env.usage.set('A', withReset(r.env.usage.get('A'), grant({ endsAt: NOW + DAY })))
+    r.env.usage.set('B', withReset(r.env.usage.get('B'), grant({ endsAt: NOW + 2 * DAY })))
+    await r.sampler.tick()
+    r.advance(MIN); await r.sampler.tick()
+    assert.deepEqual([r.spent.map((x) => x[0]), yes, r.calls], [['A'], 1, []])
+    const { lastReset } = await r.sampler.info()
+    assert.equal(lastReset.outcome, 'unconfirmed')
+    assert.match(lastReset.message, /may have been used/)
   } finally { r.done() }
 })
 

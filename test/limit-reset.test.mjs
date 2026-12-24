@@ -80,6 +80,31 @@ test('no answer: failed after the timeout', { skip }, async () => {
   assert.match(r.message, /did not answer/)
 })
 
+for (const [script, how] of [['yes-silent', 'no answer'], ['yes-exit', 'Claude Code stops']]) test(`${how} after "Yes": it may have been used, so unconfirmed`, { skip }, async () => {
+  const { r, sent } = await run(script, { timeoutMs: 1500 })
+  assert.equal(sent.filter((x) => x.stage === 'confirm' && x.k === '1').length, 1)
+  assert.equal(r.outcome, 'unconfirmed')
+  assert.match(r.message, /may have been used/)
+})
+
+/** Claude Code without a terminal: it asks, and `onYes` is what happens once it has the "Yes". */
+const asks = (onYes) => () => {
+  let show
+  return { onData: (f) => { show = f; f('❯ ') }, onExit: () => {}, kill: () => {}, write: (k) => { if (k === '\r') show('Use a full reset?\n ❯ 1. Yes, use my full reset\n   2. No, keep it\n'); else if (k === '1') onYes() } }
+}
+
+test('an error after "Yes": unconfirmed too; before it, failed', async () => {
+  const boom = () => { throw new Error('EIO') }, o = { oauth: LOGIN, kind: 'full', bin: '/fake/claude', startupMs: 500, timeoutMs: 1500 }
+  assert.equal((await useLimitReset({ ...o, spawnPty: asks(boom) })).outcome, 'unconfirmed')
+  assert.equal((await useLimitReset({ ...o, spawnPty: boom })).outcome, 'failed')
+})
+
+test('a login that Claude Code removes after "Yes": expired, as before it', { skip }, async () => {
+  const { r } = await run('yes-expired', { timeoutMs: 1500 })
+  assert.equal(r.outcome, 'failed')
+  assert.match(r.message, /expired/)
+})
+
 test('a renewed login is handed back', { skip }, async () => {
   const { r } = await run('rotate')
   assert.equal(r.outcome, 'used')

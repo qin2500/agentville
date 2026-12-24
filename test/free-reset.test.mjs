@@ -128,6 +128,15 @@ test('spendReset: Claude Code says used but Anthropic does not show it yet -> un
   const accounts = fakeAccounts({ readings: [acct('a', 10, 99), acct('a', 10, 99)] })
   const r = await spendReset({ id: 'a', accounts, use: async () => ({ outcome: 'used', message: 'Reset used', oauth: null }), bin: async () => '/bin/claude' })
   assert.equal(r.outcome, 'unconfirmed')
+  assert.match(r.message, /ran the reset/)
+})
+
+test('spendReset: nobody knows whether it was used -> unconfirmed, and no word that it ran', async () => {
+  const use = async () => ({ outcome: 'unconfirmed', message: 'It may have been used', oauth: null })
+  const r = await spendReset({ id: 'a', accounts: fakeAccounts({ readings: [acct('a', 10, 99), acct('a', 10, 99)] }), use, bin: async () => '/bin/claude' })
+  assert.deepEqual([r.outcome, r.message], ['unconfirmed', 'It may have been used'])
+  const seen = await spendReset({ id: 'a', accounts: fakeAccounts({ readings: [acct('a', 10, 99), acct('a', 0, 0, null)] }), use, bin: async () => '/bin/claude' })
+  assert.equal(seen.outcome, 'used', 'the usage shows it')
 })
 
 test('spendReset: nothing used is reported in Claude Code\'s words', async () => {
