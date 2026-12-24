@@ -11,7 +11,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { decide, createSampler, OUT_AT, SWITCH_AT, NO_TARGET_WHY, LAST_RESORT_NOTE, AUTO_POOL, POOL_NOTE, OFF_POOL_NOTE, POOL_RETRY_MS, COMPANY_OUT_AT } from '../server/autoswitch.mjs'
+import { decide, createSampler, OUT_AT, SWITCH_AT, NO_TARGET_WHY, LAST_RESORT_NOTE, AUTO_POOL, POOL_NOTE, OFF_POOL_NOTE, POOL_RETRY_MS, POOL_DOUBT_MS, POOL_STOP_MS, PROBE_EVERY_MS, PROBE_GAP_MS, COMPANY_OUT_AT, limitModel } from '../server/autoswitch.mjs'
 import { shouldPause } from '../server/usage-pause.mjs'
 
 const NOW = 1_800_000_000_000
@@ -159,10 +159,10 @@ test('on the pool with nothing to go to: stay, and say why', () => {
 })
 
 // ---- the sampler, with a fake account and clock ----
-function rig({ active, profile = 'personal', reading, usage, list, poolAvailable = true, switchFails = false, agents = [] }) {
+function rig({ active, profile = 'personal', reading, usage, list, poolAvailable = true, switchFails = false, agents = [], line = { restart: { jobs: [] } }, restartDue, sampler: extra = {} }) {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'village-auto-pool-'))
   const env = { active, profile, reading, usage, changeAt: NOW - 3 * H, switchFails, at: NOW }
-  fs.writeFileSync(path.join(dataDir, 'account-log.jsonl'), JSON.stringify({ at: NOW - 3 * H, action: 'switch', auto: true, to: active, restored: false }) + '\n')
+  fs.writeFileSync(path.join(dataDir, 'account-log.jsonl'), JSON.stringify({ at: NOW - 3 * H, action: 'switch', auto: true, to: active, restored: false, ...line }) + '\n')
   const calls = []
   const rows = (m) => ({ accounts: [...m].map(([id, x]) => ({ id, ...x })) })
   const account = {
@@ -170,6 +170,7 @@ function rig({ active, profile = 'personal', reading, usage, list, poolAvailable
     poolAvailable: async () => poolAvailable,
     lastChangeAt: async () => env.changeAt,
     isBusy: () => false,
+    restartDue,
     async switchTo(body, agents, meta) {
       calls.push({ body, meta })
       if (env.switchFails) throw new Error('boom')
@@ -185,8 +186,8 @@ function rig({ active, profile = 'personal', reading, usage, list, poolAvailable
     },
   }
   env.agents = agents
-  const sampler = createSampler({ dataDir, account, network: null, agents: async () => env.agents, now: () => env.at })
-  return { sampler, env, calls, done: () => fs.rmSync(dataDir, { recursive: true, force: true }) }
+  const sampler = createSampler({ dataDir, account, network: null, agents: async () => env.agents, now: () => env.at, ...extra })
+  return { sampler, env, calls, dataDir, done: () => fs.rmSync(dataDir, { recursive: true, force: true }) }
 }
 const LIST = [{ id: 'A', label: 'a', orgKind: 'personal' }, { id: 'B', label: 'b', orgKind: 'personal' }, { id: 'L', label: 'l', orgKind: 'personal', lowPriority: true }]
 
@@ -215,7 +216,7 @@ test('sampler: on the pool, only limit stops from agents already running on it m
   const stop = (id, limitStopAt, liveSince) => ({ id, live: true, bucket: 'stalled', limitStopAt, liveSince })
   const r = rig({ active: 'pool', profile: 'pool', list: LIST, usage: new Map([['A', OUT], ['B', OUT], ['L', LOW_OUT]]), agents: [
     stop('old-login', since + 10 * MIN, since - H), // never restarted: still on the old login
-    stop('carried', since + 20 * MIN + 2000, since + 20 * MIN), // a respawn carrying its old limit message forward
+    { ...stop('old-stop', since - 5 * MIN, since + 20 * MIN), refusals: [since - 5 * MIN], replyAt: since - H }, // restarted onto the pool; its stop is from before
   ] })
   try {
     await r.sampler.tick()
@@ -261,5 +262,413 @@ test('sampler: a failed switch to the pool is not retried within POOL_RETRY_MS, 
     await r.sampler.tick()
     assert.equal(r.calls.length, 1, 'no second try inside POOL_RETRY_MS')
     assert.ok((await r.sampler.info()).blocked)
+  } finally { r.done() }
+})
+
+// ---- what the agents on the pool show about it: one model at a time (login-evidence.mjs) ----
+const SINCE = NOW - 3 * H // rig: the pool came on then
+const ALL_OUT = new Map([['A', OUT], ['B', OUT], ['L', LOW_OUT]])
+/** A job on the pool: at work, its last reply 1 min ago. */
+const job = (id, extra = {}) => ({ id: `claude-code:${id}`, jobId: id, harness: 'claude-code', provider: 'claude', kind: 'job', role: 'lead', live: true, bucket: 'building', liveSince: SINCE + MIN, limitStopAt: 0, limitText: '', authStopAt: 0,
+  replyAt: NOW - MIN, replyModel: 'opus', refusals: [], refusedModel: '', refusedReset: null, tempStop: null, poolDownAt: 0, ...extra })
+/** The same, refused by the pool at `at` for its model; that is reset at `reset`. */
+const refused = (id, at, reset = null, extra = {}) => { const model = extra.replyModel ?? 'opus'; return job(id, { bucket: 'stalled', replyAt: at - H, refusals: [at], refusedModel: model, refusedReset: reset, limitStopAt: at, limitText: `Quota exhausted for ${model}`, ...extra }) }
+/** The sampler on the pool with these agents; `probed`: whom it asked, `notices`: what it said. */
+function onThePool(agents, extra = {}) {
+  const probed = [], notices = []
+  const r = rig({ active: 'pool', profile: 'pool', list: LIST, usage: ALL_OUT, agents, ...extra, sampler: { probe: async (id) => { probed.push(id.slice(12)); return extra.reach?.(id) ?? true }, notice: async (ids, n) => { notices.push({ ids, ...n }); return ids } } })
+  /** One tick `ms` later. -> [the pool is out, the fleet has nowhere to go] */
+  r.tick = async (ms = 0) => { r.env.at += ms; await r.sampler.tick(); return [r.sampler.reading().out, Boolean((await r.sampler.info()).blocked)] }
+  return { ...r, probed, notices }
+}
+
+test('the pool: every job on it refused, at once; one of several, only after POOL_DOUBT_MS without a reply', async () => {
+  const all = onThePool([refused('j1', NOW - MIN), refused('j2', NOW - MIN)])
+  const one = onThePool([refused('j1', NOW - MIN), job('j2', { replyAt: NOW - 2 * MIN })])
+  try {
+    assert.deepEqual(await all.tick(), [true, true])
+    assert.equal(await all.sampler.projection(), null, 'the pool has no windows to project')
+    assert.deepEqual(await one.tick(), [false, false])
+    one.env.agents[0].refusals.push(NOW + 3 * MIN) // it keeps trying: the wait counts from the first refusal
+    assert.deepEqual(await one.tick(POOL_DOUBT_MS - MIN - 1), [false, false])
+    assert.deepEqual(await one.tick(1), [true, true])
+    one.env.agents[1].replyAt = one.env.at
+    assert.deepEqual(await one.tick(MIN), [false, false], 'a reply ends it')
+  } finally { all.done(); one.done() }
+})
+
+test('the pool: opus out while a sonnet job gets replies is a limit of opus, not of the pool; a turn in progress is no reply', async () => {
+  const r = onThePool([refused('j1', NOW - H, NOW + H), refused('j2', NOW - H, NOW + H), job('s1', { replyModel: 'sonnet', replyAt: NOW - 20 * MIN })])
+  try {
+    assert.deepEqual(await r.tick(), [false, false])
+    r.env.agents[0].refusals.push(r.env.at) // opus is tried again; the sonnet job is busy, but never answered
+    assert.deepEqual(await r.tick(POOL_DOUBT_MS - 1), [false, false])
+    assert.deepEqual(await r.tick(1), [true, true])
+    r.env.agents[2].replyAt = r.env.at // it answers the message to wait: that says nothing about opus
+    assert.deepEqual(await r.tick(MIN), [true, true])
+    r.env.agents[0] = job('j1', { replyAt: r.env.at })
+    assert.deepEqual(await r.tick(MIN), [false, false], 'a reply from opus does')
+  } finally { r.done() }
+})
+
+test('the pool: a plain stop (no model named) is contradicted by any reply; both models out is the pool', async () => {
+  const plain = onThePool([refused('j1', NOW - H, null, { refusedModel: '', limitText: '' }), job('s1', { replyModel: 'sonnet', replyAt: NOW - 30 * MIN })])
+  const both = onThePool([refused('j1', NOW - H), refused('s1', NOW - H, null, { replyModel: 'sonnet' })])
+  try {
+    assert.deepEqual(await plain.tick(), [false, false])
+    assert.deepEqual(await both.tick(), [true, true])
+  } finally { plain.done(); both.done() }
+})
+
+test('the pool stays out without its stopped jobs, until nobody there uses that model', async () => {
+  const r = onThePool([refused('j1', NOW - H), job('j2', { bucket: 'active', replyAt: NOW - 2 * H }), job('s1', { bucket: 'active', replyModel: 'sonnet', replyAt: NOW - 2 * H })])
+  try {
+    assert.deepEqual(await r.tick(), [true, true])
+    r.env.agents.shift()
+    assert.deepEqual(await r.tick(MIN), [true, true])
+    r.env.agents.shift()
+    assert.deepEqual(await r.tick(MIN), [false, false])
+  } finally { r.done() }
+})
+
+test('the probe on the pool: one job, at the reset it named; PROBE_EVERY_MS after one that was refused again, and without a reset', async () => {
+  const r = onThePool([refused('j1', NOW - MIN, NOW + 30 * MIN), refused('j2', NOW - 2 * MIN, NOW + 29 * MIN), job('s1', { bucket: 'active', replyModel: 'sonnet', replyAt: NOW - 2 * H })])
+  try {
+    await r.tick(29 * MIN)
+    assert.deepEqual(r.probed, [], 'the last refusal is the one that counts')
+    await r.tick(MIN)
+    assert.deepEqual(r.probed, ['j1'])
+    r.env.agents[0] = refused('j1', r.env.at, r.env.at + 3 * MIN) // refused again, for three minutes
+    await r.tick(5 * MIN)
+    assert.deepEqual(r.probed, ['j1'])
+    await r.tick(PROBE_EVERY_MS - 5 * MIN - 1)
+    assert.deepEqual(r.probed, ['j1'], "that reset wasn't kept, so the next one doesn't count either")
+    await r.tick(1)
+    assert.deepEqual(r.probed, ['j1', 'j2'], 'the other one now, never the sonnet job')
+    r.env.agents[1] = refused('j2', r.env.at)
+    await r.tick(PROBE_EVERY_MS - MIN)
+    assert.equal(r.probed.length, 2)
+    await r.tick(MIN)
+    assert.deepEqual(r.probed, ['j1', 'j2', 'j1'])
+  } finally { r.done() }
+})
+
+test('the probe: a job that can\'t be reached is passed over, and none goes out with auto-switch off', async () => {
+  const r = onThePool([refused('j1', NOW - H, NOW), refused('j2', NOW - H, NOW)], { reach: (id) => id.endsWith('j2') })
+  const off = onThePool([refused('j1', NOW - H, NOW)])
+  try {
+    await r.tick()
+    assert.deepEqual(r.probed, ['j1', 'j2'])
+    await r.tick(MIN)
+    assert.equal(r.probed.length, 2)
+    await off.sampler.setEnabled(false)
+    assert.equal((await off.tick())[0], true, 'still known to be out')
+    assert.deepEqual(off.probed, [])
+  } finally { r.done(); off.done() }
+})
+
+test('a pool that is out is not entered again before the reset it named, or within POOL_STOP_MS without one', async () => {
+  for (const [reset, back] of [[NOW + 40 * MIN, 40 * MIN], [null, POOL_STOP_MS - MIN]]) {
+    const r = onThePool([refused('j1', NOW - MIN, reset)])
+    try {
+      await r.tick()
+      const out = u(w(100, 9 * H), w(OUT_AT, 3 * DAY))
+      Object.assign(r.env, { active: 'A', profile: 'personal', reading: out, changeAt: NOW, agents: [job('j1')], usage: new Map([['A', out], ['B', out], ['L', LOW_OUT]]) })
+      await r.tick(back - MIN)
+      assert.equal(r.calls.length, 0)
+      await r.tick(MIN)
+      assert.deepEqual(r.calls.map((c) => c.body.to), ['pool'])
+    } finally { r.done() }
+  }
+})
+
+test('the pool cannot sign in to its own accounts: one notice until a reply, no pause, nobody asked', async () => {
+  const r = onThePool([job('j1', { bucket: 'stalled', replyAt: NOW - H, poolDownAt: NOW - MIN }), job('j2', { bucket: 'stalled', replyAt: NOW - H })])
+  try {
+    for (let i = 0; i < 90; i++) assert.deepEqual(await r.tick(MIN), [false, false])
+    assert.deepEqual(r.notices.map((n) => n.title), ['Pool needs its administrator'])
+    assert.deepEqual(r.probed, [])
+    r.env.agents[1].replyAt = r.env.at
+    await r.tick(MIN)
+    r.env.agents[0].poolDownAt = r.env.at
+    await r.tick(MIN)
+    assert.equal(r.notices.length, 2, 'it worked in between: a new one')
+  } finally { r.done() }
+})
+
+test('a switch line from before the restarts were logged on their own cannot tell which jobs are on the pool: their stops count', async () => {
+  const r = onThePool([refused('j1', NOW - H, null, { liveSince: SINCE - MIN })], { line: {} })
+  try { assert.deepEqual(await r.tick(), [true, true]) } finally { r.done() }
+})
+
+test('early: a "continue" waits for the verdict on the pool, and for a restart that still comes', async () => {
+  const r = onThePool([refused('j1', NOW - MIN), job('j2')])
+  try {
+    await r.tick()
+    const [a] = r.env.agents
+    assert.equal(await r.sampler.early(a), true)
+    assert.equal(await r.sampler.early({ ...a, refusedReset: NOW + H }), false, 'its reset says when')
+    r.env.at += POOL_DOUBT_MS
+    assert.equal(await r.sampler.early(a), false)
+    assert.equal(await r.sampler.early({ ...a, liveSince: SINCE - MIN }), false, 'no restart is coming')
+  } finally { r.done() }
+})
+
+test('limitModel reads how a pool refusal is worded here', () => {
+  assert.deepEqual([limitModel('Quota exhausted for opus'), limitModel('Quota exhausted')], ['opus', ''])
+})
+
+// ---- on an account: which model is out where (`state.modelOut`), and a refusal that somebody else's reply answers ----
+/** The sampler on account A, which has room, since 3 h; B has room too. */
+const onAccount = (agents, usage = [['A', ROOMY], ['B', ROOMY], ['L', LOW_OUT]], extra = {}) => {
+  const r = rig({ active: 'A', reading: ROOMY, usage: new Map(usage), list: LIST, poolAvailable: false, agents, ...extra })
+  r.tick = async (ms = 0) => { r.env.at += ms; const before = r.calls.length; await r.sampler.tick(); return r.calls.slice(before).map((c) => c.body.to).join() }
+  return r
+}
+/** Refused on an account for Opus, whose week ends in 2 days. */
+const opusOut = (id, at, extra = {}) => refused(id, at, NOW + 2 * DAY, { limitText: "You've hit your Opus limit", ...extra })
+
+test('opus out on both accounts: one try on the other, no hop back and forth every hour; again once it is reset', async () => {
+  const r = onAccount([opusOut('j1', NOW - MIN), opusOut('j2', NOW - MIN)])
+  try {
+    assert.equal(await r.tick(), 'B')
+    r.env.agents = [opusOut('j1', NOW + 2 * MIN), opusOut('j2', NOW + 2 * MIN)] // there too
+    const hops = []
+    for (let i = 0; i < 24; i++) hops.push(await r.tick(H))
+    assert.deepEqual(hops.filter(Boolean), [], 'a day, no switch')
+    assert.equal((await r.sampler.info()).blocked ?? null, null, "one model's limit doesn't pause the fleet")
+    r.env.agents.forEach((a) => { a.refusedReset = NOW + 5 * DAY }) // B's opus week ends later than A's
+    assert.equal(await r.tick(DAY + MIN), 'A', 'A has opus again')
+  } finally { r.done() }
+})
+
+test('opus out on both accounts: a free reset of the other (its week drops) makes it a target again', async () => {
+  const r = onAccount([opusOut('j1', NOW - MIN)])
+  try {
+    assert.equal(await r.tick(), 'B')
+    r.env.agents = [opusOut('j1', NOW + 2 * MIN)]
+    assert.equal(await r.tick(2 * H), '')
+    r.env.usage = new Map([...r.env.usage, ['A', u(w(0, 4 * H), w(0, 6 * DAY))]])
+    assert.equal(await r.tick(MIN), 'A')
+  } finally { r.done() }
+})
+
+test('a reply after a refusal answers it: from anyone for a plain one, from that model for a limit on one model', async () => {
+  const late = (extra = {}) => refused('j1', NOW - 3 * MIN, null, { refusedModel: '', limitText: "You've hit your session limit", ...extra })
+  const opus = (extra = {}) => opusOut('j1', NOW - 3 * MIN, extra)
+  for (const [name, a, other, to] of [
+    ['plain, answered', late(), { replyModel: 'sonnet' }, ''],
+    ['plain, nobody since', late(), { replyAt: NOW - 4 * MIN }, 'B'],
+    ['opus, an opus reply', opus(), {}, ''],
+    ['opus, a sonnet reply', opus(), { replyModel: 'sonnet' }, 'B'],
+  ]) {
+    const r = onAccount([a, job('j2', other)])
+    try {
+      assert.equal(await r.tick(), to, name)
+      if (!to) assert.equal(await r.sampler.over(a), true, `${name}: it may go on`)
+    } finally { r.done() }
+  }
+})
+
+test('off the pool: not to an account without a model the agents use while the pool works; when it is out, to one with any of them', async () => {
+  const both = [job('o1'), job('s1', { replyModel: 'sonnet' })]
+  const r = onAccount([opusOut('o1', NOW - MIN)], [['A', ROOMY], ['B', OUT], ['L', LOW_OUT]], { poolAvailable: true })
+  try {
+    assert.equal(await r.tick(), 'pool', 'B is out')
+    r.env.agents = both.map((a) => ({ ...a, liveSince: NOW + MIN, replyAt: NOW + 2 * MIN }))
+    assert.equal(await r.tick(5 * MIN), '', 'A has room, but no opus')
+    r.env.agents = [refused('o1', NOW + 6 * MIN, NOW + 9 * H, { liveSince: NOW + MIN }), refused('s1', NOW + 6 * MIN, NOW + 9 * H, { liveSince: NOW + MIN, replyModel: 'sonnet' })]
+    assert.equal(await r.tick(2 * MIN), 'A', 'sonnet runs there')
+  } finally { r.done() }
+})
+
+test('a reply from a model on an account clears what was remembered about it there', async () => {
+  const r = onAccount([opusOut('j1', NOW - MIN)], [['A', ROOMY], ['B', OUT], ['L', LOW_OUT]])
+  try {
+    assert.equal(await r.tick(), '', 'nowhere to go')
+    r.env.agents = [job('j1', { replyAt: NOW + 30 * MIN })] // its limit was lifted early
+    assert.equal(await r.tick(H), '')
+    Object.assign(r.env, { active: 'B', changeAt: NOW + H + MIN, usage: new Map([['A', ROOMY], ['B', ROOMY], ['L', LOW_OUT]]) }) // moved to B by hand
+    r.env.agents = [opusOut('j1', NOW + H + 5 * MIN)]
+    assert.equal(await r.tick(10 * MIN), 'A')
+  } finally { r.done() }
+})
+
+test('just after a switch, a stop on the login before gets its "continue"; one model\'s limit on this login does not', async () => {
+  const S = NOW - 5 * MIN
+  for (const [name, a, want] of [
+    ['the login before', refused('j1', S + 5000, null, { refusedModel: '', limitText: "You've hit your session limit" }), ['claude-code:j1']],
+    ['opus on this one', opusOut('j1', S + 2 * MIN), []],
+  ]) {
+    const nudged = []
+    const r = onAccount([a], [['A', ROOMY], ['B', OUT], ['L', LOW_OUT]], { line: { at: S, from: 'B', restart: { jobs: [] } }, sampler: { nudge: async (ids) => { nudged.push(...ids); return ids } } })
+    r.env.changeAt = S
+    try { await r.tick(); assert.deepEqual(nudged, want, name) } finally { r.done() }
+  }
+  // Both at once: the old stop doesn't hide the limit on this login.
+  const r = onAccount([refused('j1', S + 5000, null, { refusedModel: '', limitText: "You've hit your session limit" }), opusOut('j2', S + 2 * MIN)], undefined, { line: { at: S, from: 'B', restart: { jobs: [] } } })
+  r.env.changeAt = S
+  try { assert.equal(await r.tick(), 'B') } finally { r.done() }
+})
+
+test('a process from before a change to the pool, never restarted: a refusal since stands until its own reset, an older one is history', async () => {
+  const old = { liveSince: SINCE - H }
+  const r = onThePool([job('j2')])
+  try {
+    await r.tick()
+    assert.equal(await r.sampler.over(refused('j1', SINCE - MIN, NOW + H, old)), true, 'before the change')
+    assert.equal(await r.sampler.over(refused('j1', NOW - H, NOW + H, old)), 0)
+    assert.equal(await r.sampler.over(refused('j1', NOW - H, null, old)), 0, 'no reset named: the reading decides (limit-resume.mjs)')
+    assert.equal(await r.sampler.over(refused('j1', NOW - H, NOW - MIN, old)), NOW - MIN)
+  } finally { r.done() }
+})
+
+test('a model refused again after a free reset of that account is out there again', async () => {
+  const fresh = u(w(0, 4 * H), w(0, 6 * DAY))
+  const r = onAccount([opusOut('j1', NOW - MIN)], [['A', ROOMY], ['B', OUT], ['L', LOW_OUT]])
+  try {
+    assert.equal(await r.tick(), '')
+    r.env.reading = fresh // the week starts again, but opus is refused once more
+    assert.equal(await r.tick(H), '')
+    r.env.agents = [opusOut('j1', NOW + 2 * H - MIN)]
+    assert.equal(await r.tick(H), '')
+    Object.assign(r.env, { active: 'B', changeAt: r.env.at, reading: ROOMY, usage: new Map([['A', fresh], ['B', ROOMY], ['L', LOW_OUT]]) })
+    r.env.agents = [opusOut('j1', r.env.at + 5 * MIN)]
+    assert.equal(await r.tick(10 * MIN), '', 'opus is out on A too')
+  } finally { r.done() }
+})
+
+test("on the pool a passed reset starts an agent's count of tries again; refused again after one, the next only lets it go on", async () => {
+  const j1 = refused('j1', NOW - H, NOW - MIN)
+  const r = onThePool([j1])
+  try {
+    await r.tick()
+    assert.equal(await r.sampler.over(j1), NOW - MIN)
+    j1.refusals.push(NOW)
+    j1.refusedReset = NOW + 5 * MIN
+    await r.tick(MIN)
+    assert.equal(await r.sampler.over(j1), 0)
+    await r.tick(4 * MIN)
+    assert.equal(await r.sampler.over(j1), true)
+  } finally { r.done() }
+})
+
+test('every agent on the pool is stopped: at once also when the switch line still names a job that has restarted already', async () => {
+  const at = (liveSince) => onThePool([refused('j1', NOW - MIN, NOW + H, { liveSince }), refused('j2', NOW - MIN, NOW + H)], { restartDue: (short) => short === 'j1' })
+  for (const [liveSince, out] of [[SINCE + MIN, true], [SINCE - H, false]]) { // Agentville restarted: it has only the line and the start times
+    const r = at(liveSince)
+    try { assert.deepEqual(await r.tick(), [out, out]) } finally { r.done() }
+  }
+})
+
+test('just after a switch, a late refusal from the login before moves nobody off an account taken with little of its week left', async () => {
+  const S = NOW - 5 * MIN
+  for (const [week, to] of [[95.1, ''], [97.1, 'pool']]) {
+    const left = u(w(0, 4 * H), w(week, DAY))
+    const r = onAccount([refused('j1', S + 60e3, null, { refusedModel: '', limitText: "You've hit your session limit" })], [['A', left], ['B', OUT], ['L', LOW_OUT]], { reading: left, poolAvailable: true, line: { at: S, from: 'B', restart: { jobs: [] } } })
+    r.env.changeAt = S
+    try { assert.equal(await r.tick(), to, String(week)) } finally { r.done() }
+  }
+})
+
+test('an account that cannot be read past its reset: the probe asks no agent whose model is known to be out there', async () => {
+  const probed = []
+  const s1 = job('s1', { replyModel: 'sonnet', replyAt: NOW - 30 * MIN })
+  const r = onAccount([opusOut('j1', NOW - 40 * MIN), s1], [['A', ROOMY], ['B', OUT], ['L', LOW_OUT]], { reading: u(w(100, H), w(50, 5 * DAY)), sampler: { probe: async (id) => { probed.push(id.slice(12)); return true } } })
+  try {
+    assert.equal(await r.tick(), '')
+    assert.ok((await r.sampler.info()).blocked, 'the 5-hour window is used up')
+    r.env.agents[1] = { ...s1, bucket: 'waiting' } // told to pause
+    await r.tick(MIN)
+    r.env.reading = { fiveHour: null, weekly: null, error: 'Token expired' } // nobody works, so nobody renews it
+    await r.tick(H)
+    assert.deepEqual(probed, ['s1'], 'j1 has been stopped for longer, but only on opus')
+  } finally { r.done() }
+})
+
+test('no optional move to an account without a model the agents use', async () => {
+  const mine = u(w(10, 3 * H), w(40, 6 * DAY)), soonest = u(w(0, 4 * H), w(40, DAY)) // B's week ends first: use it up before
+  for (const [name, agents, to] of [['opus in use', [job('j1')], ''], ['only sonnet', [job('j1', { replyModel: 'sonnet' })], 'B']]) {
+    const r = onAccount(agents, [['A', mine], ['B', soonest], ['L', LOW_OUT]], { reading: mine })
+    fs.writeFileSync(path.join(r.dataDir, 'autoswitch.json'), JSON.stringify({ enabled: true, modelOut: { B: { opus: { at: NOW - H, until: NOW + DAY, week: 40 } } } }))
+    try { assert.equal(await r.tick(), to, name) } finally { r.done() }
+  }
+})
+
+test("one model's limit outlasts the week's own end, on this account and as a target; a free reset before that lifts it", async () => {
+  const week = (used, end) => u(w(5, 3 * H), w(used, end))
+  for (const [name, ends, lifted] of [["the week's own end", H, false], ['a free reset', 3 * DAY, true]]) {
+    const j1 = opusOut('j1', NOW - MIN)
+    const here = onAccount([j1], [['A', ROOMY], ['B', OUT], ['L', LOW_OUT]], { reading: week(60, ends) })
+    const there = onAccount([opusOut('j1', NOW - MIN)], [['A', ROOMY], ['B', ROOMY], ['L', LOW_OUT]], { reading: week(60, ends) })
+    try {
+      await here.tick()
+      here.env.reading = week(0, 7 * DAY)
+      await here.tick(2 * H)
+      assert.equal(await here.sampler.over(j1), lifted ? NOW + 2 * H : 0, name)
+      assert.equal(await there.tick(), 'B')
+      Object.assign(there.env, { reading: ROOMY, agents: [opusOut('j1', NOW + 2 * MIN)], usage: new Map([['A', week(0, 7 * DAY)], ['B', ROOMY], ['L', LOW_OUT]]) })
+      assert.equal(await there.tick(2 * H), lifted ? 'A' : '', `${name}, on the other account`)
+    } finally { here.done(); there.done() }
+  }
+})
+
+test('off an account that is nearly used up: not to one where every model in use is known to be out', async () => {
+  const near = u(w(20, 3 * H), w(96.6, DAY)), out = u(w(20, 3 * H), w(100, DAY))
+  for (const [name, reading, agents, to, blocked] of [
+    ['only opus', near, [job('j1')], '', false],
+    ['sonnet too', near, [job('j1'), job('j2', { replyModel: 'sonnet' })], 'B', false],
+    ['only opus, and really out', out, [job('j1')], '', true],
+  ]) {
+    const r = onAccount(agents, [['A', reading], ['B', ROOMY], ['L', LOW_OUT]], { reading })
+    fs.writeFileSync(path.join(r.dataDir, 'autoswitch.json'), JSON.stringify({ enabled: true, modelOut: { B: { opus: { at: NOW - H, until: NOW + DAY, week: 50, ends: NOW + 5 * DAY } } } }))
+    try {
+      assert.equal(await r.tick(), to, name)
+      assert.equal(Boolean((await r.sampler.info()).blocked), blocked, name)
+    } finally { r.done() }
+  }
+})
+
+test('two changes in a row: the replies of a job that still runs on the pool say nothing about the account', async () => {
+  const S = NOW - 30 * MIN
+  for (const [name, moved, want] of [['still on the pool', NOW - H - MIN, 0], ['on this account', NOW - 50 * MIN, true]]) {
+    const j1 = opusOut('j1', NOW - 5 * MIN, { liveSince: NOW - 50 * MIN }), j2 = job('j2', { liveSince: moved })
+    const r = onAccount([j1, j2], [['A', ROOMY], ['B', OUT], ['L', LOW_OUT]])
+    const line = (at, from, to, extra) => JSON.stringify({ at, action: 'switch', auto: true, from, to, restored: false, ...extra }) + '\n'
+    fs.writeFileSync(path.join(r.dataDir, 'account-log.jsonl'), line(NOW - H, 'pool', 'personal', { restart: { jobs: ['j1', 'j2'], profile: true } }) + line(S, 'personal', 'personal', { restart: { jobs: ['j2'], profile: true } }))
+    r.env.changeAt = S
+    try { await r.tick(); assert.equal(await r.sampler.over(j1), want, name) } finally { r.done() }
+  }
+})
+
+test('off the pool: a refusal just before the restart was the pool\'s, also when the change was an Undo', async () => {
+  const S = NOW - 20 * MIN, put = (r, ...lines) => fs.writeFileSync(path.join(r.dataDir, 'account-log.jsonl'), lines.map((l) => JSON.stringify(l) + '\n').join(''))
+  const off = { at: S, action: 'switch', auto: true, from: 'pool', to: 'personal', restored: false, restart: { jobs: ['j1'], profile: true } }
+  for (const [name, born, to] of [['before its restart', S + 3 * MIN, ''], ['after it', S + MIN, 'B']]) {
+    const r = onAccount([refused('j1', S + 2 * MIN, null, { liveSince: born, refusedModel: '', limitText: "You've hit your session limit" })])
+    put(r, off)
+    r.env.changeAt = S
+    try { assert.equal(await r.tick(), to, name) } finally { r.done() }
+  }
+  // Undone: back on the pool, and a job that was never restarted never left it.
+  const r = onThePool([refused('j1', S + 5 * MIN, NOW + H, { liveSince: S - H })])
+  put(r, off, { at: S + MIN, action: 'undo', profile: 'pool' })
+  r.env.changeAt = S + MIN
+  try { assert.deepEqual(await r.tick(), [true, true]) } finally { r.done() }
+})
+
+test("one model refused as a job's first answer after an account change may be the account before's: one try, then its reset", async () => {
+  const S = NOW - 5 * MIN, r = onAccount([job('j2', { replyModel: 'sonnet' })])
+  r.env.changeAt = S
+  const j1 = (at, extra = {}) => opusOut('j1', at, { replyAt: S - MIN, ...extra })
+  try {
+    await r.tick()
+    const over = (a, told) => r.sampler.over(a, told)
+    assert.equal(await over(j1(S + MIN)), true)
+    assert.equal(await over(j1(S + MIN), S - MIN), true, 'told before the change')
+    assert.equal(await over(j1(S + MIN), S + 40e3), 0, 'told since: that request went out here')
+    assert.equal(await over(j1(S + 3 * MIN, { refusals: [S + MIN, S + 3 * MIN] })), 0, 'refused again')
+    assert.equal(await over(j1(S + 3 * MIN, { replyAt: S + 2 * MIN })), 0, 'it had an answer here')
+    assert.equal(await over(j1(S + 11 * MIN)), 0, 'too late for a request from before')
   } finally { r.done() }
 })

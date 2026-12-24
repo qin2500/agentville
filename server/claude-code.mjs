@@ -103,16 +103,80 @@ export function apiLimitOf(r) {
   return { resetsAt, reason: shown && shown !== 'Usage limit reached' ? `Stopped by usage limit · ${shown}` : 'Stopped by usage limit' }
 }
 
+/**
+ * The errors of the pool's gateway (some of them Claude Code words itself), one line per wording, the first that matches:
+ *   out    the quota of a model is used up: the only one that is a usage-limit refusal
+ *   wait   passes by itself: a throttle, or the pool busy or down for a moment
+ *   admin  the pool's own login is refused: only its administrator can fix that
+ */
+const says = (words) => new RegExp(String.raw`^(?:API Error\b.*)?${words}`, 'is') // at the start, or anywhere in an API error
+const POOL_ERRORS = [
+  ['wait', /^API Error\b.*not your usage limit/is], // Anthropic's own throttle, whatever else it says
+  ['out', /^API Error\b.*?\b429\b.*?\bQuota exhausted\b/is], // also quoted inside another error
+  ['wait', /^API Error: Request rejected \(429\)/i], // "Rate limit exceeded", and any other 429
+  ['admin', says('Gateway upstream account authentication failed')],
+  ['wait', says('Service temporarily unavailable')],
+  ['wait', says('Gateway timeout')],
+  ['wait', says(String.raw`(?:Repeated )?529 Overloaded\b`)],
+  ['wait', /^API Error: Connection dropped \(ECONNRESET\)/i], // "Check the gateway set in ANTHROPIC_BASE_URL"
+]
+const UNIT_MS = { h: 3600e3, m: 60e3, s: 1e3 }
+/** "(reset after 1h 13m 24s)", any part missing -> ms, or null. */
+function resetAfter(text) {
+  const parts = /\breset after ((?:\d+\s*[hms](?![a-z])\s*)+)/i.exec(text)?.[1]
+  return parts ? [...parts.matchAll(/(\d+)\s*([hms])/gi)].reduce((ms, [, n, unit]) => ms + n * UNIT_MS[unit.toLowerCase()], 0) : null
+}
+/**
+ * What the pool's gateway says in a failed request's text, or in a parked job's `detail`: `{ kind: 'out', model, resetMs }`
+ * (the model family, '' if it names none), `{ kind: 'wait', resetMs }` or `{ kind: 'admin' }`; null for anything else.
+ */
+export function poolError(text) {
+  const t = typeof text === 'string' ? text.trim() : ''
+  const kind = POOL_ERRORS.find(([, p]) => p.test(t))?.[0]
+  if (!kind || kind === 'admin') return kind ? { kind } : null
+  if (kind === 'wait') return { kind, resetMs: resetAfter(t) }
+  // The model and the reset that belong to the quota, which may be a quote; else the model asked for: "[provider/cc/model] ".
+  const quota = t.slice(t.search(/\bQuota exhausted\b/i))
+  const model = familyOf(/^Quota exhausted for (\S+)/i.exec(quota)?.[1]) || familyOf(/\(429\) · \[[^\]]*\/([^\]/]*)\]/.exec(t)?.[1])
+  return { kind, model, resetMs: resetAfter(quota) }
+}
+/** Our own words for a used-up pool quota (the gateway's are never kept), '' for any other pool error. */
+const quotaText = (e) => (e?.kind === 'out' ? `Quota exhausted${e.model ? ` for ${e.model}` : ''}` : '')
+
+/** The model family a model id or a limit's wording names, or ''. */
+const familyOf = (s) => /\b(?:opus|sonnet|haiku|fable|mythos)\b/i.exec(typeof s === 'string' ? s : '')?.[0].toLowerCase() || ''
+/** Limit types that are one model's own: on some plans the text of the Sonnet one says "weekly limit". */
+const TYPE_MODEL = { seven_day_opus: 'opus', seven_day_sonnet: 'sonnet', seven_day_overage_included: 'fable' }
+/**
+ * A failed request the login's usage limit refused: `{ model, resetsAt (ms) | null }`, model '' for a plain limit; null for
+ * any other failure. Wider than apiLimitOf (what the page and sub-agents show): also a used-up quota on the
+ * pool, whose reset counts from the refusal (`at`).
+ */
+function refusalOf(r, at) {
+  // A model that runs on usage credits only: no limit of the login, so not a reason to move anyone. Checked first, as one
+  // of its texts reads like a limit ("You've hit your monthly spend limit").
+  if (r.apiError === 'model_requires_usage_credits') return null
+  const text = firstText(r.message?.content).trim()
+  const limit = apiLimitOf(r)
+  if (limit) return { model: TYPE_MODEL[r.quotaLimits?.rateLimitType] || familyOf(HARNESS_LIMIT.exec(text)?.[0]), resetsAt: limit.resetsAt }
+  const e = poolError(text)
+  return e?.kind === 'out' ? { model: e.model, resetsAt: e.resetMs === null ? null : at + e.resetMs } : null
+}
+const REFUSALS_KEPT = 20
+
 /** Whose turn it is, plus explicit wait evidence. Never returns transcript text. */
 async function tailFacts(file, stamp, main = true) {
   const hit = tailCache.get(file)
   if (hit?.stamp === stamp) return hit.facts
-  const records = jsonLines(await readTail(file, TAIL_BYTES).catch(() => ''))
-  const facts = { evidence: readWaitEvidence(records, 'claude-code'), turnEnded: false, interrupted: false, apiError: false, apiErrorReason: '', cutOff: '', transcriptAt: 0, pendingAt: 0, promptAt: 0, promptIsPrep: false, cwd: '', terminated: false, apiErrorAt: 0, limit: null }
+  const tail = await readTail(file, TAIL_BYTES).catch(() => null)
+  const records = jsonLines(tail || '')
+  const facts = { evidence: readWaitEvidence(records, 'claude-code'), turnEnded: false, interrupted: false, apiError: false, apiErrorReason: '', cutOff: '', transcriptAt: 0, pendingAt: 0, promptAt: 0, promptIsPrep: false, cwd: '', terminated: false, apiErrorAt: 0, limit: null,
+    // The last real reply, and what refused the login since (a refusal stands until a reply, whatever comes after it).
+    replyAt: 0, replyModel: '', replyCopied: false, refusals: [], refusedModel: '', refusedReset: null, authRefusedAt: 0 }
   for (const r of records) {
     if (typeof r.cwd === 'string' && r.cwd) facts.cwd = r.cwd // the latest folder (a head of big records may name none)
     // A compacted copy (the recompact tool) names its source in its closing records.
-    if (typeof r.recompactSource?.sessionId === 'string' && UUID.test(r.recompactSource.sessionId)) facts.copyOf = r.recompactSource.sessionId
+    if (typeof r.recompactSource?.sessionId === 'string' && UUID.test(r.recompactSource.sessionId)) { facts.copyOf = r.recompactSource.sessionId; facts.replyCopied = true }
     // The latest prompt (typed, or delivered by another session) and whether it was a fleet prep.
     // Only a marker test; the text itself is never kept.
     const text = r.type === 'user' ? firstText(r.message?.content) : ''
@@ -125,7 +189,19 @@ async function tailFacts(file, stamp, main = true) {
     if ((['assistant', 'user'].includes(r.type) && !bookkeeping(r, main)) || (r.type === 'system' && r.subtype === 'api_error')) {
       facts.transcriptAt = Math.max(facts.transcriptAt, Date.parse(r.timestamp) || 0)
     }
+    if (r.type !== 'assistant' || bookkeeping(r, main)) continue
+    const at = Date.parse(r.timestamp) || 0
+    if (r.isApiErrorMessage === true) {
+      const no = at && refusalOf(r, at)
+      if (no) { facts.refusals = [...facts.refusals, at].slice(-REFUSALS_KEPT); facts.refusedModel = no.model; facts.refusedReset = no.resetsAt }
+      if (isAuthFailure(firstText(r.message?.content))) facts.authRefusedAt = at
+    } else if (r.message?.model !== '<synthetic>' && !r.recompactSource) {
+      Object.assign(facts, { replyAt: at || null, replyModel: familyOf(r.message?.model), replyCopied: false, refusals: [], refusedModel: '', refusedReset: null, authRefusedAt: 0 })
+    }
   }
+  // None found is none at all only if that was the whole transcript (sized after the read: it only grows) and not a
+  // shortened copy. Else it is unknown.
+  if (facts.replyAt === 0 && (tail === null || facts.copyOf || !((await fsp.stat(file).catch(() => null))?.size <= TAIL_BYTES))) facts.replyAt = null
   for (let i = records.length - 1; i >= 0; i--) {
     const r = records[i]
     if (r.type === 'system' && r.subtype === 'api_error') { facts.apiError = true; facts.apiErrorReason = apiErrorReason(''); break }
@@ -140,6 +216,7 @@ async function tailFacts(file, stamp, main = true) {
       facts.terminated = true
       facts.apiErrorAt = Date.parse(r.timestamp) || 0
       facts.limit = apiLimitOf(r)
+      facts.poolError = poolError(firstText(r.message?.content))
       if (isAuthFailure(firstText(r.message?.content))) facts.authErrorAt = facts.apiErrorAt
       break
     }
@@ -157,6 +234,23 @@ async function tailFacts(file, stamp, main = true) {
   }
   tailCache.set(file, { stamp, facts })
   return facts
+}
+
+/**
+ * Server-private (not in the API): what an agent's transcript says of its login. `replyAt`: its last real reply (0 =
+ * none, null = unknown); `refusals`: when the usage limit refused it since, oldest first; the model and reset the latest names.
+ */
+const loginFacts = (f) => ({ replyAt: f ? f.replyAt : null, replyModel: f?.replyModel || '', refusals: [...(f?.refusals || [])], refusedModel: f?.refusedModel || '', refusedReset: f?.refusedReset ?? null })
+
+/** An error of the pool that passes is tried again no sooner than this. */
+const TEMP_RETRY_MS = 2 * 60_000
+/**
+ * Server-private (not in the API): the pool error (no refusal) a `parked` agent's transcript ends on. `tempStop`: one that
+ * passes, `{ at, retryAt }` or null; `poolDownAt`: when it was one only the pool's administrator can fix, else 0.
+ */
+function poolStop(f, parked) {
+  const at = (parked && f?.poolError && f.apiErrorAt) || 0, kind = at ? f.poolError.kind : ''
+  return { tempStop: kind === 'wait' ? { at, retryAt: at + Math.max(f.poolError.resetMs || 0, TEMP_RETRY_MS) } : null, poolDownAt: kind === 'admin' ? at : 0 }
 }
 
 /** Scheduler PR children plus the PRs the CLI linked in the transcript, each URL once. */
@@ -397,13 +491,15 @@ export function usageLimitReason(detail) {
  */
 export const HARNESS_LIMIT = /^You['\u2019]ve hit your (?:[\w-]+ ){0,4}limit\b/
 export const isHarnessLimit = (detail) => typeof detail === 'string' && HARNESS_LIMIT.test(detail.trim())
+/** What a job's `detail` says when it is parked on a limit: the harness's message, or a used-up pool quota. '' if neither. */
+const limitDetailOf = (detail) => (isHarnessLimit(detail) ? detail.trim().slice(0, 120) : quotaText(poolError(detail)))
 /**
  * Claude Code's own line for a refused login, in a parked job's scheduler `detail` or a failed request's text:
  *   "Failed to authenticate: this login reached its time limit and cannot be renewed" (TUI: "Login reached its time
  *   limit · Please run /login"), "API Error: 401 {…"type":"authentication_error"…}", "OAuth token has expired …".
  * Anchored at the start, and a bare "Failed to authenticate" (gh, docker, npm say that too) needs "time limit" after
  * it; an "API Error" line needs 401, authentication_error or "OAuth token has expired". So text an agent wrote never
- * counts. Only a test: the text is never kept.
+ * counts, nor does the pool's own refused login (poolError 'admin'). Only a test: the text is never kept.
  */
 export const AUTH_FAILURE = new RegExp([
   String.raw`^Failed to authenticate\b.*\btime limit\b`,
@@ -412,7 +508,7 @@ export const AUTH_FAILURE = new RegExp([
   String.raw`^API Error\b.*(?:\bauthentication_error\b|\bOAuth token has expired\b)`,
   String.raw`^OAuth token has expired\b`,
 ].join('|'), 'is')
-export const isAuthFailure = (detail) => typeof detail === 'string' && AUTH_FAILURE.test(detail.trim())
+export const isAuthFailure = (detail) => typeof detail === 'string' && AUTH_FAILURE.test(detail.trim()) && poolError(detail)?.kind !== 'admin'
 
 /** Still mid-turn (registry `busy`): Claude Code is retrying the failed request on its own. */
 const retrying = (reg, reason) => (reg.running ? `Retrying — ${reason}` : reason)
@@ -660,6 +756,12 @@ export async function scan(now = Date.now()) {
     else if (newer && !isLive && !['done', 'stopped'].includes(state)) lifecycle = 'superseded'
     // Blocked, unless the job's own status says it is waiting on CI or another agent.
     const schedNeedsUser = !apiError && jobCurrent && parked && !sched?.kind
+    // Parked on a limit. A turn running now is not stopped: the scheduler keeps the last limit message as its detail, with
+    // a fresh time, until that turn ends (after a restart or a "continue" on another login). Nor is a job with a reply since
+    // the refusal; only a compacted copy's old replies don't show that, as the copy may lack the refusal. The end of the
+    // transcript shows a pool refusal too: the scheduler may word that one its own way.
+    const working = j.tempo === 'active' || reg.running
+    const limitDetail = working || (f?.replyAt && !f.replyCopied && !f.refusals.length) ? '' : limitDetailOf(j.detail) || quotaText(f?.poolError)
     // A respawn (e.g. an account switch) mid-turn leaves the job idle on "send a prompt to start",
     // with the interrupted tool call still pending in its transcript: that is not a dialog.
     const restartedIdle = schedNeedsUser && /^send a prompt to start\b/i.test(j.needs || '')
@@ -708,17 +810,18 @@ export async function scan(now = Date.now()) {
       // Server-private (not in the API): the conversation a fork would copy, and its folder.
       fork: current ? { sid: current.sid, cwd: meta.cwd || f?.cwd || j.cwd || null } : null,
       neverStarted: neverRan,
-      // Server-private (not in the API): when the scheduler last recorded the harness's limit message (0 = none).
-      // A turn running now (`tempo: 'active'`) is not stopped: the scheduler keeps the last limit message as its
-      // detail, with a fresh time, until that turn ends (after a restart or a "continue" on another login).
-      limitStopAt: isHarnessLimit(j.detail) && j.tempo !== 'active' ? updatedAt : 0,
-      limitDetail: isHarnessLimit(j.detail) && j.tempo !== 'active' ? j.detail.trim().slice(0, 120) : '',
+      // Server-private (not in the API): when the job stopped on the limit it is parked on (0 = it isn't). The refusal's own
+      // time: a restart writes the scheduler record again. That record's time only when the transcript doesn't show it.
+      limitStopAt: limitDetail ? f?.refusals.at(-1) || updatedAt : 0,
+      limitDetail,
+      ...loginFacts(f),
+      ...poolStop(f, !working),
       // Server-private (not in the API): when the job last stopped because its login was refused (0 = none), from the
       // scheduler record, else the failed request at the end of its transcript. Auto-switch reads it as evidence that
       // the account's login expired (autoswitch.mjs); a turn running now is not stopped.
       // The scheduler's detail counts only while it parks the job (blocked or failed, current): then it is the harness's
-      // line, never the agent's own status text.
-      authStopAt: j.tempo === 'active' || reg.running ? 0 : jobCurrent && stuckState && isAuthFailure(j.detail) ? updatedAt : f?.authErrorAt || 0,
+      // line, never the agent's own status text. The refusal's own time when the transcript shows it, as above.
+      authStopAt: working ? 0 : jobCurrent && stuckState && isAuthFailure(j.detail) ? f?.authRefusedAt || updatedAt : f?.authErrorAt || 0,
       // Server-private (not in the API): when the live process started (0 = unknown or not live).
       liveSince: liveEntry?.startedAt || 0,
       // Server-private (not in the API): where a fleet message would go and where its receipt shows.
@@ -759,6 +862,7 @@ export async function scan(now = Date.now()) {
       cwd: meta.cwd || f.cwd || liveEntry?.cwd || null,
       parentId: null,
       live: isLive,
+      liveSince: liveEntry?.startedAt || 0, // server-private, as for a job
       lastActivityAt: t.mtime,
       sizeBytes: t.size,
       lifecycle,
@@ -776,6 +880,8 @@ export async function scan(now = Date.now()) {
       transcriptFile: t.file,
       promptAt: f.promptAt,
       promptIsPrep: f.promptIsPrep,
+      ...loginFacts(f),
+      ...poolStop(f, !reg.running),
     }
     facts.push(agent)
     if (now - t.mtime < REST_MS) facts.push({ [SUBS]: subagentsOf(t, agent, isLive, now) })

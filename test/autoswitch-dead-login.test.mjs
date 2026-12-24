@@ -153,16 +153,17 @@ test('review 1: one reply never decides; only 401s (or refused refreshes) a minu
   assert.deepEqual(k.mark('C', e401), {})
 })
 
-test('review 2: the live token long past its expiry while agents worked after it counts as dead', async () => {
+test('review 2: the live token long past its expiry while agents got replies after it counts as dead', async () => {
   const expiredFor = (ms) => ({ fiveHour: null, weekly: null, error: 'Token expired — Claude Code refreshes it on its next request', tokenExpiresAt: NOW - ms })
-  const r = rig({ reading: expiredFor(TOKEN_DEAD_AFTER_MS + MIN), agents: [job('lead-1', { lastActivityAt: NOW - 5 * MIN })] })
+  const r = rig({ reading: expiredFor(TOKEN_DEAD_AFTER_MS + MIN), agents: [job('lead-1', { replyAt: NOW - 5 * MIN })] })
   try {
     const d = await r.sampler.tick()
     assert.deepEqual([d.action, d.to, d.why], ['switch', 'B', 'login_expired'])
   } finally { r.done() }
   for (const [i, c] of [
-    { reading: expiredFor(TOKEN_DEAD_AFTER_MS - MIN), agents: [job('lead-1', { lastActivityAt: NOW - MIN })] }, // not long enough
-    { reading: expiredFor(TOKEN_DEAD_AFTER_MS + MIN), agents: [job('lead-1', { lastActivityAt: NOW - TOKEN_DEAD_AFTER_MS - 2 * MIN })] }, // nobody worked since
+    { reading: expiredFor(TOKEN_DEAD_AFTER_MS - MIN), agents: [job('lead-1', { replyAt: NOW - MIN })] }, // not long enough
+    { reading: expiredFor(TOKEN_DEAD_AFTER_MS + MIN), agents: [job('lead-1', { replyAt: NOW - TOKEN_DEAD_AFTER_MS - 2 * MIN })] }, // no reply since
+    { reading: expiredFor(TOKEN_DEAD_AFTER_MS + MIN), agents: [job('lead-1', { lastActivityAt: NOW - MIN, replyAt: 0 })] }, // active (a restart, a refused message), but no reply
   ].entries()) {
     const x = rig(c)
     try { assert.equal((await x.sampler.tick()).action, 'none', `case ${i}`) } finally { x.done() }

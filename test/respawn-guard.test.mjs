@@ -63,8 +63,9 @@ function setup({ pool = false, activity = () => 'idle', stopped = () => 0, onPro
   })
   const agents = JOBS.map((j) => ({ id: `agent-${j}`, jobId: j, live: true, harness: 'claude-code', kind: 'job' }))
   const log = () => fs.readFileSync(path.join(dataDir, 'account-log.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l))
+  const switchLine = () => log().findLast((e) => e.action === 'switch')
   const done = () => fs.rmSync(root, { recursive: true, force: true })
-  return { home, account, agents, calls, clock, log, pooledFlags, done }
+  return { home, account, agents, calls, clock, log, switchLine, pooledFlags, done }
 }
 const ids = (calls) => calls.map((c) => c.id)
 const statuses = (out) => out.results.map((r) => [r.id, r.status])
@@ -151,7 +152,7 @@ test('root cause: each background restart is logged when it happens, with its ow
     busyUntil = t.clock.t + 25 * MIN // past the idle cap: shown pending first, restarted when its turn ends
     await t.account.switchTo({ to: 'personal' }, t.agents, { auto: true })
     await t.account.settled()
-    const restarts = t.log().filter((e) => e.action === 'restart')
+    const restarts = t.log().filter((e) => e.action === 'restart' && !e.switchAt) // the switch's own line has it
     assert.deepEqual(restarts.map((e) => e.results.map((r) => [r.id, r.status])), [[['aaaa0001', 'pending']], [['aaaa0001', 'respawned']]], 'one entry per pass, not one at the end')
     const done = restarts[1].results[0]
     const ran = t.calls.find((c) => c.id === 'aaaa0001').at
@@ -170,7 +171,7 @@ test('an optional rebalance restarts idle jobs now and leaves busy ones pending 
     assert.deepEqual(statuses(out), [['aaaa0001', 'pending'], ['aaaa0002', 'respawned']])
     assert.equal(out.results[0].detail, 'Busy: switch pending, restarts at its next turn boundary or when it stops')
     assert.deepEqual(ids(t.calls), ['aaaa0002'])
-    assert.equal(t.log().at(-1).restarts, 'deferred')
+    assert.deepEqual(t.switchLine().restart, { jobs: JOBS, defer: true })
     // Long past the 10-min idle wait: still queued, never given up on, never cut off.
     t.clock.t += 20 * MIN
     for (let i = 0; i < 20; i++) await new Promise(setImmediate)
@@ -204,7 +205,7 @@ test('an out-of-usage switch is unchanged: busy jobs wait up to 10 min, then are
       const out = await t.account.switchTo({ to: 'B' }, t.agents, opts)
       assert.deepEqual(statuses(out), [['aaaa0001', 'waiting'], ['aaaa0002', 'respawned']])
       assert.match(out.results[0].detail, /^Busy: restarts at its next turn boundary \(up to 10 min\)$/)
-      assert.equal(t.log().at(-1).restarts, undefined)
+      assert.deepEqual(t.switchLine().restart, { jobs: JOBS })
       const later = await t.account.settled()
       assert.deepEqual(later.map((r) => [r.id, r.status]), [['aaaa0001', 'pending']])
       assert.match(later[0].detail, /Still busy after 10 min: restart pending/)
@@ -273,8 +274,8 @@ test('off_pool: leaving the pool restarts the idle job now and leaves the busy o
     const out = await t.account.switchTo({ to: 'personal' }, t.agents, { auto: true, reason: 'off_pool', why: { reason: 'off_pool' } })
     assert.deepEqual(statuses(out), [['aaaa0001', 'pending'], ['aaaa0002', 'respawned']])
     assert.deepEqual(ids(t.calls), ['aaaa0002'])
-    const entry = t.log().at(-1)
-    assert.equal(entry.restarts, 'deferred')
+    const entry = t.switchLine()
+    assert.deepEqual(entry.restart, { jobs: JOBS, profile: true, defer: true })
     assert.equal(entry.why.reason, 'off_pool')
     t.clock.t += 20 * MIN
     for (let i = 0; i < 20; i++) await new Promise(setImmediate)
@@ -307,7 +308,7 @@ test('entering the pool is still prompt: busy jobs wait the usual cap, then are 
     t.clock.t += 11 * MIN // past the respawn guard
     busy = true
     const out = await t.account.switchTo({ to: 'pool' }, t.agents, { auto: true, reason: 'out' })
-    assert.equal(t.log().at(-1).restarts, undefined)
+    assert.deepEqual(t.switchLine().restart, { jobs: JOBS, profile: true })
     assert.ok(out.results.every((r) => r.status === 'waiting' || r.status === 'pending'))
     assert.notEqual(out.results[0].detail, 'Busy: switch pending, restarts at its next turn boundary or when it stops')
     busy = false
@@ -320,6 +321,6 @@ test('a manual switch off the pool is still prompt (not deferred)', async () => 
   try {
     const out = await t.account.switchTo({ to: 'personal' }, t.agents, { auto: true, reason: 'manual' })
     assert.deepEqual(statuses(out), [['aaaa0001', 'respawned'], ['aaaa0002', 'respawned']])
-    assert.equal(t.log().at(-1).restarts, undefined)
+    assert.deepEqual(t.switchLine().restart, { jobs: JOBS, profile: true })
   } finally { t.done() }
 })

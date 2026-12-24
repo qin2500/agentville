@@ -61,9 +61,10 @@ test('account -> account: the swap is checked directly, nothing is respawned, au
   assert.deepEqual(t.calls, [], 'no respawn at all')
   assert.deepEqual(t.checks, ['B'])
   assert.equal(t.live(), 'B')
-  const e = t.log().at(-1)
-  assert.deepEqual([e.action, e.auto, e.account, e.restored, e.why, e.verified], ['switch', true, 'B', false, why, true])
-  assert.ok((await t.account.lastChangeAt()) > 0)
+  const [e, done] = t.log().slice(-2)
+  assert.deepEqual([e.action, e.auto, e.account, e.restored, e.why, e.verified, e.restart], ['switch', true, 'B', false, why, true, { jobs: [] }])
+  assert.deepEqual([done.action, done.switchAt, done.results.map((r) => r.status)], ['restart', e.at, ['unchanged', 'unchanged']])
+  assert.equal(await t.account.lastChangeAt(), e.at)
 })
 
 test('a check that finds another account (or none) rolls the swap back and restarts nothing', async () => {
@@ -86,8 +87,8 @@ test('a check that cannot decide (expired token, no network, rate limit) keeps t
     const out = await t.account.switchTo({ to: 'B' }, t.agents, { auto: true })
     assert.deepEqual([out.restored, out.verified, out.note], [false, false, reason])
     assert.equal(t.live(), 'B', 'the swap stands: Claude refreshes the token on its next request')
-    const e = t.log().at(-1)
-    assert.deepEqual([e.restored, e.verified, e.note], [false, false, reason])
+    const e = t.log().at(-2)
+    assert.deepEqual([e.action, e.restored, e.verified, e.note], ['switch', false, false, reason])
     assert.deepEqual(t.calls, [], 'nothing restarted')
   }
 })
@@ -106,8 +107,8 @@ test('account -> account: a job with leftover pool settings is cleaned and resta
   assert.deepEqual(later, [{ id: 'aaaa0001', status: 'respawned' }])
   assert.deepEqual(t.calls, [['respawn', 'aaaa0001']])
   assert.ok(t.clock.t >= busyUntil, 'restarted only after its turn ended')
-  assert.equal(t.log().at(-1).action, 'restart')
-  assert.equal(t.log().at(-2).auto, false)
+  assert.deepEqual(t.log().slice(-3).map((e) => [e.action, e.results?.map((r) => r.status)]), [['switch', undefined], ['restart', ['waiting', 'unchanged']], ['restart', ['respawned']]])
+  assert.deepEqual([t.log().at(-3).auto, t.log().at(-3).restart], [false, { jobs: ['aaaa0001'] }])
 })
 
 test('a job busy past the cap is left restart pending and never respawned', async () => {

@@ -52,14 +52,23 @@
  * leads to the pool and never makes a login count as dead; the last good reading of this stay on the account
  * (`state.outRead`) says how far it can be trusted:
  *   - still out by it: out, whatever the error (until its reset);
- *   - past its reset, the token expired (nobody runs Claude Code, so nobody renews it) and Anthropic answers in this tick:
- *     it has room (`assumedRoom`), so the pause lifts and the first request renews the token;
- *   - past its reset, refused (a 403): unusable, so another account with room is taken, but not the pool;
+ *   - past its reset and Anthropic answers in this tick (an expired token, which nobody renews while nobody works; a 403):
+ *     nobody knows, so ONE agent is asked to go on (the probe). Its reply shows the account works, and its request renews
+ *     the token. Meanwhile another account with room is taken, but not the pool, and no free reset is spent on a guess;
  *   - past its reset, Anthropic can't be reached: nothing is decided until it can.
  *
- * The pool has no reading. It counts as out after plain limit stops on it (not one model's limit, and not while another
- * agent worked on it since), for POOL_STOP_MS (`state.poolOutAt`): it is left for any account that can run, not entered
- * again meanwhile, and tried again after that.
+ * What a stop says is decided by login-evidence.mjs: only one on the login it is about counts. On an account it counts at
+ * once, until another agent gets a reply there (from that model, for a limit on one model). A limit on one model never pauses
+ * the fleet, and `state.modelOut` remembers on which account which model is out: the fleet doesn't move to one where
+ * every model it needs is out, and neither off the pool nor by choice (rebalance) to one without a model the agents use.
+ *
+ * The pool has no reading. It refuses one model at a time ("Quota exhausted for <model> (reset after 48m)"), and throttles
+ * often, which says nothing (claude-code.mjs poolError). It is out once an agent was refused and nobody on it got a reply
+ * since: as soon as every agent is there and stopped, else POOL_DOUBT_MS after the first refusal. A turn in progress is no reply
+ * (it may only be retrying). A reply on another model means one model is out, not the pool: then the stopped agents wait for
+ * their own reset (limit-resume.mjs). Once out, only a reply on what was refused ends it: any other may be an answer to the
+ * pause message. While it is out it is left for any account that can run, one agent is asked when the reset has passed (every
+ * PROBE_EVERY_MS without one, and at least that long after one that was refused again), and it is not entered again before that (POOL_STOP_MS without one).
  *
  * Quarantine accounts (network.mjs) can't be used on the work Wi-Fi; anywhere else they come
  * first. While a work network is marked, `enforce` checks every 10 s (cached usage only, so it
@@ -145,6 +154,8 @@ import fsp from 'node:fs/promises'
 import path from 'node:path'
 import { writeAtomic } from './accounts.mjs'
 import { pickReset } from './free-reset.mjs'
+import { CRED_CACHE_MS, lastReplyOn, onLoginFrom, refusalsOf, refusedAt, stateOn } from './login-evidence.mjs'
+import { problem } from './usage-pause.mjs'
 import { project, projectWeekly, weeklyPerFive, binding, RATIO_PRIOR } from './projection.mjs'
 
 export const OUT_AT = 99 // % used: the account is really out (the only thing that moves us off a manual pick)
@@ -173,13 +184,7 @@ export const REBALANCE_GAP_MS = 6 * 3600e3 // at most one optional rebalance thi
 export const REBALANCE_MAX_FIVE = 80 // 5-hour % it may have used (no 5-hour limit always passes)
 export const REBALANCE_CHECK_MS = 15 * 60e3 // how often the sampler re-reads the other accounts for it
 export const STALE_LOGIN_MS = 10 * 60e3 // a limit stop this soon after a switch, with room left, means the job is still on the old login
-/**
- * How long a running Claude Code process may keep serving the login it read before a switch: the CLI
- * caches its Keychain read for 30 s (2.1.329: `acn=30000` in the keychain store). A "continue" sent
- * sooner can go out on the old, used-up login and stop on the limit again (2026-11-20 11:54: the
- * Contracts Lead got "continue" 0.3 s after the switch and hit the limit again 2 s later).
- */
-export const CRED_CACHE_MS = 30e3
+export { CRED_CACHE_MS }
 /** Nudges after an account switch wait until this long after it: the cache plus a margin. */
 export const NUDGE_AFTER_SWITCH_MS = CRED_CACHE_MS + 5e3
 export const MODEL_HOP_MS = 3600e3 // a model-specific limit ("hit your Opus limit") moves accounts at most once per hour
@@ -348,15 +353,20 @@ export function parkTarget({ active, saved, usage, company = new Set(), onWork =
  * Until 2026-12-03 the pool was never chosen automatically (pool switches broke sessions on 2026-11-18).
  */
 export const AUTO_POOL = true
-/** A limit stop this soon after a process start is the respawn carrying the old stop forward (stopSince). */
+/** A login refusal this soon after a process start may be the respawn carrying the old one forward. */
 export const RESTART_SETTLE_MS = 60_000
 export const POOL_RETRY_MS = 30 * 60e3
-/** The pool counts as out this long (one 5-hour window) after its last limit stop: it has no reading that could say it is back. */
+/** A pool that was out is not entered again this long (one 5-hour window) after its last refusal, when that named no reset. */
 export const POOL_STOP_MS = 5 * 3600e3
-/** A stop on the pool counts at once when every agent on it has stopped; else after this long, if no other worked since. */
+/** A refusal on the pool counts at once when every agent on it is stopped; else after this long, if none got a reply since. */
 export const POOL_DOUBT_MS = 5 * 60e3
-/** How often tryStopped asks one agent per start (the first may not be delivered). */
-export const POOL_TRIES = 3
+/**
+ * With everyone stopped or waiting, one agent is asked to go on, or nothing would show that requests work again: once what
+ * refused them was reset, this often on a pool that named no reset, and never sooner than PROBE_GAP_MS after the last one
+ * (the pool's resets can be two minutes apart).
+ */
+export const PROBE_EVERY_MS = 45 * 60e3
+export const PROBE_GAP_MS = 10 * 60e3
 export const POOL_NOTE = 'pool: every account is out; it is left once one has plenty of room'
 export const OFF_POOL_NOTE = 'off the shared pool: an account has room again'
 export const NO_TARGET_WHY = 'every account is out and the pool is not available'
@@ -367,6 +377,8 @@ export const deadLoginNotice = (label) => ({ title: 'Login expired', message: `$
 /** Nowhere to go (every account out or signed out, the pool unusable): the loud notice, repeated while it lasts. */
 export const STUCK_NOTICE = { title: 'Agents stopped', message: 'Every account is out or signed out and auto-switch has nowhere to move the agents. Sign in again or add an account (Accounts).' }
 export const STUCK_NOTICE_EVERY_MS = 3600e3 // the stuck notice again at most this often while it lasts (never silent all night)
+/** The pool answers that its own accounts are signed out (claude-code.mjs `poolDownAt`). */
+export const POOL_DOWN_NOTICE = { title: 'Pool needs its administrator', message: 'The pool can\'t sign in to its own accounts, so agents on it stop. Waiting does not help: a pool administrator has to reconnect it.' }
 export const DEAD_SWEEP_MS = 3600e3 // how often the dead-login check reads every saved account (cached readings in between; the first an hour after start)
 export const VERIFY_SKIP_MS = 30 * 60e3 // a target whose login failed the switch's check is skipped this long
 export const MAX_TARGET_TRIES = 3 // targets tried in one tick when the switch's check refuses one
@@ -377,13 +389,23 @@ export const NET_SETTLE_MS = 2 * 60e3
 /** The agent notice after leaving a dead login (`from`, `to`: the accounts' labels). */
 export const loginExpiredNotice = (from, to) => ({ title: 'Login expired', message: `Login for ${from || 'the account'} expired; switched to ${to || 'another account'}. Sign in again to use it.` })
 
+/** How claude-code.mjs words a pool refusal: "Quota exhausted for opus". */
+const POOL_MODEL = /^Quota exhausted for ([a-z]+)\b/
 const PLAIN_LIMIT_WORDS = new Set(['weekly', 'session', 'daily', 'hourly', 'monthly', '5-hour', 'five-hour', 'usage', 'rate', 'message'])
 /** The model a harness limit string names ("You've hit your Opus weekly limit" -> 'opus'), or '' for a plain limit. */
 export function limitModel(text) {
-  const m = /^You['\u2019]ve hit your ((?:[\w-]+ ){0,4})limit\b/.exec(typeof text === 'string' ? text.trim() : '')
-  if (!m) return ''
+  const t = typeof text === 'string' ? text.trim() : ''
+  const m = /^You['\u2019]ve hit your ((?:[\w-]+ ){0,4})limit\b/.exec(t)
+  if (!m) return POOL_MODEL.exec(t)?.[1] || ''
   return m[1].trim().split(/\s+/).filter((w) => w && !PLAIN_LIMIT_WORDS.has(w.toLowerCase()))[0]?.toLowerCase() || ''
 }
+/** The one model agent `a` was refused for, '' for a limit on the whole login. */
+const refusedFor = (a) => a.refusedModel || limitModel(a.limitText)
+/** The model it uses, as far as known, and those of several agents. */
+const modelOf = (a) => refusedFor(a) || a.replyModel || ''
+const inUse = (agents) => [...new Set(agents.map(modelOf).filter(Boolean))]
+/** Does what refused `models` ('' in it: everything) concern agent `a`? An unknown model may be one of them. */
+const uses = (a, models) => { const m = modelOf(a); return !m || models.includes('') || models.includes(m) }
 
 /** A reading with every window whose reset has passed counted as unused (the cache can be older than a reset). */
 export function fresh(u, now) {
@@ -397,27 +419,29 @@ const WINDOW_MS = { fiveHour: 5 * 3600e3, weekly: 7 * 24 * 3600e3 }
 /** The window a harness limit string names: 'weekly', 'fiveHour', or null when it names none. */
 const limitWindow = (text) => (/\bweekly\b/i.test(text) ? 'weekly' : /\b(session|5-hour|five-hour)\b/i.test(text) ? 'fiveHour' : null)
 /**
- * Job `a` stopped on the limit before a reset of the active account, so the stop says nothing any more. `u`: a good
- * reading of that account; `seen`: { fiveHour, weekly }, when its usage was last seen dropping. The window the limit
- * text names must have been reset; with none named, either one, and both must have room now. Pure.
+ * When the window that refused agent `a` was reset on the active account since (ms), so its stop says nothing any more; 0:
+ * it wasn't. `u`: a good reading of that account; `seen`: { fiveHour, weekly }, when its usage was last seen dropping. The
+ * window the limit text names must have been reset; with none named, either one, and both must have room now. Pure.
  */
-export function limitOver(a, u, seen, now) {
-  const at = a.limitStopAt, named = limitWindow(a.limitText || '')
+export function limitResetAt(a, u, seen, now) {
+  const at = refusedAt(a), named = limitWindow(a.limitText || '')
   const reset = (key) => {
-    if (now - at >= WINDOW_MS[key] || seen?.[key] >= at) return true
+    if (seen?.[key] >= at) return seen[key]
+    if (now - at >= WINDOW_MS[key]) return at + WINDOW_MS[key]
     const w = u[key]
-    if (!w || w.none) return false
-    if (w.resetsAt != null) return w.resetsAt - WINDOW_MS[key] > at
-    return named === key && w.used === 0 && Number(u.receivedAt) > at // none open since: the one that stopped it has ended
+    if (!w || w.none) return 0
+    if (w.resetsAt != null) return w.resetsAt - WINDOW_MS[key] > at ? w.resetsAt - WINDOW_MS[key] : 0
+    return named === key && w.used === 0 && Number(u.receivedAt) > at ? at + 1 : 0 // none open since: the one that stopped it has ended
   }
-  return named ? reset(named) : (reset('fiveHour') || reset('weekly')) && canRun(u)
+  return named ? reset(named) : canRun(u) ? Math.max(reset('fiveHour'), reset('weekly')) : 0
 }
+export const limitOver = (a, u, seen, now) => limitResetAt(a, u, seen, now) > 0
 
-/** Requests can work now: the pool, or a fresh `reading` (sampler.reading()) of the active account with room. Pure. */
+/** Requests can work now: a pool that isn't out, or a fresh `reading` (sampler.reading()) of the active account with room. Pure. */
 export function roomNow({ profile, reading: r, changedAt }) {
-  if (profile === 'pool') return true
+  if (profile === 'pool') return !(r?.pool && r.out)
   if (!r?.at || r.at < changedAt) return false
-  if (r.assumedRoom) return true // unreadable only because its token expired, and its reset has passed
+  if (r.replied) return true // unreadable, but an agent got a reply since its reset
   if (r.error || r.stale) return false
   if (r.held) return false // a low-priority account down to its reserve (withReserve)
   if (r.companyBlock) return false // a company seat that may not be used (companyBlock) is never room
@@ -662,11 +686,11 @@ export function blockedUntil({ active, activeUsage, saved, usage, now, onWork = 
  * `account`: createAccount(); `agents()`: the current scan's agents; `nudge(ids, { restarted })`: send "continue" to those jobs (serve.mjs;
  * `restarted`: agent ids just restarted on a compacted session, nudged even if their limit stop is no longer recorded);
  * `holding()`: true while the fleet is paused for usage (usage-pause.mjs): no "continue" nudge and no stale-login respawn then.
- * `toldAt(id)`: when that agent last got a "continue" from any path (limit-resume.mjs), 0 for never;
+ * `probe(id)`: send that one agent "continue", also while the fleet is paused; resolves true when it was delivered;
  * `notice(ids, { title, message })`: raise the agent notice (notify.mjs) on those agents (a dead login, nowhere to go);
  * `unnotice(ids, message)`: clear it from those that still show that message (the account was signed in again).
  */
-export function createSampler({ dataDir, provider = 'claude', file: fileName = 'autoswitch.json', tuning = {}, account, agents, network, nudge = null, notice = null, unnotice = null, freeReset = null, holding = () => false, toldAt = () => 0, now = Date.now, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) }) {
+export function createSampler({ dataDir, provider = 'claude', file: fileName = 'autoswitch.json', tuning = {}, account, agents, network, nudge = null, probe = null, notice = null, unnotice = null, freeReset = null, holding = () => false, now = Date.now, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) }) {
   const file = path.join(dataDir, fileName)
   const T = { SWITCH_AT, ...tuning }
   const decideT = (o) => decide({ ...o, tuning })
@@ -675,7 +699,8 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
   let latest = null // the latest reading { id, saved, at, fiveHour, weekly, error? }
   let running = null
   let lastTickAt = 0
-  const poolTried = new Map() // agent id -> { start, n } (tryStopped)
+  let asking = null // this tick found nobody who could show that requests work again: whom to ask (askOne)
+  let view = null // the login the last tick looked at, and when what refused an agent on it was reset (over)
   let lastGood = null // the last good reading of the active account, as state.outRead
   const isHolding = () => { try { return Boolean(holding()) } catch { return false } }
 
@@ -705,6 +730,25 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
   const usageMap = (rows, company, at) => {
     const hold = state?.companyHold || {}
     return new Map((rows || []).map((x) => [x.id, badTarget(x.id, at) || (!company.has(x.id) ? fresh(x, at) : hold[x.id] > at ? { ...x, companyHold: hold[x.id] } : x)]))
+  }
+  /** `usage` without the accounts on which these models are known to be out (`state.modelOut`): all of them, or `any`. */
+  const without = (usage, models, at, any = false) => new Map([...usage].filter(([id, x]) => {
+    const out = (m) => { const e = state.modelOut?.[id]?.[m]; return Boolean(e?.until > at && !(e.ends > at && e.week - x?.weekly?.used >= RESET_DROP)) } // used less before the week's own end: a free reset
+    return !models.length || !(any ? models.some(out) : models.every(out))
+  }))
+  /** Keep `state.modelOut` in step with what agents on account `id` were refused and got: model -> { at, until, week, ends }. */
+  async function noteModels(id, { limited, up, login, u, at }) {
+    if (!id) return
+    const known = { ...state.modelOut?.[id] }
+    for (const a of limited) {
+      const m = refusedFor(a), t = refusedAt(a)
+      if (m && !(known[m]?.at >= t)) known[m] = { at: t, until: a.refusedReset || t + WINDOW_MS.fiveHour, week: u.weekly?.used ?? null, ends: u.weekly?.resetsAt ?? null } // the week as it was then
+    }
+    for (const [m, e] of Object.entries(known)) if (e.until <= at || lastReplyOn(up, login, m) > e.at) delete known[m]
+    if (JSON.stringify(known) === JSON.stringify(state.modelOut?.[id] || {})) return
+    state.modelOut = { ...state.modelOut, [id]: known }
+    if (!Object.keys(known).length) delete state.modelOut[id]
+    await save()
   }
   /**
    * Targets whose login failed the switch's own check (account.mjs: refused before the swap, or not confirmed after
@@ -848,14 +892,29 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     return out
   }
 
-  /** The latest real change of Claude's account from the audit log: `{ at, auto }`, or null (none, or unreadable). */
+  /**
+   * The latest real change of Claude's account from the audit log: `{ at, auto, viaPool, late, moves }`, or null (none, or
+   * unreadable). `moves`: every change to or from the pool, oldest first (login-evidence.mjs onLoginFrom).
+   */
   async function lastChange() {
     const log = await fsp.readFile(path.join(dataDir, 'account-log.jsonl'), 'utf8').catch(() => '')
-    for (const line of log.trim().split('\n').reverse()) {
-      try { const e = JSON.parse(line); if ((e.provider || 'claude') !== provider) continue; if (e.action === 'undo' || (e.action === 'switch' && !e.restored)) return { at: e.at, auto: e.action === 'switch' && e.auto === true, viaPool: e.from === 'pool' || e.to === 'pool' } } catch { /* skip */ }
+    const moves = []
+    let last = null, onPool = null
+    for (const line of log.split('\n')) {
+      if (!line.includes('"switch"') && !line.includes('"undo"')) continue
+      let e
+      try { e = JSON.parse(line) } catch { continue }
+      if ((e.provider || 'claude') !== provider || !(e.action === 'undo' || (e.action === 'switch' && !e.restored))) continue
+      const pool = (e.action === 'undo' ? e.profile : e.to) === 'pool', late = e.action === 'switch' && !e.restart // an Undo restarts nothing
+      if (e.from === 'pool' || (onPool === null ? pool : pool !== onPool)) moves.push({ at: e.at, late })
+      onPool = pool
+      last = { at: e.at, auto: e.action === 'switch' && e.auto === true, viaPool: moves.at(-1)?.at === e.at, late }
     }
-    return null
+    return last && { ...last, moves }
   }
+
+  /** The login that change brought in at `since`, for login-evidence.mjs. */
+  const loginOf = (since, change) => ({ since, viaPool: Boolean(change?.viaPool), late: Boolean(change?.late), ...(change && { moves: change.moves }) })
 
   /** The active account's pace from the samples: { fiveEtaMs (to a full 5-hour window, or null), perHour, ratio }. */
   function paceOf(key, u, at) {
@@ -877,8 +936,12 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
 
   /** One sample and decision, then the "nowhere to go" state (info().blocked) kept in step with it. */
   async function tick() {
+    asking = null
+    // Restarts of the last switch that a crash or a failure left undone, also with auto-switch off (account.mjs).
+    if (typeof account.resumeRestarts === 'function') try { await account.resumeRestarts(await agents()) } catch (e) { console.error(`restarts: ${e?.code || 'failed'}`) }
     const d = await decideTick()
     await noteBlocked(d)
+    if (asking && d.action !== 'switch') await askOne(asking)
     if (notice) await afterTick(d).catch((e) => console.error(`login notices: ${e.code || 'failed'}`))
     return d
   }
@@ -1013,36 +1076,40 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     if (!seat.company && !u.saved) return { action: 'none', why: 'not a saved account' }
     const since = await account.lastChangeAt()
     const change = await lastChange()
+    const login = loginOf(since, change)
     const manual = !change?.auto // an account picked by hand (or never switched here) stays until it is really out
     if (state.tooBig && (since > (state.tooBig.at || 0) || (await headroomLeft()) > 0)) { delete state.tooBig; await save() } // a manual switch or room again: try again
     if (state.waitUntil && since >= (state.waitSetAt || 0)) { delete state.waitUntil; delete state.waitSetAt } // the account changed: the wait is moot
-    // Jobs whose scheduler record said the harness limit after the account last changed (older ones are stale),
-    // and after a wait for the 5-hour reset (those only get a nudge once it passes, never a switch).
     const scan = await agents()
-    const stops = scan.filter((a) => a.live && a.bucket !== 'resting' && (a.limitStopAt || 0) > since)
+    const up = scan.filter((a) => a.live && a.bucket !== 'resting')
+    // Stopped since the account changed, on either login; and refused on this one (login-evidence.mjs), which alone counts.
+    const stops = up.filter((a) => (a.limitStopAt || 0) > since)
+    const refused = up.filter((a) => stateOn(a, login) === 'stopped')
     // Jobs stopped because the login was refused ("Failed to authenticate: this login reached its time limit") since
     // the last change. They count as evidence that the active login is dead only once the credential cache has let go
     // of the previous login (a refusal sooner went out on that one), and only while the active reading isn't a fresh
     // good one (a good reading means this login works). A process restarted since then counts only once its restart
-    // has settled (a respawn carries the old stop forward with a fresh time, as stopSince says). The rest are the old
+    // has settled (a respawn can carry the old stop forward with a fresh time). The rest are the old
     // login's, handled like stale limit stops.
     const authStops = scan.filter((a) => a.live && a.bucket !== 'resting' && (a.authStopAt || 0) > since)
     const readGood = !u.error && !u.stale
     const settled = (a) => !(a.liveSince > since) || a.authStopAt > a.liveSince + RESTART_SETTLE_MS
     const authLate = readGood ? [] : authStops.filter((a) => a.authStopAt > since + CRED_CACHE_MS && settled(a))
-    // The live token long past its expiry although agents worked after it expired: their Claude Code would have
+    // The live token long past its expiry although agents got replies after it expired: their Claude Code would have
     // refreshed it and stored the new one, so the refresh failed (the reading itself says only "Token expired").
-    // Only work that could have renewed it: not while Anthropic couldn't be reached, nor right after a sleep.
+    // Only replies count: a restart or a refused message moves an agent's last activity too. Not while Anthropic couldn't
+    // be reached, nor right after a sleep.
     const exp = Number(u.tokenExpiresAt) || 0
-    const worked = exp > 0 && scan.some((a) => a.live && (a.lastActivityAt || 0) > exp)
+    const worked = exp > 0 && scan.some((a) => a.live && a.replyAt > exp)
     // Blocked by the last reading there was: kept from now on (outRead starts one tick after the block).
     if (u.error && state.stuck && !(state.outRead?.id === u.id && state.outRead.since === since) && lastGood?.id === u.id && lastGood.since === since) { state.outRead = lastGood; await save() }
     const kept = u.error && !seat.company && u.id && state.outRead?.id === u.id && state.outRead.since === since ? state.outRead : null
-    const probe = u.error && (worked || kept || await poolOk(at)) && typeof account.accounts.reachable === 'function'
-    const online = !u.unreachable && (!probe || await account.accounts.reachable().catch(() => false))
+    const waiting = Boolean(state.stuck) || isHolding()
+    const checkNet = u.error && (worked || kept || waiting || await poolOk(at)) && typeof account.accounts.reachable === 'function'
+    const online = !u.unreachable && (!checkNet || await account.accounts.reachable().catch(() => false))
     if (!online || (lastTickAt && at - lastTickAt > NET_SETTLE_MS)) { state.netFailAt = at; await save() }
     lastTickAt = at
-    const tokenDead = worked && online && at - exp > TOKEN_DEAD_AFTER_MS && scan.some((a) => a.live && a.lastActivityAt > Math.max(exp, (state.netFailAt || -Infinity) + NET_SETTLE_MS))
+    const tokenDead = worked && online && at - exp > TOKEN_DEAD_AFTER_MS && scan.some((a) => a.live && a.replyAt > Math.max(exp, (state.netFailAt || -Infinity) + NET_SETTLE_MS))
     const loginExpired = loginDead(u) || tokenDead || authLate.length > 0
     if (loginExpired) latest.loginExpired = true // the dead-login notice (afterTick) sees every kind of evidence
     const authHit = loginExpired ? authStops.map((a) => a.id) : []
@@ -1052,20 +1119,44 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
       const before = state.outRead?.id === u.id && state.outRead.since === since ? state.outRead : null
       const seen = state.resetSeen?.id === u.id ? state.resetSeen : { id: u.id }
       const dropped = Object.keys(WINDOW_MS).filter((k) => !u[k]?.none && before?.[k]?.used - u[k]?.used >= RESET_DROP) // `none`: the reply left the window out
-      if (dropped.length) state.resetSeen = { ...seen, ...Object.fromEntries(dropped.map((k) => [k, at])) }
+      // `early`: the week started again before its own end, so it was a free reset, which lifts one model's limit too.
+      if (dropped.length) state.resetSeen = { ...seen, ...Object.fromEntries(dropped.map((k) => [k, at])), ...(dropped.includes('weekly') && before.weekly.resetsAt > at && { early: at }) }
       lastGood = { id: u.id, since, fiveHour: u.fiveHour, weekly: u.weekly }
-      const next = state.stuck || stops.length ? lastGood : undefined
+      const next = state.stuck || stops.length || refused.length ? lastGood : undefined
       if (JSON.stringify(next) !== JSON.stringify(state.outRead)) { state.outRead = next; await save() }
     }
-    // An active account that can't be read (see the top of this file).
+    // An active account that can't be read (see the top of this file). `held`: what its last good reading says now.
     const outNow = (x) => Boolean(hardOut(reserveFor(x, u.id, lowOf(list), company, reservesOf(list)), false, tuning))
     const held = kept && !loginExpired ? fresh(kept, at) : null
     const stillOut = Boolean(held && outNow(held))
-    const assumed = Boolean(held && !stillOut && exp && online)
-    const blind = Boolean(held && !stillOut && !exp && !u.unreachable && (state.stuck || outNow(kept)))
-    if (assumed) latest.assumedRoom = true
-    const floor = Math.max(since, state.waitUntil || 0)
-    let limitAgents = stops.filter((a) => a.limitStopAt > floor)
+    const passed = held && !stillOut ? Object.keys(WINDOW_MS).filter((k) => kept[k]?.resetsAt <= at).map((k) => [k, kept[k].resetsAt]) : []
+    // When what refused an agent was reset: by the refusal's own word, by the readings, or by the reset the last good one named.
+    // One model's limit is no window of the reading: only a free reset can end it early, not the week's own end.
+    const seen = { ...(state.resetSeen?.id === u.id && state.resetSeen), ...Object.fromEntries(passed) }
+    const good = readGood ? u : held && !stillOut ? held : null
+    const resetAt = (a) => {
+      if (a.refusedReset && a.refusedReset <= at) return a.refusedReset
+      const t = refusedAt(a)
+      if (a.refusedReset && refusedFor(a)) return seen.early >= t ? seen.early : 0
+      if (good) return limitResetAt(a, good, seen, at)
+      const end = t + WINDOW_MS[limitWindow(a.limitText || '') || 'fiveHour'] // no reading and no word of a reset: its window at most
+      return !a.refusedReset && end <= at ? end : 0
+    }
+    // Another agent got a reply since (from that model): the refusal came late, on a request from before the switch, or is over.
+    const answered = (a) => lastReplyOn(up, login, refusedFor(a)) > refusedAt(a)
+    view = { since, resetAt, answered }
+    const limited = refused.filter((a) => !resetAt(a) && !answered(a)) // the rest is history: while it counted, one such job kept the whole fleet paused after the reset (2026-12-23)
+    // Unreadable, and nothing known keeps it out: only a reply since shows that it works. Asked for (askOne) when nobody works who could give one.
+    const mark = Math.max(0, ...passed.map(([, t]) => t), ...refused.filter((a) => !refusedFor(a)).map(refusedAt)) || state.stuck?.at || at
+    const open = Boolean(u.error) && online && !seat.company && !loginExpired && !stillOut && !limited.some((a) => !refusedFor(a))
+    const replied = open && lastReplyOn(up, login) > mark
+    await noteModels(u.id, { limited, up, login, u, at })
+    const idle = up.some((a) => a.limitStopAt > 0) && !up.some((a) => a.bucket === 'building')
+    if (replied) latest.replied = true
+    // Not one that uses a model known to be out here: its answer would say nothing about the login.
+    else if (open && (waiting || idle)) asking = { up, login, due: mark, about: (a) => !limited.some((x) => refusedFor(x) === modelOf(a)), at }
+    const blind = open && !replied && Boolean(waiting || (held && outNow(kept)))
+    let limitAgents = limited.filter((a) => refusedAt(a) > (state.waitUntil || 0))
     if (state.waitUntil && at >= state.waitUntil) {
       const older = stops.filter((a) => a.limitStopAt <= state.waitUntil).map((a) => a.id)
       delete state.waitUntil; delete state.waitSetAt
@@ -1082,32 +1173,25 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     // A window whose reset has passed counts as unused (a held-over reading can predate it): otherwise a stale 100 %
     // keeps "waiting for the 5-hour reset" alive past the reset and the stopped jobs get "continue" every tick.
     // Never on a company seat: its reading is taken as it is (companyBlock judges its age), or as none when unread.
-    const eff = stillOut || assumed ? held : seat.company ? (seat.unread ? null : u) : extrapolate(fresh(u, at), { ageMs, perHour: pace.perHour, ratio: pace.ratio })
+    const eff = held && (stillOut || (online && !blind)) ? held : seat.company ? (seat.unread ? null : u) : extrapolate(fresh(u, at), { ageMs, perHour: pace.perHour, ratio: pace.ratio })
     const projectedMs = pace.fiveEtaMs
     // A limit stop soon after an account-to-account switch, with room on the active account: the job went
     // out on the old login (Claude's 30 s credential cache). Not a reason to switch again. Once the cache
     // has expired, each such job gets one "continue" for this switch; a job that stops on the limit again
     // after that is restarted at its next turn boundary (respawnStale), and nudged once it has been.
     // A login refusal that isn't evidence (above) is the same thing: the job went out on the old login.
-    const staleAuth = loginExpired ? [] : authStops.filter((a) => !limitAgents.includes(a) && settled(a))
-    if ((limitAgents.length || staleAuth.length) && change && !change.viaPool && at - since <= STALE_LOGIN_MS && !isHolding()
-      && !(eff?.fiveHour?.used >= T.SWITCH_AT) && !(eff?.weekly?.used >= T.SWITCH_AT)) {
-      if (at - since >= CRED_CACHE_MS) await staleLogin([...limitAgents, ...staleAuth], since, at, u.id)
-      limitAgents = []
-    }
-    // Off the pool: a job still waiting for its restart runs on the pool, and its restart carries that stop over. While the
-    // account has room, only a stop that is surely on it counts (stopSince, the other way round).
-    if (change?.viaPool && !(eff?.fiveHour?.used >= T.SWITCH_AT) && !(eff?.weekly?.used >= T.SWITCH_AT)) limitAgents = limitAgents.filter((a) => stopSince(a, since))
-    // Stopped before the account's own reset: history. While it counted, one such job kept the whole fleet paused after the
-    // reset (2026-12-23). Only a good reading can say so, or the kept one of an account taken to have room again.
-    if (readGood || assumed) {
-      const passed = assumed ? Object.keys(WINDOW_MS).filter((k) => kept[k]?.resetsAt <= at).map((k) => [k, kept[k].resetsAt]) : []
-      const seen = { ...(state.resetSeen?.id === u.id && state.resetSeen), ...Object.fromEntries(passed) }
-      limitAgents = limitAgents.filter((a) => !limitOver(a, assumed ? held : u, seen, at))
+    // One model's limit on this login is none of that: the reading can't show it.
+    const staleStops = stops.filter((a) => !(refusedFor(a) && refused.includes(a)))
+    const staleAuth = loginExpired ? [] : authStops.filter((a) => !stops.includes(a) && settled(a))
+    // Told already but without a reply yet, such a job has no stop any more, only the refusal: that doesn't count either.
+    if ((staleStops.length || staleAuth.length || limitAgents.length) && change && !change.viaPool && at - since <= STALE_LOGIN_MS && !isHolding()
+      && !(eff?.fiveHour?.used >= T.SWITCH_AT) && !(eff?.weekly?.used >= Math.max(T.SWITCH_AT, 100 - FALLBACK_MIN_ROOM))) { // the week: also one taken as a fallback
+      if ((staleStops.length || staleAuth.length) && at - since >= CRED_CACHE_MS) await staleLogin([...staleStops, ...staleAuth], since, at, u.id)
+      limitAgents = limitAgents.filter((a) => refusedFor(a))
     }
     // A model-specific limit ("hit your Opus limit") is not the account running out: hop at most once an hour for it.
-    const models = limitAgents.map((a) => limitModel(a.limitText))
-    const model = limitAgents.length && models.every(Boolean) ? models[0] : ''
+    const models = [...new Set(limitAgents.map(refusedFor))].sort()
+    const model = models.length && models.every(Boolean) ? models.join(', ') : ''
     if (model && state.lastModelHopAt && at - state.lastModelHopAt < MODEL_HOP_MS) limitAgents = []
     const limitIds = limitAgents.map((a) => a.id)
     const base = { enabled: state.enabled, active: u.id, saved, activeUsage: eff, limitHit: limitIds.length > 0 || blind, loginExpired, busy: account.isBusy(), lastAutoAt: state.lastAutoAt, poolAvailable: online && !blind && await poolOk(at), now: at,
@@ -1156,26 +1240,29 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
       if (manual) return pre
       state.lastRebalanceCheck = at // a fresh read of the others, at most every 15 min
       const all = await account.accounts.usage({ fresh: true })
-      const d = decideT({ ...base, usage: usageMap(all.accounts, company, at), busy: account.isBusy(), rebalance: true, lastRebalanceAt: state.lastRebalanceAt || 0 })
-      const again = () => decideT({ ...base, usage: usageMap(all.accounts, company, at), busy: account.isBusy(), rebalance: true, lastRebalanceAt: state.lastRebalanceAt || 0 })
+      const again = () => decideT({ ...base, usage: without(usageMap(all.accounts, company, at), inUse(up), at, true), busy: account.isBusy(), rebalance: true, lastRebalanceAt: state.lastRebalanceAt || 0 })
+      const d = again()
       return d.action === 'switch' ? switchOrNext(d, again, u.id, at, info, all) : d
     }
     // Out: check every saved account now (this may refresh inactive ones; never the active one).
     const all = await account.accounts.usage({ fresh: true })
-    const usage = usageMap(all.accounts, company, at)
+    const targets = () => without(usageMap(all.accounts, company, at), model ? models : inUse(up), at)
+    const usage = targets()
     const d = decideT({ ...base, usage, busy: account.isBusy() })
     if (d.waitUntil && state.waitUntil !== d.waitUntil) { state.waitUntil = d.waitUntil; state.waitSetAt = at; await save() }
     const nowhere = d.why === NO_TARGET_WHY && (loginExpired || hardOut(reserveFor(eff, u.id, base.lowPriority, company, base.reserves, seat.company), base.limitHit, tuning))
     // Every account is out: spend a free reset (on this account or another) before the shared pool.
-    if ((nowhere || (d.action === 'switch' && d.to === 'pool')) && !account.isBusy()) {
+    // Not while one agent is asked whether this one works again (askOne): it most likely does.
+    if ((nowhere || (d.action === 'switch' && d.to === 'pool')) && !account.isBusy() && !blind) {
       const r = await resetFirst({ at, from: u.id, info, all, why: d.action === 'switch' ? d.why : loginExpired ? 'login_expired' : 'limit', skip: resetSkip(company, base) })
       if (r) return r
     }
+    if (nowhere && model && !loginExpired && !blind && !hardOut(reserveFor(eff, u.id, base.lowPriority, company, base.reserves, seat.company), false, tuning)) return d // the agents on another model go on
     if (nowhere) { // really out, and every other account is too: say so
       return { ...d, blocked: { why: 'all accounts low', until: blockedUntil({ ...base, activeUsage: eff, usage }), account: u.id, accounts: saved.length } }
     }
     if (d.action !== 'switch') return d
-    const again = () => decideT({ ...base, usage: usageMap(all.accounts, company, at), busy: account.isBusy() })
+    const again = () => decideT({ ...base, usage: targets(), busy: account.isBusy() })
     const r = await switchOrNext(d, again, u.id, at, info, all)
     // The pool couldn't be reached, or every target's login failed its check: nowhere to go, so say so (the usage pause starts).
     if (((d.to === 'pool' || r.to === 'pool') && !switched(r)) || (r.action === 'none' && r.why === NO_TARGET_WHY)) return { ...r, blocked: { why: 'all accounts low', until: blockedUntil({ ...base, activeUsage: eff, usage }), account: u.id, accounts: saved.length } }
@@ -1186,48 +1273,74 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
   async function poolOk(at) {
     if (provider !== 'claude' || typeof account.poolAvailable !== 'function') return false
     try { if (!(await account.poolAvailable())) return false } catch { return false }
-    if (state.poolOutAt && at - state.poolOutAt < POOL_STOP_MS) return false
+    if (state.poolOut && at < (state.poolOut.until || state.poolOut.at + POOL_STOP_MS)) return false
     return !(state.poolFailAt && at - state.poolFailAt < POOL_RETRY_MS)
   }
 
   /**
-   * On the pool since `since`: is it out? Its plain limit stops under POOL_STOP_MS old say so, unless another agent that
-   * runs on it has worked since the stop, or may still show that it does (POOL_DOUBT_MS: a long turn). Once out, only a
-   * stopped agent that works on it again (`state.poolOutBy`) shows that it is back, or the stops getting too old: a long
-   * tool run of an agent that never stopped does not. `state.poolOutAt`: its last limit stop.
+   * On the pool (`login`): is it out? See the top of this file. `state.poolOut` while it is: `at`, its last refusal; `until`,
+   * the reset that one named (null: none); `since`, the first one nobody got a reply after, which POOL_DOUBT_MS counts from (an
+   * agent that keeps trying must not restart it); `models`, what was refused ('' in it: everything).
    */
-  async function poolIsOut(scan, since, at) {
-    const live = scan.filter((a) => a.live && a.bucket !== 'resting')
-    const stops = live.filter((a) => stopSince(a, since) && at - a.limitStopAt < POOL_STOP_MS && !limitModel(a.limitText))
-    const works = (a) => live.some((b) => b.id !== a.id && !b.limitStopAt && b.liveSince > since && (b.lastActivityAt > a.limitStopAt || at - a.limitStopAt < POOL_DOUBT_MS))
-    const was = state.poolOutAt > since
-    const back = was && live.some((b) => state.poolOutBy?.includes(b.id) && !b.limitStopAt && b.lastActivityAt > state.poolOutAt)
-    const out = stops.length > 0 && ((was && !back) || stops.some((a) => !works(a)))
-    const next = out ? Math.max(...stops.map((a) => a.limitStopAt)) : undefined
-    if (state.poolOutAt !== next) { state.poolOutAt = next; state.poolOutBy = out ? stops.map((a) => a.id) : undefined; await save() }
+  async function poolIsOut(up, login, at) {
+    const on = up.filter((a) => onLoginFrom(a, login) < Infinity) // the others still run on the login before
+    const after = (a, reply) => refusalsOf(a).filter((t) => t > Math.max(onLoginFrom(a, login), reply))
+    const stopped = on.filter((a) => after(a, lastReplyOn(on, login, refusedFor(a))).length).sort((a, b) => refusedAt(b) - refusedAt(a))
+    const unanswered = stopped.flatMap((a) => after(a, lastReplyOn(on, login)))
+    const models = [...new Set(stopped.map(refusedFor))].sort()
+    const last = state.poolOut
+    const was = last?.at > login.since && !last.models.some((m) => lastReplyOn(on, login, m) > last.at) && on.some((a) => uses(a, last.models)) ? last : null
+    const since = was?.since ?? Math.min(...unanswered)
+    const all = () => on.every((a) => stateOn(a, login) === 'stopped') && !up.some((a) => a.jobId && onLoginFrom(a, login) === Infinity && account.restartDue?.(a.jobId)) // one still to come may use another model
+    const out = Boolean(was || (unanswered.length && (at - since >= POOL_DOUBT_MS || all())))
+    const next = !out ? undefined : !stopped.length ? was : { at: refusedAt(stopped[0]), until: stopped[0].refusedReset || null, since, models }
+    if (JSON.stringify(state.poolOut) !== JSON.stringify(next)) { state.poolOut = next; await save() }
     return out
+  }
+
+  /** The pool can't sign in to its own accounts: one notice until somebody gets a reply on it again. Nothing else helps. */
+  async function poolDown(up, login) {
+    const stopped = up.some((a) => a.poolDownAt > Math.max(onLoginFrom(a, login), lastReplyOn(up, login)))
+    if (Boolean(state.poolDown) === stopped) return
+    state.poolDown = stopped || undefined
+    await save()
+    if (stopped && notice) await raiseNotice(POOL_DOWN_NOTICE, [], await agents())
   }
 
   /**
    * On the pool: every tick, leave it once an account has room (cached readings spot it, a fresh read confirms).
-   * A pool that is out too (poolIsOut) is left for any account that can run; with none: blocked, until it is tried again.
+   * A pool that is out too (poolIsOut) is left for any account that can run; with none: blocked, until an agent gets a reply on it.
    */
   async function poolTick() {
     const at = now()
     const list = await account.accounts.load(), saved = list.map((a) => a.id)
     const company = companyOf(list, provider)
     const net = network ? (await network.status()).current : { work: false }
-    const scan = await agents(), since = await account.lastChangeAt()
-    const poolOut = await poolIsOut(scan, since, at)
+    const up = (await agents()).filter((a) => a.live && a.bucket !== 'resting'), login = loginOf(await account.lastChangeAt(), await lastChange())
+    const poolOut = await poolIsOut(up, login, at)
+    latest = { id: 'pool', pool: true, at, out: poolOut }
+    // A reset the pool names can't be checked. Refused again after one: the agent may go on after the next, but it doesn't start
+    // its count of tries again (`true`), or with resets that aren't kept that would never end.
+    const resetAt = (a) => (!(a.refusedReset <= at && a.refusedReset) ? 0 : refusalsOf(a).filter((t) => t > onLoginFrom(a, login)).length > 1 || a.refusedReset)
+    view = { since: login.since, resetAt, answered: (a) => lastReplyOn(up, login, refusedFor(a)) > refusedAt(a) }
+    // Off a pool that works only to an account that has every model the agents use; off one that is out, to one that has any.
+    const targets = (rows) => without(usageMap(rows, company, at), poolOut ? state.poolOut.models : inUse(up), at, !poolOut)
+    if (poolOut) {
+      const { since, until, models } = state.poolOut, last = state.probe?.since === login.since ? state.probe.at : 0
+      // Asked in vain since it is out: the reset wasn't kept, so not at the next one if that comes sooner.
+      const due = !until ? Math.max(since, last) + PROBE_EVERY_MS : last > since ? Math.max(until, last + PROBE_EVERY_MS) : until
+      asking = { up, login, due, about: (a) => uses(a, models), at }
+    }
+    await poolDown(up, login)
     const base = { enabled: state.enabled, active: 'pool', saved, activeUsage: null, poolOut, limitHit: false, busy: account.isBusy(), lastAutoAt: state.lastAutoAt, retryAt: state.retryAt || 0,
       poolAvailable: true, now: at, onWork: net.work, quarantine: new Set(list.filter((a) => a.quarantine).map((a) => a.id)), lowPriority: lowOf(list), reserves: reservesOf(list), company, activeCompany: false }
-    let usage = usageMap((await account.accounts.usage()).accounts, company, at)
+    let usage = targets((await account.accounts.usage()).accounts)
     let d = decideT({ ...base, usage })
     if (d.action === 'switch') {
       const all = await account.accounts.usage({ fresh: true })
-      usage = usageMap(all.accounts, company, at)
+      usage = targets(all.accounts)
       d = decideT({ ...base, usage, busy: account.isBusy() })
-      const again = () => decideT({ ...base, usage: usageMap(all.accounts, company, at), busy: account.isBusy() })
+      const again = () => decideT({ ...base, usage: targets(all.accounts), busy: account.isBusy() })
       if (d.action === 'switch') return switchOrNext(d, again, 'pool', at, { active: { id: 'pool' }, limitHit: [] }, all)
     }
     if (d.why !== 'on the pool: no account has room yet') return d
@@ -1236,38 +1349,30 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
       const r = await resetFirst({ at, from: 'pool', info: { active: { id: 'pool' }, limitHit: [] }, all: await account.accounts.usage(), why: 'off_pool', skip: resetSkip(company, base) })
       if (r) return r
     }
-    if (!poolOut) { await tryStopped(scan, since, at); return d }
+    if (!poolOut) return d
     return { ...d, blocked: { why: 'all accounts low', until: blockedUntil({ ...base, active: null, usage }), account: 'pool', accounts: saved.length } }
   }
 
   /**
-   * Did agent `a` stop on the limit while running on what was switched to at `since` (to or from the pool)? Its process must have started
-   * after the switch (an agent not yet restarted still runs on the old login, so its stops say nothing about the new one),
-   * and the stop must come after the restart settled: a respawn rewrites the job's state, carrying the old limit
-   * message forward with a fresh time. Sooner than that, a stop after a "continue" sent since the start (`toldAt`) is new, once it
-   * has lasted as long: the pool (say) was out already. Any other early stop can't be told apart: tryStopped asks the agent.
-   * An agent whose start time is unknown counts on its stop time alone.
+   * Nobody works, so nothing would show that the login works again: once `due`, ask ONE agent to go on, the one asked longest
+   * ago, a stopped one before one told to wait, and only one whose answer is `about` what is out. Its reply (or refusal)
+   * decides the next ticks.
    */
-  const stopSince = (a, since) => {
-    const at = a.limitStopAt || 0
-    if (at <= since) return false
-    const started = a.liveSince || 0
-    const again = toldAt(a.id) >= started && at >= toldAt(a.id) && now() - at > RESTART_SETTLE_MS
-    return !started || (started > since && (at > started + RESTART_SETTLE_MS || again))
-  }
-
-  /**
-   * Agents on the pool whose stop came too soon after their restart to judge (stopSince), a minute later still stopped: one
-   * "continue" each per start. Carried over from the old account, they go on; if the pool is out, they stop again and count.
-   */
-  async function tryStopped(scan, since, at) {
-    if (!nudge || isHolding()) return
-    const ids = scan.filter((a) => a.live && a.bucket !== 'resting' && a.limitStopAt > since && a.liveSince > since && !stopSince(a, since)
-      && !(toldAt(a.id) >= a.liveSince) && at - a.limitStopAt > RESTART_SETTLE_MS
-      && !(poolTried.get(a.id)?.start === a.liveSince && poolTried.get(a.id).n >= POOL_TRIES)).map((a) => a.id)
-    if (!ids.length) return
-    for (const a of scan) if (ids.includes(a.id)) poolTried.set(a.id, { start: a.liveSince, n: poolTried.get(a.id)?.start === a.liveSince ? poolTried.get(a.id).n + 1 : 1 })
-    try { await nudge(ids) } catch { /* the next tick tries again */ }
+  async function askOne({ up, login, due, about = () => true, at }) {
+    if (!probe || !state.enabled || account.isBusy()) return
+    const was = state.probe?.since === login.since ? state.probe : { since: login.since, at: 0, asked: {} }
+    if (at < Math.max(due, was.at + PROBE_GAP_MS)) return
+    const rank = (a) => (a.limitStopAt > 0 ? 0 : a.bucket === 'building' ? 2 : 1)
+    const list = up.filter((a) => !problem(a) && onLoginFrom(a, login) < Infinity && about(a)).sort((a, b) => rank(a) - rank(b) || (was.asked[a.id] || 0) - (was.asked[b.id] || 0))
+    for (const a of list) {
+      state.probe = { ...was, at, asked: { ...was.asked, [a.id]: at } }
+      await save() // before it goes out: a restart in between never asks twice
+      let ok = false
+      try { ok = Boolean(await probe(a.id)) } catch { ok = false }
+      if (ok) return
+    }
+    state.probe = was
+    await save()
   }
 
   /** Accounts a free reset is never spent on: company seats (their own last-resort rules), quarantine ones on the work Wi-Fi. */
@@ -1340,7 +1445,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
       if (!failed && dead && notice) { const ids = await raiseNotice(dead, authHit, scan); state.last.noticed = ids.length; state.last.noticedIds = ids }
       if (!failed && stopped.length && nudge) { // jobs stopped on the limit (or by the dead login): tell each to go on, once
         // Not before Claude's credential cache has let go of the old login, or the "continue" can stop on it again.
-        const wait = at + NUDGE_AFTER_SWITCH_MS - now()
+        const wait = Math.max(at, Number(await Promise.resolve(account.lastChangeAt()).catch(() => 0)) || 0) + NUDGE_AFTER_SWITCH_MS - now()
         if (wait > 0) await sleep(wait)
         // A job moved onto a compacted copy of its session was restarted: it waits for a prompt, and its scheduler
         // record may no longer show the limit stop, so it is named for the nudge (switch-compact.mjs).
@@ -1489,7 +1594,37 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
       headroom: headroom ? { size: headroom.size, max: headroom.max, left: headroom.left } : null }
   }
 
-  /** The latest reading of the active account `{ id, at, fiveHour, weekly, error?, stale? }`, or null. */
+  /** The latest reading of the active account `{ id, at, fiveHour, weekly, error?, stale? }`, on the pool `{ id: 'pool', pool, at, out }`, or null. */
   const reading = () => latest
-  return { sample, tick, enforce, park, projection, info, setEnabled, samples, reading }
+  let current = null
+  /** The login the agents should be on (login-evidence.mjs onLoginFrom). */
+  async function login() {
+    const since = Number(await account.lastChangeAt()) || 0
+    if (current?.since === since) return current
+    const change = await lastChange(), l = loginOf(since, change)
+    if (change?.at === since) current = l // else its line is still being written
+    return l
+  }
+  /** Is agent `a`'s refusal history on that login? -> true (refused on the one before, or another got a reply since), when its limit was reset (ms), or 0: it stands. */
+  async function over(a, told = 0) {
+    const l = await login()
+    // A process from before a change to or from the pool that wasn't restarted (open in a terminal) still has its own login:
+    // what it was refused since then stands until its own reset.
+    if (onLoginFrom(a, l) === Infinity && refusedAt(a) > l.since) return a.refusedReset <= now() ? a.refusedReset || 0 : 0
+    if (stateOn(a, l) !== 'stopped') return true
+    // Refused for one model soon after an account change, on its first answer since and not told to go on yet (`told`: when it
+    // last was): a slow request from before the change looks the same, and that login's reset can be days away. It gets one try.
+    if (refusedFor(a) && !l.viaPool && refusedAt(a) - l.since <= STALE_LOGIN_MS && !(a.replyAt > l.since) && !(told > l.since) && refusalsOf(a).filter((t) => t > l.since).length === 1) return true
+    return view?.since === l.since ? view.resetAt(a) || (view.answered(a) ? true : 0) : 0
+  }
+  /**
+   * Too early for a "continue" to agent `a`: its restart onto the current login is still to come and would cut it off, or the
+   * pool refused it a moment ago without a reset, and whether the pool is out is not decided yet (POOL_DOUBT_MS).
+   */
+  async function early(a) {
+    const l = await login()
+    if (onLoginFrom(a, l) === Infinity) return Boolean(a.jobId && account.restartDue?.(a.jobId))
+    return Boolean(latest?.pool && !a.refusedReset && stateOn(a, l) === 'stopped' && now() - refusedAt(a) < POOL_DOUBT_MS)
+  }
+  return { sample, tick, enforce, park, projection, info, setEnabled, samples, reading, login, over, early }
 }

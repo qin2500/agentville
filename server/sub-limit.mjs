@@ -2,7 +2,8 @@
  * Sub-agents the API terminated (the usage limit, an API error) never resume on their own, and only
  * their parent can resume them (SendMessage). Once requests can work again — the account changed
  * (any switch, manual or automatic) or the limit's reset time passed — each parent session with such
- * children gets ONE message saying how many died and to resume them.
+ * children gets ONE message saying how many died and to resume them. A child that died while a switch was under way died on
+ * the login before: `loginFrom(parent)` says from when the parent's own requests go out on the new one.
  *
  * Rules: at most one message per parent per incident (a parent is covered up to the latest stop it
  * was told about); re-checked at delivery (the children are still dead, the active account has
@@ -38,7 +39,8 @@ export function nudgeText(stops) {
  * `stops` are the ready ones; `coverTo` is the latest stop among all of its dead children (one message
  * covers the whole incident). Pure.
  */
-export function pending(agents, { covered = {}, changedAt = 0, now = Date.now() } = {}) {
+export function pending(agents, { covered = {}, changedAt = 0, loginFrom = () => changedAt, now = Date.now() } = {}) {
+  const byId = new Map((agents || []).map((a) => [a?.id, a]))
   const byParent = new Map()
   for (const a of agents || []) {
     const s = a?.limitStop
@@ -51,7 +53,8 @@ export function pending(agents, { covered = {}, changedAt = 0, now = Date.now() 
   const out = []
   for (const [parentId, all] of byParent) {
     const fresh = all.filter((s) => s.at > (covered[parentId] || 0))
-    const ready = fresh.filter((s) => changedAt > s.at || (s.resetsAt && now >= s.resetsAt))
+    const from = loginFrom(byId.get(parentId))
+    const ready = fresh.filter((s) => (from > s.at && now >= from) || (s.resetsAt && now >= s.resetsAt))
     if (ready.length) out.push({ parentId, stops: ready, coverTo: Math.max(...all.map((s) => s.at)) })
   }
   return out
@@ -70,10 +73,10 @@ export function parentProblem(parent, selfId = null) {
 
 /**
  * `agents({ fresh })`: the snapshot's agents (fresh: a new scan); `changedAt()`: when Claude's account
- * last changed (ms); `canRequest()`: true when the active account has room; `deliverTo(parentId, text)`:
+ * last changed (ms), or `loginFrom()`: resolves the function above (it decides then); `canRequest()`: true when the active account has room; `deliverTo(parentId, text)`:
  * resolves true when delivered; `selfId`: Agentville's own agent id (never messaged).
  */
-export function createSubLimitNudger({ dataDir, agents, changedAt, canRequest, deliverTo, selfId = null, log = (l) => console.log(l), now = Date.now }) {
+export function createSubLimitNudger({ dataDir, agents, changedAt = () => 0, loginFrom = null, canRequest, deliverTo, selfId = null, log = (l) => console.log(l), now = Date.now }) {
   const file = path.join(dataDir, 'sub-limit.json')
   let state = null
   let running = null
@@ -100,7 +103,7 @@ export function createSubLimitNudger({ dataDir, agents, changedAt, canRequest, d
   async function tickOnce() {
     await load()
     if (!state.enabled) return []
-    const opts = async () => ({ covered: state.covered, changedAt: Number(await changedAt()) || 0, now: now() })
+    const opts = async () => ({ covered: state.covered, changedAt: Number(await changedAt()) || 0, ...(loginFrom && { loginFrom: await loginFrom() }), now: now() })
     const first = pending(await agents({ fresh: false }), await opts())
     if (!first.length) return []
     if (!(await canRequest())) return [] // still out: wait for the reset or a switch

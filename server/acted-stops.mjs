@@ -1,8 +1,8 @@
 /**
  * Acted stops: what Agentville has already done about stopped sessions in the last 24 h, so an outside
  * watchdog (network or model outages) never wakes the same stop twice. Read-only. Ids and numbers only: never
- * message text. Sources: limit-resume.json `told` (a "continue"), usage-pause.json (a checkpoint message and a
- * "continue", each with its time), account-log.jsonl (jobs respawned by an account switch).
+ * message text. Sources: limit-resume.json `told` (a "continue"), usage-pause.json (a checkpoint message, not for an
+ * agent that was stopped already, and a "continue", each with its time), account-log.jsonl (jobs respawned by an account switch).
  */
 import fs from 'node:fs'
 import path from 'node:path'
@@ -43,7 +43,7 @@ export function actedStops({ limitResume, usagePause, accountLog, agents, now = 
   if (usagePause && typeof usagePause === 'object') {
     const since = ms(usagePause.since)
     for (const e of Array.isArray(usagePause.agents) ? usagePause.agents : []) {
-      if (typeof e?.id === 'string') push(forAgent(e.id), 'checkpoint', 'usage-pause', since, ms(e.at) ?? since)
+      if (typeof e?.id === 'string' && !e.stopped) push(forAgent(e.id), 'checkpoint', 'usage-pause', since, ms(e.at) ?? since)
     }
     for (const r of Array.isArray(usagePause.resumed) ? usagePause.resumed : []) {
       if (typeof r?.id !== 'string' || !['sent', 'sent-unconfirmed', 'sending'].includes(r.status)) continue

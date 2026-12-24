@@ -16,11 +16,16 @@
  *   MAX_AGE_MS old;
  * - usage is back: not holding (usage-pause paused or resuming, or fleet sending off), auto-switch not blocked,
  *   `canRequest()` true, a usage reading taken AFTER the stop, and Claude's credential cache past the last
- *   account change (SETTLE_MS);
+ *   account change (SETTLE_MS); and not before the reset its own refusal named, unless that refusal is history
+ *   (`over(agent)`: it was on the login before, or its limit was reset early);
  * - no handoff owns it (`owner(id, stopAt)` is 'pause': a non-terminal or done handoff, or a hand-back that
  *   already resumed it, means the handoff flow resumes it, never this module);
  * - it did not get a "continue" in the last REPEAT_MS: an agent that stops again right after one is left to the
- *   stale-login restart (autoswitch.mjs), or waits; at most one message per agent per REPEAT_MS.
+ *   stale-login restart (autoswitch.mjs), or waits; at most one message per agent per REPEAT_MS on one login.
+ *
+ * It also keeps count for EVERY automatic "continue", whoever sends it: `gate(ids)` first, which lets an agent through
+ * while fewer than TRIES_MAX of them within TRIES_MS went without a reply. A reply, a switch or a reset of its limit starts
+ * the count again. At the limit the user gets one notice (`onLimit`), and the next one only after such a new start. The resume after a pause is counted, never stopped.
  *
  * `told[id]` is saved before each send, so a restart never sends twice; a failed delivery is retried on later
  * ticks, at most MAX_TRIES times per stop. Every other path that sends a "continue" calls `noteSent(ids)`, so an
@@ -40,17 +45,21 @@ export const REPEAT_MS = 30 * 60e3
 /** After an account change, wait out Claude's credential cache before any "continue" (autoswitch.mjs). */
 export const SETTLE_MS = NUDGE_AFTER_SWITCH_MS
 export const MAX_TRIES = 3
+/** At most this many automatic "continue" without a reply per agent in TRIES_MS. */
+export const TRIES_MAX = 3
+export const TRIES_MS = 5 * 3600e3
 export const STAGGER_MS = 2000
 
 /**
- * The agents stopped on the limit that this module may resume, ignoring usage: `[{ id, name, stopAt }]`. Pure.
+ * The agents stopped on the limit that this module may resume, ignoring usage: `[{ id, name, stopAt }]`. Pure. Also those
+ * the pool throttled or a gateway failed (`tempStop`): nothing is out, but they stay stopped until someone tells them.
  * `told`: id -> when it last got a "continue".
  */
 export function stoppedAgents(agents, { told = {}, now = Date.now(), selfId = null, maxAgeMs = MAX_AGE_MS } = {}) {
   const seen = new Set()
   const out = []
   for (const a of agents || []) {
-    const stopAt = Number(a?.limitStopAt) || 0
+    const stopAt = Number(a?.limitStopAt) || Number(a?.tempStop?.at) || 0
     if (!(stopAt > 0) || seen.has(a.id) || problem(a, selfId)) continue
     if (now - stopAt > maxAgeMs || stopAt <= (told[a.id] || 0)) continue
     seen.add(a.id)
@@ -65,9 +74,13 @@ export function stoppedAgents(agents, { told = {}, now = Date.now(), selfId = nu
  * account last changed (ms); `blocked()`: auto-switch's `info().blocked` or null; `holding()`: true while nothing
  * automated may message agents; `owner(id, since)`: 'pause' when no handoff owns the agent (handoff.resumeOwner);
  * `deliverTo(id, text)`: resolves true when delivered; `log(entry)`: one fleet-log line (ids and statuses only).
+ * `over(agent, told)`: the time (ms) its limit was reset, true when it may go on for another reason (it was refused on the login
+ * before, others get replies), which doesn't clear its tries, or 0 while the refusal stands;
+ * `early(agent)`: a "continue" now would be lost or refused (autoswitch.mjs has both);
+ * `onLimit(id, { tries, retryAt })`: that agent reached TRIES_MAX, once until its count starts again.
  */
 export function createLimitResume({ dataDir, agents, canRequest, readingAt = () => 0, changedAt = () => 0, blocked = () => null,
-  holding = () => false, owner = () => 'pause', deliverTo, selfId = null, log = () => {}, now = Date.now,
+  holding = () => false, owner = () => 'pause', over = () => 0, early = () => false, onLimit = () => {}, deliverTo, selfId = null, log = () => {}, now = Date.now,
   sleep = (ms) => new Promise((r) => setTimeout(r, ms)), repeatMs = REPEAT_MS, settleMs = SETTLE_MS, maxTries = MAX_TRIES,
   staggerMs = STAGGER_MS, text = RESUME_TEXT }) {
   const file = path.join(dataDir, 'limit-resume.json')
@@ -78,11 +91,13 @@ export function createLimitResume({ dataDir, agents, canRequest, readingAt = () 
   function loadSync() {
     let s = null
     try { s = JSON.parse(fs.readFileSync(file, 'utf8')) } catch { s = null }
-    const out = { enabled: true, told: {}, tries: {} }
+    const out = { enabled: true, told: {}, tries: {}, asked: {}, limited: {} }
     if (!s || typeof s !== 'object' || Array.isArray(s)) return out
     if (typeof s.enabled === 'boolean') out.enabled = s.enabled
     const map = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : {})
     for (const [id, at] of Object.entries(map(s.told))) if (Number(at) > 0) out.told[id] = Number(at)
+    for (const [id, at] of Object.entries(map(s.limited))) if (Number(at) > 0) out.limited[id] = Number(at)
+    for (const [id, l] of Object.entries(map(s.asked))) if (Array.isArray(l)) out.asked[id] = l.map(Number).filter((at) => at > 0)
     for (const [id, x] of Object.entries(map(s.tries))) if (Number(x?.stop) > 0) out.tries[id] = { stop: Number(x.stop), n: Number(x.n) || 0 }
     return out
   }
@@ -121,32 +136,74 @@ export function createLimitResume({ dataDir, agents, canRequest, readingAt = () 
     await save().catch(() => {})
   }
 
+  /** Of these agents, the ones that may get an automatic "continue" now (see the top of this file). Never throws. */
+  async function gate(ids) {
+    const t = now(), byId = new Map((await list(true)).map((a) => [a.id, a]))
+    const change = Number(await safe(changedAt, 0)) || 0
+    const out = []
+    let changed = false
+    for (const id of ids || []) {
+      const a = byId.get(id)
+      if (!a || await safe(() => early(a), false)) continue
+      const reset = await safe(() => over(a, state.told[a.id] || 0), 0)
+      const cleared = Math.max(change, a.replyAt || 0, typeof reset === 'number' ? reset : 0), from = Math.max(t - TRIES_MS, cleared)
+      if (state.limited[id] && cleared >= state.limited[id]) { delete state.limited[id]; changed = true }
+      const tries = (state.asked[id] || []).filter((at) => at > from)
+      if (tries.length !== (state.asked[id] || []).length) { changed = true; if (tries.length) state.asked[id] = tries; else delete state.asked[id] }
+      if (tries.length < TRIES_MAX) { out.push(id); continue }
+      if (state.limited[id]) continue
+      state.limited[id] = t
+      changed = true
+      await safe(() => onLimit(id, { tries: tries.length, retryAt: tries[0] + TRIES_MS }))
+    }
+    if (changed) await save().catch(() => {})
+    return out
+  }
+
   /** Send agent `id` a "continue" with `send()`, noted from before it: a stop after that is a new one. -> whether it went out. */
   async function noting(id, send) {
     const prev = state.told[id] || 0, at = now()
     await noteSent([id], at)
     let ok = false
-    try { ok = Boolean(await send()) } finally { if (!ok) await unnote(id, at, prev) }
+    try { ok = Boolean(await send()) } finally { if (ok) await count(id, at); else await unnote(id, at, prev) }
     return ok
+  }
+
+  /** An automatic "continue" went out to agent `id` at `at`. */
+  async function count(id, at = now()) {
+    state.asked[id] = [...(state.asked[id] || []), at].slice(-10)
+    await save().catch(() => {})
   }
 
   async function tickOnce() {
     if (!state.enabled || isHolding()) return []
     const t = now()
     const opts = () => ({ told: state.told, now: t, selfId })
-    const first = stoppedAgents(await list(false), opts())
+    /** Those agents, each with what its refusal says now (`resetsAt`, `over`). */
+    const stopped = async (fresh) => {
+      const all = await list(fresh), byId = new Map(all.map((a) => [a.id, a]))
+      return Promise.all(stoppedAgents(all, opts()).map(async (s) => {
+        const a = byId.get(s.id)
+        return a.limitStopAt > 0 ? { ...s, resetsAt: a.refusedReset || 0, over: await safe(() => over(a, state.told[a.id] || 0), 0) } : { ...s, resetsAt: a.tempStop.retryAt, over: 0 }
+      }))
+    }
+    const first = await stopped(false)
     if (!first.length) return []
     // Usage must really be back: auto-switch not blocked, room on the active account, the credential cache past the last change.
     if (shouldPause({ blocked: await safe(blocked, null), now: t })) return []
     if (!(await safe(canRequest, false))) return []
-    if (t - (Number(await safe(changedAt, 0)) || 0) < settleMs) return []
+    const change = Number(await safe(changedAt, 0)) || 0
+    if (t - change < settleMs) return []
     const readAt = Number(await safe(readingAt, 0)) || 0
     const due = (a) => readAt > a.stopAt // a reading taken since it stopped says there is room
-      && !(state.told[a.id] && t - state.told[a.id] < repeatMs) // stopped again soon after a "continue": once per outage
+      && !(state.told[a.id] > change && t - state.told[a.id] < repeatMs) // stopped again soon after a "continue": once per outage
+      && !(a.resetsAt > t && !a.over)
       && ownerOf(a.id, a.stopAt) === 'pause' // a handoff owns it otherwise: only the hand-back resumes it
     if (!first.some(due)) return []
     // Re-check against a fresh scan: still stopped, still messageable.
-    const ready = stoppedAgents(await list(true), opts()).filter(due)
+    const still = (await stopped(true)).filter(due)
+    const may = new Set(await gate(still.map((a) => a.id)))
+    const ready = still.filter((a) => may.has(a.id))
     const results = []
     for (const a of ready) {
       if (isHolding()) break
@@ -159,15 +216,14 @@ export function createLimitResume({ dataDir, agents, canRequest, readingAt = () 
       state.told[a.id] = now()
       await save()
       const ok = await safe(() => deliverTo(a.id, text), false)
-      if (ok) delete state.tries[a.id]
-      else if (tries.n < maxTries) { if (prev) state.told[a.id] = prev; else delete state.told[a.id] } // not delivered: the next tick tries again
+      if (ok) { delete state.tries[a.id]; await count(a.id, state.told[a.id]) } else if (tries.n < maxTries) { if (prev) state.told[a.id] = prev; else delete state.told[a.id] } // not delivered: the next tick tries again
       else delete state.tries[a.id] // given up: covered as if told
       await save()
       results.push({ id: a.id, status: ok ? 'sent' : tries.n < maxTries ? 'retry' : 'failed' })
     }
     // Forget agents whose stops are long past.
     let pruned = false
-    for (const [id, at] of Object.entries(state.told)) if (t - at > 2 * MAX_AGE_MS) { delete state.told[id]; pruned = true }
+    for (const [id, at] of Object.entries(state.told)) if (t - at > 2 * MAX_AGE_MS) { delete state.told[id]; delete state.asked[id]; delete state.limited[id]; pruned = true }
     if (pruned) await save()
     if (results.length) safeLog({ at: t, action: 'limit-resume', source: 'limit-resume', results })
     return results
@@ -183,5 +239,5 @@ export function createLimitResume({ dataDir, agents, canRequest, readingAt = () 
     await save()
     return info()
   }
-  return { tick, noteSent, unnote, noting, info, setEnabled }
+  return { tick, gate, count, noteSent, unnote, noting, info, setEnabled }
 }

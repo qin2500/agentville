@@ -150,7 +150,7 @@ test('sampler: samples the active account only; when it runs out, switches to an
     assert.deepEqual([d.action, d.to, d.why], ['switch', UUID.B, 'five_hour'])
     assert.equal(t.live(), t.creds.B, "B's login is now Claude's")
     assert.equal(t.respawns() - before, 0, 'an account-to-account switch restarts nothing')
-    const log = fs.readFileSync(path.join(t.dataDir, 'account-log.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l)).at(-1)
+    const log = fs.readFileSync(path.join(t.dataDir, 'account-log.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l)).findLast((l) => l.action === 'switch')
     assert.deepEqual([log.action, log.auto, log.account, log.restored], ['switch', true, UUID.B, false])
     spend = (await t.req('GET', '/api/spend')).json
     assert.deepEqual([spend.autoSwitch.last.to, spend.autoSwitch.last.toLabel, spend.autoSwitch.last.fromLabel, spend.autoSwitch.last.why, spend.autoSwitch.last.respawned], [UUID.B, 'b@example.com', 'a@example.com', 'five_hour', 0])

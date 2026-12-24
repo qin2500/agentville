@@ -261,8 +261,8 @@ test('switch account -> account: swaps the credential, restarts nothing, setting
     assert.deepEqual(r.json.results.map((x) => [x.id, x.status]), [['aaaa0001', 'unchanged'], ['aaaa0002', 'unchanged']])
     assert.deepEqual(t.respawns().slice(before), [], 'running jobs pick the swapped login up themselves: no respawn')
     assert.equal(t.live(), b, "B's login is now Claude's")
-    const entry = fs.readFileSync(path.join(t.dataDir, 'account-log.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l)).at(-1)
-    assert.deepEqual([entry.action, entry.account, entry.auto, entry.restored], ['switch', UUID.B, false, false])
+    const entry = fs.readFileSync(path.join(t.dataDir, 'account-log.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l)).at(-2) // the results are the last line
+    assert.deepEqual([entry.action, entry.account, entry.auto, entry.restored, entry.restart], ['switch', UUID.B, false, false, { jobs: [] }])
     assert.equal(JSON.parse(fs.readFileSync(t.configFile, 'utf8')).oauthAccount.accountUuid, UUID.B)
     assert.equal(t.slot('A'), a2, "A's rotated tokens were saved first")
     assert.equal(fs.readFileSync(path.join(t.home.home, 'settings.json'), 'utf8'), settings, 'settings unchanged')

@@ -3,10 +3,12 @@
  * safely and wait for an account to come back.
  *
  *   running  -> paused    auto-switch says blocked (all accounts low). Each top-level live agent gets ONE
- *                         message: finish or checkpoint the current step, start nothing new, wait.
+ *                         message: finish or checkpoint the current step, start nothing new, wait. One already
+ *                         stopped on the limit gets none (it could only be refused again); it is recorded all the same.
  *   paused   -> resuming  auto-switch is no longer blocked AND `canRequest()` says the active account
- *                         really has room (auto-switch has moved to it, or a window reset).
- *   resuming -> running   each recorded agent gets ONE "usage is back, continue" message, STAGGER_MS apart.
+ *                         really has room (auto-switch has moved to it, a window reset, or an agent got a reply).
+ *   resuming -> running   each recorded agent gets ONE "usage is back, continue" message, STAGGER_MS apart, except one
+ *                         that got a "continue" during the pause and a reply after it: it is at work already.
  *                         Sub-agents killed by the limit are then left to sub-limit.mjs (serve.mjs ticks it
  *                         right after this).
  *
@@ -76,7 +78,7 @@ export function pauseTargets(agents, selfId = null, provider = 'claude') {
   for (const a of agents || []) {
     if (problem(a, selfId, provider) || seen.has(a.id)) continue
     seen.add(a.id)
-    out.push({ id: a.id, name: typeof a.name === 'string' ? a.name : '' })
+    out.push({ id: a.id, name: typeof a.name === 'string' ? a.name : '', ...(isStopped(a) && { stopped: true }) })
   }
   return out
 }
@@ -102,17 +104,21 @@ export function resumeTargets(record, agents, selfId = null, provider = 'claude'
   return out
 }
 
+/** Stopped on the limit, or because its login was refused (the private facts serve.mjs passes on). */
+const isStopped = (a) => a.limitStopAt > 0 || a.authStopAt > 0
+
 const fresh = () => ({ state: 'running', since: null, until: null, reason: null, agents: [], resumed: [], deferred: [] })
 
 /**
  * `agents()`: the current agents (the /api/agents shape); `blocked()`: auto-switch's `info().blocked` or null;
  * `deliverTo(id, text)`: resolves true when delivered (fleet inbox); `canRequest()`: resolves true when the
  * active account has room; `log(entry)`: one fleet-log line (object, ids and statuses only); `selfId`:
- * Agentville's own agent id; `sleep(ms)`: for the resume stagger (tests pass a fake).
+ * Agentville's own agent id; `sleep(ms)`: for the resume stagger (tests pass a fake); `toldAt(id)`: when that agent last
+ * got a "continue" from any path (limit-resume.mjs), 0 for never.
  */
 export function createUsagePause({ dataDir, provider = 'claude', file: fileName = 'usage-pause.json', text = {}, agents, blocked, deliverTo, canRequest, log = () => {}, now = Date.now, selfId = null,
   staggerMs = STAGGER_MS, sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
-  covered = () => false, owner = () => 'pause', deferMaxMs = DEFER_MAX_MS }) {
+  covered = () => false, owner = () => 'pause', toldAt = () => 0, deferMaxMs = DEFER_MAX_MS }) {
   const file = path.join(dataDir, fileName)
   const pauseText = text.pause ?? PAUSE_TEXT, resumeText = text.resume ?? RESUME_TEXT
   let state = loadSync()
@@ -130,7 +136,7 @@ export function createUsagePause({ dataDir, provider = 'claude', file: fileName 
     out.until = Number(s.until) || null
     out.reason = typeof s.reason === 'string' ? s.reason : null
     const list = (v) => (Array.isArray(v) ? v.filter((x) => x && typeof x.id === 'string') : [])
-    out.agents = list(s.agents).map((a) => ({ id: a.id, name: typeof a.name === 'string' ? a.name : '', ...(Number(a.at) > 0 && { at: Number(a.at) }) }))
+    out.agents = list(s.agents).map((a) => ({ id: a.id, name: typeof a.name === 'string' ? a.name : '', ...(a.stopped === true && { stopped: true }), ...(Number(a.at) > 0 && { at: Number(a.at) }) }))
     out.resumed = list(s.resumed).map((r) => ({ id: r.id, status: typeof r.status === 'string' ? r.status : 'failed', ...(Number(r.at) > 0 && { at: Number(r.at) }) }))
     out.deferred = list(s.deferred).map((d) => ({ id: d.id, name: typeof d.name === 'string' ? d.name : '', since: Number(d.since) || 0, at: Number(d.at) || 0 }))
     return out
@@ -151,12 +157,13 @@ export function createUsagePause({ dataDir, provider = 'claude', file: fileName 
   /** Agents to tell to pause now: the pause targets the handoff flow isn't handling. */
   const toPause = async () => pauseTargets(await list(), selfId, provider).filter((a) => !isCovered(a.id))
 
-  /** Tell each new target to pause, once. Recorded (and saved) before it is sent, so it is never sent twice. */
+  /** Tell each new target to pause, once. Recorded (and saved) before it is sent, so it is never sent twice. A stopped one is only recorded. */
   async function tellPause(targets) {
     const results = []
     for (const t of targets) {
-      state.agents.push({ ...t, at: now() })
+      state.agents.push(t.stopped ? t : { ...t, at: now() })
       await save()
+      if (t.stopped) { results.push({ id: t.id, status: 'stopped' }); continue }
       results.push({ id: t.id, status: (await send(t.id, pauseText)) ? 'sent' : 'failed' })
     }
     return results
@@ -197,6 +204,9 @@ export function createUsagePause({ dataDir, provider = 'claude', file: fileName 
       } else { state.resumed.push({ id: a.id, status: 'handoff' }); results.push({ id: a.id, status: 'handoff' }) }
     }
     const deferredIds = new Set(state.deferred.map((d) => d.id))
+    const byId = new Map(current.map((a) => [a.id, a]))
+    const atWork = (id) => { const a = byId.get(id), told = toldAt(id); return told > state.since && a?.replyAt > told && !isStopped(a) }
+    for (const a of mine) if (atWork(a.id)) { state.resumed.push({ id: a.id, status: 'working' }); results.push({ id: a.id, status: 'working' }) }
     const targets = resumeTargets({ agents: mine, resumed: state.resumed }, current, selfId, provider)
     for (let i = 0; i < targets.length; i++) {
       if (i && staggerMs > 0) await sleep(staggerMs)

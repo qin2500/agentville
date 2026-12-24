@@ -55,6 +55,7 @@ import { buildModels, readDefaults } from './models.mjs'
 import { geminiModelFacts } from './gemini/models.mjs'
 import { agyDir as agyDirOf, defaultHome as agyHome } from './gemini/scan.mjs'
 import { createSampler, roomNow } from './autoswitch.mjs'
+import { onLoginFrom } from './login-evidence.mjs'
 import { createSubLimitNudger } from './sub-limit.mjs'
 import { createUsagePause, RESUME_TEXT } from './usage-pause.mjs'
 import { createLimitResume } from './limit-resume.mjs'
@@ -485,6 +486,8 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
     onLoginChanged: (info) => t3.noteSwitch(info),
     onSwitched: async (info) => t3.switchResults(await t3.accountSwitched(info)),
     t3Plan: () => t3.switchPlan(),
+    // Jobs a change to or from the pool can't restart: the user has them open in a terminal.
+    onTerminalJobs: async (shorts) => raiseNotice(lastAgents.filter((a) => a.jobId && shorts.includes(a.jobId)).map((a) => a.id), { title: 'Restart it in its terminal', message: 'Open in a terminal, so it could not be moved to the new login. Close it there and open it again.' }),
     // Switches refuse while a permission-mode switch runs; permSwitch is built just below, so ask it lazily.
     permBusy: () => typeof permSwitch?.isBusy === 'function' && permSwitch.isBusy(),
     permBusyJob: (short) => typeof permSwitch?.busyJob === 'function' && permSwitch.busyJob() === short,
@@ -517,19 +520,26 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
   const resetWeb = createResetWeb({ dataDir, accounts: account.accounts, notifications, onNotice: () => { cached = null } })
   // The notices before a saved account's sign-in ends (login-ends.mjs).
   const signInNotices = createSignInNotices({ dataDir, accounts: account.accounts, notifications, onNotice: () => { cached = null } })
+  async function raiseNotice(ids, input) {
+    const done = []
+    for (const id of ids) if (notifications.allow(id)) { await notifications.add(id, input); done.push(id) }
+    if (done.length) cached = null // the next poll shows them
+    return done
+  }
   const sampler = createSampler({ dataDir, account, network, freeReset: { spend: spendFreeReset },
     // The scan's agents plus, privately, when each job's scheduler record last said the harness limit (claude-code.mjs).
     agents: async () => agentsOf('claude'),
     // A stale-login nudge skips agents in a non-terminal handoff (§3.6).
     nudge: (ids, opts) => nudgeAgents(ids.filter((id) => !handoffs?.inFlight(id)), opts), holding: () => usagePause.holding(),
-    toldAt: (id) => limitResume.info().told[id] || 0,
-    // The agent notice (notify.mjs) on these agents, e.g. "Login for … expired; switched to …" (a dead login, autoswitch.mjs).
-    notice: async (ids, input) => {
-      const done = []
-      for (const id of ids) if (notifications.allow(id)) { await notifications.add(id, input); done.push(id) }
-      if (done.length) cached = null // the next poll shows them
-      return done
+    // Nobody works who could show that requests work again: one agent is asked to go on, also during a pause.
+    probe: async (id) => {
+      if (sendingBlocked() || dryRun() || handoffs?.inFlight(id) || !(await limitResume.gate([id])).length) return false
+      const ok = await limitResume.noting(id, () => deliverText(id, 'continue', 'autoswitch'))
+      if (ok) await logFleet({ at: Date.now(), action: 'continue', source: 'autoswitch', probe: true, results: [{ id, status: 'sent' }] })
+      return ok
     },
+    // The agent notice (notify.mjs) on these agents, e.g. "Login for … expired; switched to …" (a dead login, autoswitch.mjs).
+    notice: raiseNotice,
     // Cleared once the account is signed in again: only where that notice is still the one shown.
     unnotice: async (ids, message) => {
       const all = await notifications.load()
@@ -551,7 +561,7 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
     const f = privateFacts.get(a.id) || {}
     return { ...a, limitStopAt: limitStops.get(a.id)?.at || 0, limitText: limitStops.get(a.id)?.text || '', authStopAt: authStops.get(a.id) || 0,
       ...(f.limitStop && !a.limitStop && { limitStop: f.limitStop }), ...(f.handoffId && { handoffId: f.handoffId }),
-      ...(f.runId && { runId: f.runId }), ...(f.sessionId && { sessionId: f.sessionId }), ...(f.transcriptFile && { transcriptFile: f.transcriptFile }), ...(f.liveSince && { liveSince: f.liveSince }) }
+      ...f.evidence, ...(f.runId && { runId: f.runId }), ...(f.sessionId && { sessionId: f.sessionId }), ...(f.transcriptFile && { transcriptFile: f.transcriptFile }), ...(f.liveSince && { liveSince: f.liveSince }) }
   }
   // ---- the browser panel: agents' own browsers (agent-browsers.mjs), their live view (browser-relay.mjs), and URLs agents open (browser-open.mjs) ----
   /** The agent a CLI session id belongs to, as the gateway resolves callers: its id, a fork's session, or its run/session id. */
@@ -686,8 +696,8 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
   const updater = createUpdater({ restart: canRestartSelf() ? () => { Promise.resolve(server.beforeExit?.()).catch(() => {}).finally(() => restartSelf(server)); return true } : null, ...update })
   // Sub-agents the API terminated: once requests work again, tell each parent (once) to resume them (sub-limit.mjs).
   const subLimit = createSubLimitNudger({ dataDir, selfId: selfId(),
-    agents: async ({ fresh } = {}) => { if (fresh) cached = null; return (await snapshot()).agents.filter((a) => !handoffs?.inFlight(a.id)) },
-    changedAt: () => account.lastChangeAt(),
+    agents: async ({ fresh } = {}) => { if (fresh) cached = null; return (await snapshot()).agents.filter((a) => !handoffs?.inFlight(a.id)).map(withPrivate) },
+    loginFrom: async () => { const login = await sampler.login(); return (parent) => onLoginFrom(parent, login) },
     canRequest: subLimitRoom,
     deliverTo: async (id, text) => {
       if (usagePause.holding() || sendingBlocked() || dryRun()) return false
@@ -705,21 +715,16 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
   // agent and asks handoff.resumeOwner who resumes each one, so a handed-off agent is resumed by exactly one of the
   // two: the hand-back (Undo) when it was handed off and stopped, usage-pause otherwise.
   const usagePause = createUsagePause({ dataDir, selfId: selfId(),
-    agents: async () => (await snapshot()).agents,
+    agents: async () => (await snapshot()).agents.map(withPrivate),
+    toldAt: (id) => limitResume.info().told[id] || 0,
     covered: (id) => Boolean(handoffs?.covers(id)),
     owner: (id, since) => (handoffs?.resumeOwner ? handoffs.resumeOwner(id, since) : 'pause'),
     blocked: async () => (await sampler.info()).blocked,
     canRequest: subLimitRoom,
     deliverTo: async (id, text) => {
       if (sendingBlocked() || dryRun()) return false
-      const intent = text === RESUME_TEXT ? 'continue' : 'deliver'
-      const send = async () => {
-        const owned = await ownedDelivery(id, text, { intent, source: 'usage-pause' })
-        const inbox = owned ? null : inboxes.get(id)
-        if (!owned && (!inbox || inboxProblem(inbox))) return false
-        return owned ? owned.ok : (await deliver(inbox, text, { intent })).ok
-      }
-      return text === RESUME_TEXT ? limitResume.noting(id, send) : send() // a "continue": limit-resume never repeats it
+      if (text !== RESUME_TEXT) return deliverText(id, text, 'usage-pause', 'deliver')
+      return limitResume.noting(id, () => deliverText(id, text, 'usage-pause')) // a "continue": limit-resume never repeats it
     },
     log: (entry) => logFleet(entry) })
   // The safety net (limit-resume.mjs): once usage is back, a live top-level Claude agent still stopped on the limit
@@ -731,17 +736,16 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
     readingAt: () => sampler.reading()?.at || 0,
     changedAt: () => account.lastChangeAt(),
     blocked: async () => (await sampler.info()).blocked,
-    holding: () => usagePause.holding() || Boolean(sendingBlocked()) || dryRun(),
+    // Not in the middle of a switch either: its restarts would cut the answer short.
+    holding: () => usagePause.holding() || Boolean(sendingBlocked()) || dryRun() || account.isBusy(),
+    over: (a, told) => sampler.over(a, told), early: (a) => sampler.early(a),
+    onLimit: (id, { tries, retryAt }) => raiseNotice([id], { title: 'No answer', message: `Told to continue ${tries} times without an answer. It is not asked again before ${new Date(retryAt).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })}; a message from you starts it sooner.` }),
     // A handoff in flight, done, or undone after the stop owns the agent: only the hand-back resumes it.
     owner: (id, since) => (handoffs?.inFlight(id) ? 'pending' : handoffs?.resumeOwner ? handoffs.resumeOwner(id, since) : 'pause'),
     deliverTo: async (id, text) => {
       if (usagePause.holding() || sendingBlocked() || dryRun()) return false
-      if (!limitStops.get(id)) return false // resumed since: its limit stop is gone from the fresh scan
-      const owned = await ownedDelivery(id, text, { intent: 'continue', source: 'limit-resume' })
-      if (owned) return owned.ok
-      const inbox = inboxes.get(id)
-      if (!inbox || inboxProblem(inbox)) return false
-      return (await deliver(inbox, text, { intent: 'continue' })).ok
+      if (!limitStops.get(id) && !privateFacts.get(id)?.evidence?.tempStop) return false // resumed since: its stop is gone from the fresh scan
+      return deliverText(id, text, 'limit-resume')
     },
     log: (entry) => logFleet(entry) })
   /** Requests on Claude's active login can work: the latest reading is of it (after the last change) and neither window is out. */
@@ -820,7 +824,9 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
     limitStops = new Map(facts.filter((f) => f.limitStopAt).map((f) => [f.id, { at: f.limitStopAt, text: f.limitDetail || '' }]))
     authStops = new Map(facts.filter((f) => f.authStopAt).map((f) => [f.id, f.authStopAt]))
     privateFacts = new Map(facts.map((f) => [f.id, { limitStop: f.limitStop && f.limitStopAt ? f.limitStop : null, handoffId: f.handoffId || null,
-      runId: f.runId || null, sessionId: f.sessionId || null, transcriptFile: f.transcriptFile || null, liveSince: f.liveSince || 0 }]))
+      runId: f.runId || null, sessionId: f.sessionId || null, transcriptFile: f.transcriptFile || null, liveSince: f.liveSince || 0,
+      // Its last reply and its refusals since, for judging a login (login-evidence.mjs). Absent where no transcript is read.
+      ...(f.replyAt !== undefined && { evidence: { replyAt: f.replyAt, replyModel: f.replyModel, refusals: f.refusals, refusedModel: f.refusedModel, refusedReset: f.refusedReset, tempStop: f.tempStop, poolDownAt: f.poolDownAt } }) }]))
     const keptIds = new Set(facts.map((f) => f.id))
     titles = results.flatMap((r) => (r.status === 'fulfilled' && r.value.titles) || []).filter((t) => !observers.isObserver(t.id))
       .filter((t) => keptIds.has(t.id) || (!removed.has(t.id) && now - (t.at || 0) <= QUIET_REMOVE_MS))
@@ -889,10 +895,9 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
     const fresh = new Set(restarted)
     for (let attempt = 0; attempt < 2; attempt++) {
       if (attempt) await new Promise((r) => setTimeout(r, 5000))
-      cached = null
+      const may = await limitResume.gate(ids.filter((id) => !sent.has(id))) // on a new scan
       const snap = await snapshot()
-      for (const id of ids) {
-        if (sent.has(id)) continue
+      for (const id of may) {
         if (!limitStops.get(id) && !authStops.get(id) && !fresh.has(id)) continue // resumed since: its limit (or login) stop is gone from the fresh scan
         // An owned agent's send can take a while (the fork answers): limit-resume is told first, so a tick in between
         // never sends a second "continue". Put back when it didn't go out.
@@ -901,17 +906,25 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
         await limitResume.noteSent([id], noted)
         const owned = await ownedDelivery(id, 'continue', { intent: 'continue', source: 'autoswitch' })
         if (!owned?.ok) await limitResume.unnote(id, noted, prev) // not sent here (or not owned: delivered below)
-        if (owned) { if (owned.ok) sent.add(id); continue }
+        if (owned) { if (owned.ok) { sent.add(id); await limitResume.count(id, noted) } continue }
         const a = snap.agents.find((x) => x.id === id)
         const inbox = inboxes.get(id)
         if (!a?.live || !inbox || inboxProblem(inbox)) continue
-        if ((await deliver(inbox, 'continue', { intent: 'continue' })).ok) { sent.add(id); await limitResume.noteSent([id], noted) } // from before the send: a stop after it is a new one
+        if ((await deliver(inbox, 'continue', { intent: 'continue' })).ok) { sent.add(id); await limitResume.noteSent([id], noted); await limitResume.count(id, noted) } // from before the send: a stop after it is a new one
       }
       if (sent.size === ids.length) break
     }
     if (sent.size) await logFleet({ at: Date.now(), action: 'continue', source: 'autoswitch', results: [...sent].map((id) => ({ id, status: 'sent' })) })
     cached = null
     return [...sent]
+  }
+  /** Send agent `id` a text: through the app that owns it, else to its own inbox. -> whether it was delivered. */
+  async function deliverText(id, text, source, intent = 'continue') {
+    const owned = await ownedDelivery(id, text, { intent, source })
+    if (owned) return owned.ok
+    const inbox = inboxes.get(id)
+    if (!inbox || inboxProblem(inbox)) return false
+    return (await deliver(inbox, text, { intent })).ok
   }
   /**
    * A message (or a "continue") for an agent another app owns (owner-registry.mjs): routed to the owner over the bridge

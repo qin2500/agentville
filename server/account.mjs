@@ -17,6 +17,10 @@
  * an Undo or a rollback never lands on a company seat that autoswitch's companyBlock refuses. Only a job that still carries leftover pool settings
  * is changed, and only that job is restarted (when idle).
  *
+ * The switch line in account-log.jsonl is written the moment the new login is in place, before any restart, and names the
+ * jobs to restart; the results follow in a 'restart' line. So the restarts left over by a crash, and the ones that
+ * failed, are finished later (resumeRestarts).
+ *
  * Every edit is preceded by a backup set (including Claude's credential; newest 10 kept). A
  * rollback or Undo puts back only what that switch changed, and for job files only the
  * `respawnFlags` and `providerEnv` fields. No env value, token, flag value or prompt is ever
@@ -77,6 +81,9 @@ export const KEEP_BACKUPS = 10
  * a few minutes apart restarted the same jobs twice (2026-12-09: 46 of 364 switch restarts within 10 min of the last).
  */
 export const RESPAWN_GUARD_MS = 10 * 60_000
+/** How long a job whose restart failed is left alone before the next try; the last wait repeats. */
+const RETRY_MS = [2, 4, 8, 15].map((min) => min * 60_000)
+const IN_TERMINAL = 'Open in a terminal: restart it there'
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 const fail = (status, message) => Object.assign(new Error(message), { status })
 const RESTARTING = 'Agents are still restarting from the last switch; try again in a few seconds'
@@ -283,6 +290,8 @@ function plainWhy(why) {
  * `onLoginChanged(info)`: told the moment a switch or an undo has put the new login in place, before anything slow; it
  * records the change (t3-bridge.mjs noteSwitch, so a crash before `onSwitched` still reaches the fork) and returns
  * `{ seq }`, passed on to `onSwitched`.
+ * `onTerminalJobs(shorts)`: told, on a change to or from the pool, which live jobs can't be restarted because they are
+ * open in a terminal; each job once per switch.
  */
 export function createAccount({
   dataDir, claudeHome, onReading, network,
@@ -290,7 +299,7 @@ export function createAccount({
   activity, now: clock = Date.now, sleep: nap = sleep, idleMs = idleMaxMs, everyMs = pollMs,
   permBusy = () => false, permBusyJob = () => false, companyBlock = defaultCompanyBlock,
   compactor: injectedCompactor, onProfile = async () => null, stopped, onSwitched = () => {}, t3Plan = () => [],
-  onLoginChanged = () => null,
+  onLoginChanged = () => null, onTerminalJobs = () => {},
 }) {
   const loginChanged = (info) => { try { return onLoginChanged({ at: clock(), ...info }) || null } catch { return null } }
   // Told after a switch or an undo changed the login (t3-bridge.mjs: account.switched). Never throws; resolves the
@@ -374,8 +383,8 @@ export function createAccount({
     const live = allJobs.filter((j) => liveIds.has(j.short))
     const term = await openInTerminal(live)
     const sessions = agents.filter((a) => a.harness === 'claude-code' && a.live && (a.kind === 'session' || term.has(a.jobId)) && !ownedAgentOf(a))
-      .map((a) => ({ id: a.id, name: a.name, cwd: a.cwd, resume: a.resume, ...(term.has(a.jobId) && { note: 'Open in a terminal: restart it there' }) }))
-    return { jobs: live.filter((j) => !term.has(j.short)), sessions }
+      .map((a) => ({ id: a.id, name: a.name, cwd: a.cwd, resume: a.resume, ...(term.has(a.jobId) && { note: IN_TERMINAL }) }))
+    return { jobs: live.filter((j) => !term.has(j.short)), sessions, terminal: [...term] }
   }
 
   /** Live jobs another app owns: left out of the switch (activeJobs), shown as skipped. */
@@ -577,22 +586,40 @@ export function createAccount({
     if (out !== text) await writeAtomic(file, out)
   }
 
-  // When Claude's account last changed here (a switch that wasn't rolled back, or an Undo).
-  let changedAt = null
-  async function lastChangeAt() {
-    if (changedAt === null) {
-      changedAt = 0
-      const log = await fsp.readFile(path.join(dataDir, 'account-log.jsonl'), 'utf8').catch(() => '')
-      for (const line of log.trim().split('\n').reverse()) {
-        try { const e = JSON.parse(line); if (e.action === 'undo' || (e.action === 'switch' && !e.restored)) { changedAt = e.at; break } } catch { /* skip */ }
-      }
+  // The last change of Claude's account here (a switch that wasn't rolled back, or an Undo); after a start, from the log.
+  // `restart`: the switch line's `{ jobs, profile?, defer? }`, null for an Undo and for a line from before it was written.
+  // `done`: jobs restarted since, or given up on. `tries`: short -> { n, next } of failed restarts. `told`: onTerminalJobs.
+  let change = null
+  const changeOf = (e, told = new Set()) => (e?.action === 'undo' || (e?.action === 'switch' && !e.restored)
+    ? { at: e.at, restart: Array.isArray(e.restart?.jobs) ? e.restart : null, done: new Set(), tries: new Map(), told } : null)
+  async function lastChange() {
+    if (change) return change
+    const told = new Set()
+    let found = null
+    const log = await fsp.readFile(path.join(dataDir, 'account-log.jsonl'), 'utf8').catch(() => '')
+    for (const line of log.trim().split('\n').reverse()) {
+      let e
+      try { e = JSON.parse(line) } catch { continue }
+      if ((found = changeOf(e, told))) break
+      if (e?.action === 'restart' && Array.isArray(e.results)) for (const r of e.results) if (r?.detail === IN_TERMINAL) told.add(r.id)
     }
-    return changedAt
+    // A switch recorded while the file was read is newer. No change at all: at 0, and nothing to restart.
+    return (change ??= found || changeOf({ action: 'undo', at: 0 }))
   }
+  const lastChangeAt = async () => (await lastChange()).at
   async function audit(entry) {
-    if (entry.action === 'undo' || (entry.action === 'switch' && !entry.restored)) changedAt = Date.now()
+    const line = { at: Date.now(), ...entry }
+    change = changeOf(line) || change
     await fsp.mkdir(dataDir, { recursive: true })
-    await fsp.appendFile(path.join(dataDir, 'account-log.jsonl'), JSON.stringify({ at: Date.now(), ...entry }) + '\n', { mode: 0o600 })
+    await fsp.appendFile(path.join(dataDir, 'account-log.jsonl'), JSON.stringify(line) + '\n', { mode: 0o600 })
+  }
+
+  /** Tell onTerminalJobs about jobs it hasn't heard of since the last change. Never throws. */
+  function tellTerminal(shorts) {
+    const fresh = shorts.filter((short) => !change.told.has(short))
+    if (!fresh.length) return
+    for (const short of fresh) change.told.add(short)
+    try { Promise.resolve(onTerminalJobs(fresh)).catch(() => {}) } catch { /* a notice never stops a restart */ }
   }
 
   /** Move the pool keys into the stash and strip pool settings from every job. -> jobs changed. */
@@ -735,6 +762,8 @@ export function createAccount({
   // Respawns running right now. A switch, Undo or account edit is refused while one runs, so no
   // process starts while the settings and the login are half written.
   let respawning = 0
+  // The job a pass is restarting right now: off the queue, and still on its old process in any scan.
+  let restarting = null
   // When a switch last restarted each job (short -> clock ms): the RESPAWN_GUARD_MS guard. Kept across switches.
   const lastRespawnAt = new Map()
   // When each restart in a background pass ran (result -> clock ms), for its audit entry.
@@ -744,6 +773,13 @@ export function createAccount({
     const at = clock()
     for (const [id, t] of lastRespawnAt) if (at - t >= RESPAWN_GUARD_MS) lastRespawnAt.delete(id)
     lastRespawnAt.set(short, at)
+    change?.done.add(short)
+  }
+
+  /** Job `short` left the queue without a restart: resumeRestarts waits longer after each such try. */
+  function noteTry(short) {
+    const n = (change?.tries.get(short)?.n || 0) + 1
+    change?.tries.set(short, { n, next: clock() + RETRY_MS[Math.min(n, RETRY_MS.length) - 1] })
   }
 
   /**
@@ -782,7 +818,7 @@ export function createAccount({
     try { r = await runCmd(bin, ['respawn', short], RESPAWN_MS) } finally { respawning-- }
     if (r.code === 0) return { id: short, status: 'respawned' }
     if (r.owned) return { id: short, status: 'skipped', detail: r.stderr || MANAGED }
-    if (/another terminal/i.test(`${r.stderr}\n${r.stdout}`)) return { id: short, status: 'skipped', detail: 'Open in a terminal: restart it there' }
+    if (/another terminal/i.test(`${r.stderr}\n${r.stdout}`)) return { id: short, status: 'skipped', detail: IN_TERMINAL }
     const line = stderrLine(r.stderr)
     const detail = r.timedOut ? 'Respawn timed out' : `Respawn failed (exit ${r.code})${line ? `: ${line}` : ''}`
     console.warn(`[account] respawn ${short} failed: ${detail}`)
@@ -795,6 +831,7 @@ export function createAccount({
    */
   async function restartPass(bin, { inSwitch = false } = {}) {
     const out = []
+    const refused = [] // open in a terminal
     const gen = generation
     // Shown as pending (in status() and, the first time for each `kind`, in this pass's results); still queued.
     const show = (q, kind, detail) => {
@@ -833,6 +870,7 @@ export function createAccount({
           continue
         }
         restartQueue.delete(q.short)
+        change?.done.add(q.short) // left to the user: resumeRestarts doesn't put it back
         const r = { id: q.short, status: 'pending', detail: `Still busy after ${Math.round(idleMs() / 60_000)} min: restart pending, restart it when it finishes` }
         pendingRestarts = pendingRestarts.filter((p) => p.id !== q.short).concat(r)
         out.push(r)
@@ -840,12 +878,19 @@ export function createAccount({
       }
       restartQueue.delete(q.short)
       if (q.reported) pendingRestarts = pendingRestarts.filter((p) => p.id !== q.short)
-      if (st === 'gone') { out.push({ id: q.short, status: 'skipped', detail: 'No longer running: it picks the new settings up when it next starts' }); continue }
-      const r = await respawn(bin, q.short)
-      if (r.status === 'respawned') noteRespawn(q.short)
+      if (st === 'gone') { noteTry(q.short); out.push({ id: q.short, status: 'skipped', detail: 'No longer running: it picks the new settings up when it next starts' }); continue }
+      restarting = q.short
+      let r
+      try { r = await respawn(bin, q.short) } finally {
+        restarting = null
+        if (r?.status === 'respawned') noteRespawn(q.short)
+        else noteTry(q.short)
+      }
+      if (q.profile && r.detail === IN_TERMINAL) refused.push(q.short)
       ranAt.set(r, clock())
       out.push(r)
     }
+    if (refused.length) tellTerminal(refused)
     return out
   }
 
@@ -868,6 +913,7 @@ export function createAccount({
         }
       } catch (e) {
         console.warn(`[account] restart queue stopped: ${e?.message ? stderrLine(e.message) : 'error'}`)
+        for (const short of restartQueue.keys()) noteTry(short)
         restartQueue.clear()
       } finally {
         draining = null
@@ -876,6 +922,41 @@ export function createAccount({
     })()
     return draining
   }
+
+  /**
+   * Finish the last change's restarts: put back on the queue each job its switch line names that still runs on a process
+   * from before it. That is a restart cut short by a crash of Agentville, or one that failed (tried again after RETRY_MS).
+   * `agents`: the current scan's agents; the sampler calls this on every tick. Never after an Undo, and never from a line
+   * without `restart`: those were written after the restarts, so every job on them looks too old. A job with an unknown
+   * start time is left alone. -> `{ queued: [short] }`.
+   */
+  async function resumeRestarts(agents) {
+    const off = () => busy || permBusy() || Boolean(isBlocked())
+    if (off()) return { queued: [] }
+    const c = await lastChange()
+    if (!c.restart) return { queued: [] }
+    // Queued counts only while the queue is worked on: a switch that threw leaves its entries behind.
+    const due = (short) => short !== restarting && !c.done.has(short) && !(draining && restartQueue.has(short)) && !(c.tries.get(short)?.next > clock())
+    const old = new Set((agents || []).filter((a) => a?.live && a.liveSince > 0 && a.liveSince < c.at && c.restart.jobs.includes(a.jobId) && due(a.jobId) && !ownedAgentOf(a)).map((a) => a.jobId))
+    if (!old.size) return { queued: [] }
+    const bin = await findBin()
+    if (!bin) return { queued: [] }
+    const jobs = await activeJobs(old)
+    // A switch or Undo may have started, or the job been restarted, while the files were read.
+    if (off() || change !== c) return { queued: [] }
+    const queued = jobs.map((j) => j.short).filter((short) => old.has(short) && due(short))
+    if (!queued.length) return { queued }
+    pendingRestarts = pendingRestarts.filter((p) => !queued.includes(p.id))
+    const { profile, defer } = c.restart
+    for (const short of queued) restartQueue.set(short, { short, deadline: clock() + idleMs(), ...(profile && { profile: true }), ...(defer && { defer: true }) })
+    const logged = audit({ action: 'resume-restarts', queued, switchAt: c.at }).catch(() => {})
+    drain(bin)
+    await logged
+    return { queued }
+  }
+
+  /** Job `short` still waits for the last change's restart (not one that is open in a terminal: it has to be restarted there). */
+  const restartDue = (short) => Boolean(change?.restart?.jobs.includes(short) && !change.done.has(short) && !change.told.has(short))
 
   /**
    * Why saved account `id` must not become Claude's login now (a company seat that isn't usable:
@@ -917,8 +998,9 @@ export function createAccount({
     }
   }
 
-  // The last switch that went through: `{ at, kind: 'account' | 'profile', target, respawned, drift }`
-  // (`target`: the account it landed on, null for the pool). Cleared by Undo.
+  // The last switch that went through: `{ at, changedAt, kind: 'account' | 'profile', target, respawned, drift }`
+  // (`at`: when it ended; `changedAt`: when the new login was in place, lastChangeAt(); `target`: the account it landed
+  // on, null for the pool). Cleared by Undo.
   let lastSwitch = null
   let lastAgents = []
   const STALE_MS = 10 * 60_000
@@ -932,7 +1014,7 @@ export function createAccount({
     if (!lastSwitch?.target || !liveId || liveId === lastSwitch.target) return false
     if (lastSwitch.drift === liveId) return true
     lastSwitch.drift = liveId
-    await audit({ action: 'drift', expected: lastSwitch.target, live: liveId, switchAt: lastSwitch.at }).catch(() => {})
+    await audit({ action: 'drift', expected: lastSwitch.target, live: liveId, switchAt: lastSwitch.changedAt }).catch(() => {})
     return true
   }
 
@@ -942,7 +1024,7 @@ export function createAccount({
    * sampler) with those agents' ids: each live background job among them is put on the idle-gated
    * restart queue (restarted at its next turn boundary, like any switch restart), once per switch.
    * Only within STALE_MS of an account -> account switch; a limit stop recorded (`limitStopAt`)
-   * before the switch doesn't count. `agents`: the current scan's agents. Pass them: the default (the
+   * before the new login was in place doesn't count. `agents`: the current scan's agents. Pass them: the default (the
    * ones the switch saw) carries each job's limit stop from before the switch, so a job that stopped
    * before it and again after it would be skipped (2026-11-20: nothing was queued).
    * -> `{ queued: [short], reason? }`.
@@ -952,7 +1034,7 @@ export function createAccount({
     if (!lastSwitch || lastSwitch.kind !== 'account' || clock() - lastSwitch.at > STALE_MS) return { queued: [], reason: 'no recent account switch' }
     if (busy || permBusy()) return { queued: [], reason: 'busy' }
     const want = new Set(Array.isArray(agentIds) ? agentIds : [])
-    const picked = (agents || []).filter((a) => a && want.has(a.id) && a.jobId && a.live && !((a.limitStopAt || 0) && a.limitStopAt <= lastSwitch.at))
+    const picked = (agents || []).filter((a) => a && want.has(a.id) && a.jobId && a.live && !((a.limitStopAt || 0) && a.limitStopAt <= lastSwitch.changedAt))
     if (!picked.length) return { queued: [] }
     const bin = await findBin()
     if (!bin) return { queued: [], reason: 'Claude Code CLI not found' }
@@ -969,7 +1051,7 @@ export function createAccount({
       queued.push(j.short)
     }
     if (!queued.length) return { queued }
-    await audit({ action: 'stale-respawn', queued, switchAt: lastSwitch.at }).catch(() => {})
+    await audit({ action: 'stale-respawn', queued, switchAt: lastSwitch.changedAt }).catch(() => {})
     drain(bin)
     return { queued }
   }
@@ -1038,7 +1120,7 @@ export function createAccount({
       // ones running now are restarted: a switch must never revive a dormant job.
       const liveIds = new Set(agents.filter((a) => a.jobId && a.live).map((a) => a.jobId))
       const allJobs = await activeJobs(liveIds)
-      const { jobs, sessions } = await splitLive(agents, allJobs)
+      const { jobs, sessions, terminal } = await splitLive(agents, allJobs)
       // An automatic switch (autoswitch.mjs) is decided on the server and has no preview to confirm.
       const plan = typeof body.confirm === 'string' && plans.get(body.confirm)
       if (!auto && (!plan || Date.now() > plan.expires || plan.jobs !== jobs.map((j) => j.short).sort().join(','))) {
@@ -1091,9 +1173,24 @@ export function createAccount({
           return { to: body.to, restored: back.ok, reason, results: [], sessions: [], verified: false, ...(check.revoked && { revoked: true }) }
         }
       }
-      // The new login is in place and confirmed: recorded at once, so the fork hears of it even if Agentville stops
-      // before the restarts below finish (t3-bridge.mjs sends it again when the fork next connects).
-      const note = loginChanged({ profile: toProfile, reason: 'switch' })
+      // The new login is in place and confirmed: recorded at once, so that if Agentville stops before the restarts below
+      // finish, the fork still hears of it (t3-bridge.mjs sends it again when the fork next connects) and the jobs are
+      // still restarted (resumeRestarts).
+      const changedAt = clock()
+      const note = loginChanged({ at: changedAt, profile: toProfile, reason: 'switch' })
+      // Routing hot-reloads, but remaining model/provider launch state may require an idle
+      // restart on a profile change. Account -> account restarts only jobs with changed settings.
+      const profileChange = toProfile !== from
+      // A job that still waits for its restart from the change before (to or from the pool) needs it all the more.
+      const before = await lastChange()
+      const waits = (id) => before.restart?.profile && before.restart.jobs.includes(id) && !before.done.has(id) && (agents || []).some((a) => a?.jobId === id && a.liveSince > 0 && a.liveSince < before.at)
+      const late = jobs.map((j) => j.short).filter((id) => !profileChange && waits(id))
+      const toRestart = jobs.map((j) => j.short).filter((id) => profileChange || changedJobs.includes(id) || late.includes(id))
+      // A profile change (to or from the pool) only reaches a job through a restart: such a job is never given up on.
+      const how = { ...((profileChange || late.length > 0) && { profile: true }), ...(defer && { defer: true }) }
+      const unlogged = (e) => console.warn(`[account] switch not logged: ${stderrLine(e?.message)}`) // the login has changed: go on
+      await audit({ at: changedAt, action: 'switch', from, to: toProfile, account: toAccount, ...meta, ...verified, restored: false, restart: { jobs: toRestart, ...how } }).catch(unlogged)
+      if (profileChange) tellTerminal(terminal)
 
       // A new login (another saved account): its organization can't use the old prompt cache, so each large idle agent is
       // first moved onto a compacted copy of its session (switch-compact.mjs). Bounded in time; never fails the switch.
@@ -1108,14 +1205,9 @@ export function createAccount({
       }).catch(() => []) : []
       const restartedHere = new Set(compacted.filter((c) => c.status === 'compacted' || c.status === 'unconfirmed').map((c) => c.id))
       for (const id of restartedHere) noteRespawn(id)
-      // Routing hot-reloads, but remaining model/provider launch state may require an idle
-      // restart on a profile change. Account -> account restarts only jobs with changed settings.
-      const restartIds = new Set((toProfile !== from ? jobs.map((j) => j.short) : jobs.filter((j) => changedJobs.includes(j.short)).map((j) => j.short))
-        .filter((id) => !restartedHere.has(id))) // restarted already, after the settings were written
+      const restartIds = new Set(toRestart.filter((id) => !restartedHere.has(id))) // restarted already, after the settings were written
       pendingRestarts = pendingRestarts.filter((p) => !restartIds.has(p.id))
-      // A profile change (to or from the pool) only reaches a job through a restart: such a job is never given up on.
-      const profileChange = toProfile !== from
-      for (const id of restartIds) restartQueue.set(id, { short: id, deadline: clock() + idleMs(), ...(profileChange && { profile: true }), ...(defer && { defer: true }) })
+      for (const id of restartIds) restartQueue.set(id, { short: id, deadline: clock() + idleMs(), ...how })
       // A VPN that follows the pool (vpn.mjs) changes before anything restarts, so restarts start on the new route.
       // Bounded; it never fails or blocks the switch.
       let vpnTimer
@@ -1129,10 +1221,10 @@ export function createAccount({
           : { id: j.short, status: 'unchanged', detail: 'Not restarted: it uses the new login on its next request' }))
         .concat(managedJobs(agents).map(({ id, status, detail }) => ({ id, status, detail })))
       const compaction = compacted.map(({ id, agentId, status, before, after }) => ({ id, agentId, status, before, ...(after != null && { after }) }))
-      await audit({ action: 'switch', from, to: toProfile, account: toAccount, ...meta, ...(defer && { restarts: 'deferred' }), ...verified, restored: false, results, ...(compaction.length && { compaction }) })
+      await audit({ action: 'restart', switchAt: changedAt, results, ...(compaction.length && { compaction }) }).catch(unlogged)
       lastAgents = agents
       // A job restarted on its compacted copy is a new process on the new login: never a stale-login restart.
-      lastSwitch = { at: clock(), kind: toProfile === from ? 'account' : 'profile', target: expected, respawned: new Set(restartedHere), drift: null }
+      lastSwitch = { at: clock(), changedAt, kind: profileChange ? 'profile' : 'account', target: expected, respawned: new Set(restartedHere), drift: null }
       busy = false
       drain(bin)
       // Agentville Code's threads next to the terminal sessions (F6): what the fork did with each.
@@ -1182,5 +1274,5 @@ export function createAccount({
     } finally { busy = false }
   }
 
-  return { status, switchTo, undo, settled, respawnStale, noteDrift, accounts, compactor, isBusy: () => busy, lastChangeAt, poolAvailable: () => fs.existsSync(stashFile), profile: async () => profileOf(await readSettings()) }
+  return { status, switchTo, undo, settled, respawnStale, resumeRestarts, restartDue, noteDrift, accounts, compactor, isBusy: () => busy, lastChangeAt, poolAvailable: () => fs.existsSync(stashFile), profile: async () => profileOf(await readSettings()) }
 }

@@ -14,7 +14,7 @@ const scene = (name, opts, fn) => test(name, async () => { const w = createWorld
 const lifted = (w, continues = 1) => {
   assert.equal(w.state(), 'running', 'the pause lifted')
   assert.ok(w.agents.every((a) => a.bucket === 'building'), 'every agent works again')
-  for (const a of w.agents) assert.equal(w.continues(a.jobId).length, continues, `"continue" for ${a.jobId}`)
+  for (const a of w.agents) assert.equal(w.continues(a.name).length, continues, `"continue" for ${a.name}`)
 }
 const targets = (w) => w.switches.map((s) => s.to)
 
@@ -23,7 +23,7 @@ for (const text of [SESSION, LIMIT]) {
     accounts: { A: acct({ fiveIn: 40 * MIN }), B: acct() }, stopped: ['j1'], text }, async (w) => {
     await w.run(30 * MIN)
     assert.equal(w.state(), 'paused')
-    assert.equal(w.sent.filter((m) => m.text === PAUSE_TEXT).length, 2)
+    assert.deepEqual(w.sent.map((m) => [m.id, m.text]), [['claude-code:j2', PAUSE_TEXT]], 'the stopped one is only recorded')
     await w.run(15 * MIN)
     lifted(w)
     assert.deepEqual(w.switches, [])
@@ -57,10 +57,7 @@ for (const text of [WEEKLY, LIMIT]) {
 }
 
 scene('a job that keeps stopping on a week with a little room left: at most one "continue" per 5-hour window', {
-  accounts: { A: acct({ five: 60, fiveIn: 40 * MIN, week: 96, weekIn: 2 * DAY, limitAt: 96 }), B: acct({ week: 100 }) }, text: LIMIT }, async (w) => {
-  for (const a of w.agents) a.limitText = LIMIT
-  const request = w.request
-  w.request = (...args) => { const [a] = args, ok = request(...args); if (a.limitText) a.limitText = LIMIT; return ok } // the harness never names the window
+  accounts: { A: acct({ five: 60, fiveIn: 40 * MIN, week: 96, weekIn: 2 * DAY, limitAt: 96 }), B: acct({ week: 100 }) }, text: LIMIT, says: () => LIMIT }, async (w) => { // the harness never names the window
   await w.run(10 * H)
   assert.ok(w.continues('j1').length <= 2, `${w.continues('j1').length} in 10 hours`)
 })
@@ -119,13 +116,15 @@ scene('a company seat comes back before any personal account: used', { accounts:
 scene('off a company seat, parked on an account that is out: the pause lifts when it resets', { accounts: { A: acct({ fiveIn: 40 * MIN }), C: acct({ orgKind: 'team', five: 95 }) }, active: 'C', stopped: [] }, async (w) => {
   await w.run(5 * MIN)
   assert.deepEqual(targets(w), ['A'])
-  Object.assign(w.agents[0], { bucket: 'stalled', limitStopAt: w.t, limitText: SESSION }) // it tried again on the parked account
+  w.request(w.agents[0]) // it tried again on the parked account
+  assert.ok(w.agents[0].limitStopAt)
   await w.run(45 * MIN)
   lifted(w)
 })
 
 scene('the active login is dead and signed in again during the pause', { accounts: { A: acct({ five: 10, dead: true }), B: acct() }, stopped: [] }, async (w) => {
-  Object.assign(w.agents[0], { bucket: 'stalled', authStopAt: NOW - 2 * MIN })
+  w.request(w.agents[0])
+  assert.ok(w.agents[0].authStopAt)
   await w.run(20 * MIN)
   assert.equal(w.state(), 'paused')
   w.accounts.A.dead = false
@@ -159,17 +158,21 @@ scene('a new limit stop after the reset still counts', { accounts: { A: acct({ f
   await w.run(45 * MIN)
   lifted(w)
   Object.assign(w.accounts.A, { five: 97, limitAt: 97, fiveAt: w.t + 5 * H }) // the harness says out before the reading does
-  Object.assign(w.agents[0], { bucket: 'stalled', limitStopAt: w.t, limitText: SESSION })
+  w.request(w.agents[0])
+  assert.ok(w.agents[0].limitStopAt)
   await w.run(5 * MIN)
   assert.equal(w.state(), 'paused')
 })
 
-scene('a failed read changes nothing about an old stop', { accounts: { A: acct({ fiveIn: 40 * MIN }), B: acct() } }, async (w) => {
+scene('a failed read lifts nothing, also long after the reset: only once the network is back', { accounts: { A: acct({ fiveIn: 40 * MIN }), B: acct() } }, async (w) => {
   await w.run(39 * MIN)
   w.offline = true
   await w.run(6 * H)
-  assert.ok((await w.sampler.info()).blocked, 'still blocked: a failed read is no evidence of a reset')
-  assert.equal(w.continues('j1').length, 0)
+  assert.equal(w.state(), 'paused')
+  assert.deepEqual(w.sent, [])
+  w.offline = false
+  await w.run(3 * MIN)
+  lifted(w)
 })
 
 // Replies with a part missing: neither says that a window was reset.
@@ -187,7 +190,7 @@ for (const [what, opts, odd] of [
     w.windows = real
     await w.run(H)
     assert.equal(w.state(), 'paused')
-    for (const a of w.agents) assert.equal(w.continues(a.jobId).length, 0)
+    for (const a of w.agents) assert.equal(w.continues(a.name).length, 0)
   })
 }
 
