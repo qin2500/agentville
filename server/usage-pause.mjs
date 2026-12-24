@@ -190,10 +190,11 @@ export function createUsagePause({ dataDir, provider = 'claude', file: fileName 
   async function tellLeft() {
     if (!state.left.length) return
     const byId = new Map((await list()).map((a) => [a.id, a]))
-    // Not one that is gone from the list, that a person stopped, or that went on meanwhile.
-    const still = state.left.filter((x) => { const a = byId.get(x.id); return a && now() - x.at < LEFT_KEEP_MS && !(a.stoppedAt > x.since) && !(toldAt(x.id) > x.at) && !(a.replyAt > x.at) })
+    // Not one that is gone from the list, that a person hid or stopped, or that went on meanwhile.
+    const still = state.left.filter((x) => { const a = byId.get(x.id); return a && !a.hidden && now() - x.at < LEFT_KEEP_MS && !(a.stoppedAt > x.since) && !(toldAt(x.id) > x.at) && !(a.replyAt > x.at) })
     let heard = []
-    try { heard = still.length ? await onLeft(still.map(({ id, name, since }) => ({ id, name, since }))) || [] : [] } catch { /* never let a notice break a tick */ }
+    const due = still.filter((x) => ownerOf(x.id, x.since) === 'pause') // else a handoff has it, or may still take it
+    try { heard = due.length ? await onLeft(due.map(({ id, name, since }) => ({ id, name, since }))) || [] : [] } catch { /* never let a notice break a tick */ }
     const next = still.filter((x) => !heard.includes(x.id))
     if (next.length === state.left.length) return
     state.left = next
@@ -390,7 +391,8 @@ export function createUsagePause({ dataDir, provider = 'claude', file: fileName 
   /** Does `a` wait like that although its process is gone, and nobody stopped it? Then nobody can tell it to go on. */
   const lost = (a) => {
     const d = state.deferred.find((x) => x.id === a?.id), l = state.state !== 'running' && state.agents.find((x) => x.id === a?.id)
-    return Boolean(d || l) && ended(a, d ? d.since : sinceOf(l))
+    const since = d ? d.since : l ? sinceOf(l) : 0
+    return Boolean(d || l) && ended(a, since) && ownerOf(a.id, since) !== 'handoff'
   }
 
   return { tick, info, setEnabled, holding, has, lost }

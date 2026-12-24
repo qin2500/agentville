@@ -11,6 +11,8 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
+import { createUsagePause } from '../server/usage-pause.mjs'
+
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agentville-pause-gaps-'))
 const claude = path.join(root, 'claude')
 process.env.AGENTVILLE_CLAUDE_HOME = claude
@@ -1050,4 +1052,34 @@ test('nor on the session Agentville runs in, while that one is hidden: it used t
     await w.run(12 * H)
     assert.deepEqual(on(), [['j1'], ['me']])
   } finally { w.done() }
+})
+
+test('a stopped job without a process is not named while it is hidden or a handoff has it', async () => {
+  const gone = (id, x = {}) => limitJob(id, T0 - H, null, { live: false, ended: true, ...x }), w = resumeAged([gone('a'), gone('b', { hidden: true }), gone('c')], { owner: (id) => (id.endsWith(':c') ? 'handoff' : 'pause') })
+  for (let i = 0; i < 9; i++) await w.tick()
+  assert.deepEqual(w.left.flat().map((a) => a.id), ['claude-code:a'])
+})
+
+test('a pause: an ended job that a handoff has, or that the user hides while its notice is tried again, is not named; one in a handoff that comes to nothing is', async () => {
+  for (const [name, owner, change, named] of [ // `owner(min)`: whose it is that many minutes after the pause began
+    ['nobody else has it', () => 'pause', null, true],
+    ['a handoff took it', () => 'handoff', null, false],
+    ['a handoff took it after the pause', (min) => (min < 15 ? 'pause' : 'handoff'), null, false],
+    ['a handoff in flight', () => 'pending', null, false],
+    ['a handoff that fails after an hour', (min) => (min < 60 ? 'pending' : 'pause'), null, true],
+    ['a handoff that fails when the pause has given up on it', (min) => (min < 7 * 60 ? 'pending' : 'pause'), null, true],
+    ['hidden while the notice is tried again', () => 'pause', (a) => { a.hidden = true }, false],
+  ]) {
+    let t = T0, out = { why: 'all accounts low', until: T0 + 10 * MIN }, mute = change !== null
+    const min = () => (t - T0) / MIN, j = agent('j'), left = []
+    const up = createUsagePause({ dataDir: temp('pause'), agents: async () => [{ ...j }], blocked: async () => out, canRequest: async () => !out, owner: () => owner(min()),
+      onLeft: async (list) => { if (mute) return []; left.push(...list.map((a) => a.id)); return list.map((a) => a.id) }, deliverTo: async () => true, log: () => {}, now: () => t, sleep: async () => {} })
+    await up.tick()
+    assert.equal(up.info().state, 'paused', name)
+    Object.assign(j, { live: false, ended: true })
+    assert.equal(up.lost(j), owner(0) !== 'handoff', `${name}: waits for the end of the pause`)
+    t += 10 * MIN; out = null
+    for (let i = 0; i < 8 * 60; i++) { t += MIN; await up.tick(); if (change && i === 30) { change(j); mute = false } }
+    assert.deepEqual(left, named ? [j.id] : [], name)
+  }
 })

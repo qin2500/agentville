@@ -825,3 +825,18 @@ test('a session in a terminal that the user closes during the pause is not named
   const rows = (await w.agents()).filter((a) => a.notice?.title === LEFT_TITLE)
   assert.ok(rows.some((a) => a.jobId === all[3]) && !rows.some((a) => a.id === `claude-code:${term}`))
 })
+
+test('a job that the user has hidden is not named, be it before the end of the pause or since', async (t) => {
+  const { w, all, lift, minutes } = await pausedWorld(t, 6)
+  const [, , , before, after, seen] = all, hide = (short) => w.req('PATCH', `/api/overrides/${id(short)}`, { hidden: true })
+  for (const short of [before, after, seen]) w.ends(short)
+  await hide(before)
+  await lift()
+  await hide(after)
+  await minutes(ANSWER_MS / MIN + 3)
+  const agents = await w.agents()
+  assert.deepEqual(agents.filter((a) => a.hidden).map((a) => a.jobId).sort(), [before, after])
+  const told = agents.filter((a) => a.notice?.title === LEFT_TITLE)
+  assert.ok(told.some((a) => a.jobId === seen) && !told.some((a) => [before, after].includes(a.jobId)))
+  assert.ok(told.every((a) => !/2 agents|3 agents/.test(a.notice.message)), 'only one is named')
+})

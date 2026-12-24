@@ -66,7 +66,7 @@ export function createLeftNotice({ agents: load, raise, shownAt, clear, crash = 
     const heard = new Set(left.filter(covered).map((a) => a.id))
     for (const a of mine) if (a.id !== to) for (const id of await raise([a.id], { title: LEFT_TITLE, message: ownMessage({ ...about(a.id, a), nobody }) })) heard.add(id)
     if (!to) return [...heard]
-    const names = new Map(shown ? [...last.names].filter(([id]) => { const a = byId.get(id); return a && (!a.live || isStopped(a)) }) : [])
+    const names = new Map(shown ? [...last.names].filter(([id]) => { const a = byId.get(id); return a && !a.hidden && (!a.live || isStopped(a)) }) : [])
     for (const a of mine) names.set(a.id, a)
     const up = await raise([to], { title: LEFT_TITLE, message: leftMessage([...names].map(([id, a]) => about(id, a)), { nobody }) })
     for (const id of up) if (mine.some((a) => a.id === id)) heard.add(id)
