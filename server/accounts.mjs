@@ -89,6 +89,8 @@ export const hasLogin = (text) => { const o = text ? oauthOf(text) : null; retur
 /** The live item's text when it holds a usable login, else null (no tokens: nothing to match, nothing a refresh could spend). */
 const loginText = (text) => (hasLogin(text) ? text : null)
 const expiresOf = (o) => Number(o?.expiresAt) || 0
+/** For a reading: the earliest its login's sign-in can end (login-ends.mjs), when known. */
+const endField = (o) => { const s = signInOf(o); return s ? { signInBy: s.by } : {} }
 /** A slot's text: the Claude login and nothing else. */
 const slotText = (oauth) => JSON.stringify({ claudeAiOauth: oauth })
 /**
@@ -795,7 +797,7 @@ export function createAccounts({ dataDir, claudeHome, exclusive, poolState, onRe
             orgTried.add(a.id)
             try { if (learnOrg(everyone, a, await profile(o.accessToken, fetchImpl))) learned = true } catch { orgTried.delete(a.id) }
           }
-          value = { id: a.id, ...(await usageReading(a.id, o.accessToken, a.id === liveId)) }
+          value = { id: a.id, ...(await usageReading(a.id, o.accessToken, a.id === liveId)), ...endField(o) }
           if (!value.stale) strikes.ok(a.id)
         } catch (e) { value = { id: a.id, fiveHour: null, weekly: null, error: e.fixed || "Couldn't check usage", ...(e.tokenExpired ? (strikes.dead(a.id) ? { loginExpired: true } : {}) : strikes.mark(a.id, e)) } }
         usageCache.set(a.id, { at: Date.now(), value })
@@ -859,7 +861,7 @@ export function createAccounts({ dataDir, claudeHome, exclusive, poolState, onRe
     try {
       if (!(o.expiresAt > Date.now())) throw Object.assign(fixed('Token expired — Claude Code refreshes it on its next request'), { tokenExpired: true })
       // The sampler's reading is the fresh one; it also fills the cache the menu reads from.
-      value = { id, ...(await usageReading(id || 'live', o.accessToken, true)) }
+      value = { id, ...(await usageReading(id || 'live', o.accessToken, true)), ...endField(o) }
       if (!value.stale) strikes.ok(id || 'live')
     } catch (e) {
       // Past its expiry the token is no longer sent: a confirmed dead login keeps its flag, and `tokenExpiresAt` lets

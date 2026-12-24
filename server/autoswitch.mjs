@@ -37,6 +37,12 @@
  * exit. After the switch each job stopped by the refusal gets the one "continue" limit stops get, and the agent notice
  * says "Login for <account> expired; switched to <other>. Sign in again to use it."
  *
+ * A sign-in about to end (it can end within ENDING_SOON_MS: `signInBy` on the reading, login-ends.mjs): the account that
+ * would be picked gives way to one of the same priority that also has room and whose sign-in lasts. In the last resort the
+ * most room still comes first and the date only breaks a tie (an account with 3 % left would be out at once). An optional
+ * move (rebalance, `prefer`) from a sign-in that lasts to one of the same priority that ends soon isn't made. It is never
+ * a reason to stay on an account that is out, or to take the pool or a company seat instead.
+ *
  * A limit stop counts only until the window it names is reset on the active account (limitOver): with every account out and
  * the fleet paused, nobody works, so nothing else would ever clear the old stop and the pause would never lift.
  *
@@ -71,6 +77,8 @@
  *     one's weighted urgency (or, as before, whose week resets REBALANCE_LEAD_MS sooner). Coming back
  *     needs the reverse margin, so the two never trade places on a small change; the cooldown and the
  *     15-minute rebalance check apply as always. A hand-picked account is still never rebalanced away.
+ *   - The mark comes before a sign-in about to end: a regular account that ends soon still beats a low-priority one that
+ *     lasts, and an active low-priority account is still left for a regular one that ends soon.
  *   - The network ban (off a quarantine account on the work Wi-Fi) ignores priority: it's a rule.
  *   - Reserve: at least LOW_PRIORITY_KEEP % of both windows is always left on a low-priority account. Its readings go
  *     through `withReserve`, which counts the reserve as already used, so every rule here (out, fallback, draining,
@@ -137,6 +145,7 @@ export const POOL_LEAVE_MIN_ROOM = 40 // % room needed in both windows to leave 
 export const FALLBACK_MIN_ROOM = 3 // weekly % it must have left
 export const FALLBACK_MIN_FIVE_ROOM = 10 // 5-hour % it must have left (less would empty within the cooldown)
 export const SOON_WEEK_MS = 36 * 3600e3 // "soonest weekly reset first" only within this
+export const ENDING_SOON_MS = 12 * 3600e3 // a sign-in that can end this soon (`signInBy`, login-ends.mjs): a like account that lasts is taken instead
 export const BACKOFF_MS = [2, 4, 8, 15].map((m) => m * 60e3) // after the 1st, 2nd, 3rd, 4th+ failed attempt
 export const COOLDOWN_MS = 15 * 60e3
 export const KEEP_SAMPLES_MS = 6 * 3600e3
@@ -450,16 +459,26 @@ export function decide({ enabled, active, saved, activeUsage, usage, limitHit, l
   const order = (a, b) => rank(a) - rank(b) || (soon(a) ? 0 : 1) - (soon(b) ? 0 : 1)
     || (soon(a) ? week_(a, b) : usage.get(a).weekly.used - usage.get(b).weekly.used) || at(a, 'fiveHour') - at(b, 'fiveHour')
   const room = (id) => 100 - usage.get(id).weekly.used
-  const fbOrder = (a, b) => rank(a) - rank(b) || room(b) - room(a) || at(a, 'weekly') - at(b, 'weekly')
+  const endsSoon = (u) => u?.signInBy != null && u.signInBy - now <= ENDING_SOON_MS
+  const ends = (id) => (endsSoon(usage.get(id)) ? 1 : 0)
+  const fbOrder = (a, b) => (company.has(a) ? ends(a) - ends(b) : 0) || rank(a) - rank(b) || room(b) - room(a) || at(a, 'weekly') - at(b, 'weekly') // between company seats one that lasts comes first
+  const samePriority = (a, b) => lowPriority.has(a) === lowPriority.has(b)
+  /** When the best of `ids` (by `by`) ends soon: only the ones like it that last, if any. In the last resort (fbOrder) those with as much room. */
+  const lasting = (ids, by) => {
+    const best = [...ids].sort(by)[0]
+    if (!best || !ends(best)) return ids
+    const some = ids.filter((id) => !ends(id) && samePriority(id, best) && (by !== fbOrder || (rank(id) === rank(best) && room(id) === room(best))))
+    return some.length ? some : ids
+  }
   // Low priority: `weak` counts at LOW_PRIORITY_WEIGHT (not one that must be drained before its reset).
   const weak = (id, u, act = false) => lowPriority.has(id) && !mustDrain(u, now, act)
   const worth_ = (id, u) => (weak(id, u) ? LOW_PRIORITY_WEIGHT : 1) * urgency(u, now)
   let rivalActive = -1 // the active account's weighted urgency while it competes (set below)
-  /** Skip the low-priority ones a regular account beats on urgency (none when there's no regular one): note why the rest won. */
-  const hold = (ids, u_) => {
+  /** Skip the low-priority ones a regular account beats on urgency (none when there's no regular one): note why the rest won. `kept`: then `lasting`; `all`: without it. */
+  const hold = (ids, u_, by = order) => {
     const rivals = Math.max(rivalActive, ...ids.filter((id) => !weak(id, u_(id))).map((id) => urgency(u_(id), now)))
     const kept = ids.filter((id) => !weak(id, u_(id)) || worth_(id, u_(id)) > rivals)
-    return { kept, held: ids.length - kept.length, alone: rivals < 0 }
+    return { kept: lasting(kept, by), all: kept, held: ids.length - kept.length, alone: rivals < 0 }
   }
   const lowNote = (id, u, alone) => (!lowPriority.has(id) ? null : alone ? 'low priority, but no regular account has room'
     : `low priority, but its week resets in ${fmtHours(u, now)} with ${fmtRoom(u)} left`)
@@ -484,7 +503,7 @@ export function decide({ enabled, active, saved, activeUsage, usage, limitHit, l
       if (busy) return { action: 'none', why: 'a switch is running', companyBlock: block }
       const cand = hold(saved.filter((id) => id !== active && !company.has(id) && ok(usage.get(id)) && !(onWork && quarantine.has(id))), (id) => usage.get(id))
       const best = cand.kept.sort(order)[0]
-      const fb = best ? null : hold(saved.filter(personalRoom), (id) => usage.get(id))
+      const fb = best ? null : hold(saved.filter(personalRoom), (id) => usage.get(id), fbOrder)
       const to = best || fb.kept.sort(fbOrder)[0]
       if (to) return { action: 'switch', to, why: 'company', companyBlock: block, ...(!best && { fallback: true }), note: lowNote(to, usage.get(to), best ? cand.alone : fb.alone) || OFF_COMPANY_NOTE }
       if (AUTO_POOL && poolAvailable) return { action: 'switch', to: 'pool', why: 'company', companyBlock: block, pool: true, note: POOL_NOTE }
@@ -525,8 +544,10 @@ export function decide({ enabled, active, saved, activeUsage, usage, limitHit, l
   const pool_ = saved.filter((id) => id !== active && !company.has(id) && ok(usage.get(id)) && !(onWork && quarantine.has(id)) && (why !== 'prefer' || quarantine.has(id)))
   const cand = hold(pool_, (id) => usage.get(id))
   const best = cand.kept.sort(order)[0]
+  // An optional move never leaves a sign-in that lasts for one that ends soon.
+  const stays = (id) => endsSoon(usage.get(id)) && !endsSoon(mineU) && samePriority(id, active)
   if (leaveCompany && why !== 'quarantine') { // the best personal target, else any personal account that can run
-    const fb = best ? null : hold(saved.filter(personalRoom), (id) => usage.get(id))
+    const fb = best ? null : hold(saved.filter(personalRoom), (id) => usage.get(id), fbOrder)
     const to = best || fb.kept.sort(fbOrder)[0]
     const note = lowNote(to, usage.get(to), best ? cand.alone : fb.alone) || OFF_COMPANY_NOTE
     return { action: 'switch', to, why, ...(!best && { fallback: true }), note }
@@ -536,16 +557,25 @@ export function decide({ enabled, active, saved, activeUsage, usage, limitHit, l
     const w = !activeUsage?.error && activeUsage?.weekly
     if (!w || (w.resetsAt == null && w.used > 0)) return { action: 'none', why: 'not out' }
     if (lastRebalanceAt && now - lastRebalanceAt < REBALANCE_GAP_MS) return { action: 'none', why: 'not out' }
-    const b = best && usage.get(best), mine = w.resetsAt ?? Infinity
-    const room = b && 100 - b.weekly.used >= REBALANCE_MIN_ROOM && (b.fiveHour.none || b.fiveHour.used < REBALANCE_MAX_FIVE)
-    const sooner = b && rank(best) <= rank(active) && at(best, 'weekly') + REBALANCE_LEAD_MS <= mine && at(best, 'weekly') - now <= T.SOON_WEEK_MS
-    // Off a low-priority account to a regular one that is clearly more urgent (the margin keeps them from trading places).
-    const off = b && weak(active, mineU, true) && !weak(best, b) // a low-priority account (not one to drain) to a regular one
-    const leave = off && urgency(b, now) >= LOW_PRIORITY_MARGIN * LOW_PRIORITY_WEIGHT * urgency(mineU, now)
-    if (!room || !(sooner || leave)) return { action: 'none', why: 'not out' }
-    if (off) return { action: 'switch', to: best, why, optional: true, note: `off a low-priority account: this one's week resets in ${fmtHours(b, now)} with ${fmtRoom(b)} left` }
-    return go(best, { optional: true }, cand.alone)
+    const mine = w.resetsAt ?? Infinity
+    /** The move to `to`, or null when it isn't worth it. */
+    const move = (to) => {
+      if (!to) return null
+      const b = usage.get(to)
+      const room = 100 - b.weekly.used >= REBALANCE_MIN_ROOM && (b.fiveHour.none || b.fiveHour.used < REBALANCE_MAX_FIVE)
+      const sooner = rank(to) <= rank(active) && at(to, 'weekly') + REBALANCE_LEAD_MS <= mine && at(to, 'weekly') - now <= T.SOON_WEEK_MS
+      // Off a low-priority account to a regular one that is clearly more urgent (the margin keeps them from trading places).
+      const off = weak(active, mineU, true) && !weak(to, b) // a low-priority account (not one to drain) to a regular one
+      const leave = off && urgency(b, now) >= LOW_PRIORITY_MARGIN * LOW_PRIORITY_WEIGHT * urgency(mineU, now)
+      if (!room || !(sooner || leave)) return null
+      if (off) return { action: 'switch', to, why, optional: true, note: `off a low-priority account: this one's week resets in ${fmtHours(b, now)} with ${fmtRoom(b)} left` }
+      return go(to, { optional: true }, cand.alone)
+    }
+    // Only a move that is worth it whatever the dates say; then the one that lasts, when it is worth it too.
+    const first = move(cand.all.sort(order)[0]), d = first && (move(best) || first)
+    return d && !stays(d.to) ? d : { action: 'none', why: 'not out' }
   }
+  if (why === 'prefer' && best && stays(best)) return { action: 'none', why: "the quarantine account's sign-in ends soon" }
   if (best) return go(best, {}, cand.alone)
   if (why === 'prefer') return { action: 'none', why: cand.held ? 'the quarantine account is low priority' : 'no quarantine account available' }
   if (why === 'quarantine') { // off a quarantine account no matter what: the regular one that frees up soonest, used up or not
@@ -558,7 +588,7 @@ export function decide({ enabled, active, saved, activeUsage, usage, limitHit, l
   }
   // Really out and nothing with TARGET_MIN_ROOM: the best account that can still run, not a stalled fleet.
   if (hard && !banned) {
-    const fb = hold(saved.filter(personalRoom), (id) => usage.get(id))
+    const fb = hold(saved.filter(personalRoom), (id) => usage.get(id), fbOrder)
     const last = fb.kept.sort(fbOrder)[0]
     if (last) return go(last, { fallback: true }, fb.alone)
     // Last resort: a usable company seat, only when no personal account (regular or low priority) can run at all.

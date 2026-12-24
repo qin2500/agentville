@@ -168,12 +168,14 @@ test('accounts: every saved login has its own date, kept through a renewal here,
     const dates = async () => Object.fromEntries((await accounts.list()).accounts.map((a) => [a.label, a.signIn]))
     assert.deepEqual(await dates(), want)
     const usage = await accounts.usage({ fresh: true })
-    assert.deepEqual(usage.accounts.map((r) => r.error), [undefined, undefined, undefined])
+    assert.deepEqual(usage.accounts.map((r) => [r.error, r.signInBy]), [[undefined, want.A.by], [undefined, want.B.by], [undefined, undefined]])
     const saved = (k) => JSON.parse(fs.readFileSync(path.join(dataDir, 'accounts', `${UUID[k]}.json`), 'utf8')).claudeAiOauth
     assert.equal(saved('B').accessToken, `${MARK}at-B-2`)
     assert.equal(saved('B').refreshTokenExpiresAt, end + DAY)
     assert.ok(!('refreshTokenExpiresAt' in saved('C')), 'unknown stays unknown')
     assert.deepEqual(await dates(), want)
-    assert.ok(!JSON.stringify([await accounts.list(), usage]).includes(MARK))
+    const active = await accounts.activeUsage()
+    assert.equal(active.signInBy, want.A.by)
+    assert.ok(!JSON.stringify([await accounts.list(), usage, active]).includes(MARK))
   } finally { fs.rmSync(root, { recursive: true, force: true }) }
 })
