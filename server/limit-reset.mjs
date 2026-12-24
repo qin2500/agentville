@@ -25,7 +25,7 @@ const USED = ['resetused', 'weeklylimitsreset', 'limitsreset', 'yourlimitsarecle
 const UNAVAILABLE = ["isn'tavailable", 'nothingwasused', 'noresettouse', 'yourresetonlyworksatausagelimit', 'thislimitmayhaveliftedalready', 'yourlimithadalreadyresetonitsown', "can'tbeused", "couldn'treset", "thatisn'taresetname", 'nolongeronoffer']
 const MESSAGES = {
   used: 'Claude Code says the reset was used',
-  unconfirmed: "Claude Code couldn't confirm the reset went through",
+  unconfirmed: "The reset may have been used; Agentville couldn't tell. Check this account's usage.",
   unavailable: 'Claude Code says no reset can be used right now; nothing was used',
 }
 const PICKER = 'whichresetdoyouwanttouse'
@@ -57,6 +57,7 @@ export function optionOf(screen, want) {
  * Run `/limit-reset [kind]` under `oauth` (a slot's claudeAiOauth). `kind`: 'full' | 'weekly' | '5-hour' | 'fable' | ''.
  * `confirm: false` answers "No, keep it" (a dry run). `spawnPty(bin, args, opts)` defaults to node-pty.
  * -> `{ outcome: 'used' | 'unconfirmed' | 'unavailable' | 'failed', message, oauth (renewed login or null), screen }`.
+ * 'failed' only while nothing can have been used: without a clear answer after "Yes" it is 'unconfirmed'.
  */
 export async function useLimitReset({ oauth, kind = '', confirm = true, bin, spawnPty, timeoutMs = 60_000, startupMs = 8_000, tmpRoot = os.tmpdir() } = {}) {
   if (!oauth?.accessToken) return { outcome: 'failed', message: 'No saved login for this account', oauth: null, screen: '' }
@@ -68,7 +69,7 @@ export async function useLimitReset({ oauth, kind = '', confirm = true, bin, spa
     spawn = (file, args, opts) => pty.spawn(file, args, opts)
   }
   const tmp = await fsp.mkdtemp(path.join(tmpRoot, 'agentville-reset-'))
-  let child = null
+  let child = null, saidYes = false
   try {
     await fsp.chmod(tmp, 0o700)
     const home = path.join(tmp, 'home'), work = path.join(tmp, 'work'), cred = path.join(home, '.credentials.json')
@@ -97,6 +98,7 @@ export async function useLimitReset({ oauth, kind = '', confirm = true, bin, spa
         answered = true
         const yes = optionOf(screen, CONFIRM_YES), no = optionOf(screen, 'no,keepit')
         if (!confirm) { child.write(no?.n ? String(no.n) : '\x1b'); outcome = 'unavailable'; break }
+        saidYes = true
         if (yes?.n) child.write(String(yes.n))
         else if (yes?.pointed) child.write('\r')
         else if (no?.pointed) { child.write('\x1b[A'); await wait(150); child.write('\r') } // Yes is listed above No
@@ -118,12 +120,15 @@ export async function useLimitReset({ oauth, kind = '', confirm = true, bin, spa
     const shown = plain(screen).replace(/[ \t]+/g, ' ').replace(/\n{2,}/g, '\n').trim().slice(-1500)
     if (!confirm && outcome === 'unavailable') return { outcome, message: 'Not confirmed: nothing was used', oauth: await renewed(cred, oauth), screen: shown }
     const login = await renewed(cred, oauth)
+    // A login that Claude Code removed was refused, so it is taken for one that used nothing (assumed, never seen after a "Yes").
+    if (!outcome && saidYes && login !== false) outcome = 'unconfirmed'
     if (!outcome) {
       if (login === false) return { outcome: 'failed', message: 'This login has expired; sign in again', oauth: null, screen: shown }
       return { outcome: 'failed', message: exited ? 'Claude Code stopped before answering' : 'Claude Code did not answer in time', oauth: login || null, screen: shown }
     }
     return { outcome, message: MESSAGES[outcome], oauth: login || null, screen: shown }
   } catch (e) {
+    if (saidYes) return { outcome: 'unconfirmed', message: MESSAGES.unconfirmed, oauth: null, screen: '' }
     return { outcome: 'failed', message: `Couldn't run Claude Code: ${e?.message || e}`, oauth: null, screen: '' }
   } finally {
     if (child) {

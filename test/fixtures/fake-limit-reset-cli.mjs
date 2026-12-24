@@ -29,6 +29,9 @@ process.stdin.on('data', (d) => {
     if (stage === 'picker') { if (k === '2') confirmScreen(); else if (k === '1') confirmScreen(); continue }
     if (stage === 'confirm') {
       if (k === '1') {
+        if (script === 'yes-silent') { stage = 'done'; continue }
+        if (script === 'yes-exit') process.exit(0)
+        if (script === 'yes-expired') { fs.rmSync(cred, { force: true }); stage = 'done'; continue }
         if (script === 'unconfirmed') out('\r\n Couldn\'tconfirmtheresetwentthrough · checkusageinamoment\r\n')
         else out('\r\n Reset used · 0 left\r\n')
         if (script === 'rotate') { const o = JSON.parse(fs.readFileSync(cred, 'utf8')); o.claudeAiOauth.refreshToken = 'rotated-rt'; fs.writeFileSync(cred, JSON.stringify(o)) }

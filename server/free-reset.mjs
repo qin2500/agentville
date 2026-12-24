@@ -101,7 +101,7 @@ export async function spendReset({ id, grantId = '', accounts, use, bin, now = D
   // The reading decides: Claude Code's own words can say "used" before Anthropic shows it, or the screen can be missed.
   const outcome = ok ? 'used' : r?.outcome === 'used' || r?.outcome === 'unconfirmed' ? 'unconfirmed' : r?.outcome || 'failed'
   const message = ok ? `Free reset used on ${acct.label || 'this account'}: its limits are refilled`
-    : outcome === 'unconfirmed' ? 'Claude Code ran the reset, but Anthropic does not show it yet; check again in a minute'
+    : outcome === 'unconfirmed' && r.outcome === 'used' ? 'Claude Code ran the reset, but Anthropic does not show it yet; check again in a minute'
       : r?.message || 'No reset was used'
   return { outcome, message, grant, before, after, at: now() }
 }
