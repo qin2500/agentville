@@ -287,3 +287,25 @@ for (const [name, open] of Object.entries(PLACES)) {
     }
   })
 }
+
+test('the guard leaves out the agent list and the village, and a button it does not look for acts at once', async ({ page }) => {
+  await page.addInitScript(() => {
+    const all = Element.prototype.querySelectorAll
+    window.looked = new Set() // where it has looked for buttons that act
+    Element.prototype.querySelectorAll = function (what) { if (what.includes('[data-upd="apply"]')) window.looked.add(this); return all.call(this, what) }
+  })
+  await load(page)
+  await openMenu(page, claudeId('leadBlocked'))
+  await expect.poll(() => page.evaluate(() => [...window.looked].some((el) => el.id === 'ctxmenu'))).toBe(true)
+  await page.keyboard.press('Escape')
+  expect(await page.evaluate(() => [...window.looked].filter((el) => ['list', 'village'].some((id) => el.contains(document.getElementById(id)))).map((el) => el.id || el.localName))).toEqual([])
+  // Such a button in a part of the page that it leaves out: both clicks of a double click count.
+  await page.evaluate(() => {
+    const b = document.createElement('button')
+    b.dataset.upd = 'apply'; b.textContent = 'Elsewhere'; b.onclick = () => { b.dataset.clicks = +(b.dataset.clicks || 0) + 1 }
+    document.querySelector('header.top').prepend(b)
+  })
+  const elsewhere = page.getByRole('button', { name: 'Elsewhere' })
+  await elsewhere.dblclick()
+  await expect(elsewhere).toHaveAttribute('data-clicks', '2')
+})

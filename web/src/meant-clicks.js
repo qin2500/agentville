@@ -19,7 +19,7 @@ const ACTS = [
 ].join();
 
 /** The shown parts of the page that can hold one: all but the list and the village, which are big. */
-const places = () => [...document.body.children].map(el => (el.id === 'main' ? document.getElementById('stage') : el))
+const places = () => [...document.body.children].flatMap(el => (el.id === 'app' ? ['nudge', 'stage'].map(id => document.getElementById(id)) : el))
   .filter(el => !el.hidden && (el.localName !== 'dialog' || el.open));
 const cardOf = el => el.closest('#gw-popup [data-card]')?.dataset.card ?? null;
 /** Says which button this is, also after it is drawn anew: whose it is, what it does and its label. */
@@ -65,7 +65,7 @@ export function guardClicks() {
   on('click', e => {
     if (!e.detail) return;
     const b = e.target.closest?.(`${ACTS}, ${HOLD}`);
-    if (!b) return;
+    if (!b || !places().some(el => el.contains(b))) return; // never seen anywhere else, so it would never act
     const again = e.detail > 1, key = keyOf(b);
     if (b.matches(HOLD)) return again && first?.card !== cardOf(b) ? stop(e) : undefined;
     if ((again && (first?.key !== key || first.acted)) || !settled(key, e)) return stop(e);
