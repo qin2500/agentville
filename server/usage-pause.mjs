@@ -35,6 +35,9 @@
  * So is one whose restart onto the new login is still to come (`early(agent)`), as the old login would refuse it and the restart
  * cut it off: until that is done (up to DEFER_MAX_MS), and it is told only if nobody told it anything meanwhile. One that is no
  * longer running gets ANSWER_MS to come back, which a restart takes; after that it was stopped, and is left alone.
+ * One whose process is gone when the pause lifts gets the same ANSWER_MS: Claude Code ends a job that has been idle for an
+ * hour. Whoever isn't told to go on in the end, and that nobody stopped, replaced or continued, is named to the user (`onLeft`):
+ * kept in `left` until that worked, so a restart in between loses nobody.
  * `covered(id)` (handoff.covers) only keeps agents out of a NEW pause; the resume side always sees every agent.
  */
 import fs from 'node:fs'
@@ -49,6 +52,8 @@ export const STAGGER_MS = 2000
 export const DEFER_MAX_MS = 6 * 3600 * 1000
 /** How long an agent that was told to go on just before the pause lifts has to answer (see the top of this file). */
 export const ANSWER_MS = 5 * 60e3
+/** An agent the user has to hear of is named until that worked, but not after this long. */
+const LEFT_KEEP_MS = 24 * 3600e3
 const SUB_KINDS = new Set(['subagent', 'teammate', 'thread'])
 const STATES = new Set(['running', 'paused', 'resuming'])
 
@@ -81,6 +86,12 @@ export function problem(a, selfId, provider = 'claude') {
 
 /** Does the scan's fact `a` rest only because it has been quiet for a day (classify.mjs asks for that first)? Not finished, stopped, closed or replaced, nor a teammate, which rests sooner. */
 export const quietOnly = (a, now = Date.now()) => a.kind !== 'teammate' && classify(a, now).bucket === 'resting' && classify({ ...a, lastActivityAt: now }, now).bucket !== 'resting'
+
+/**
+ * A top-level background job without a process that nobody replaced (`ended`, a private fact serve.mjs passes on), nor stopped after
+ * `since`, when it was known to run (one stopped before that was started again since): it waits, but there is nobody to tell.
+ */
+export const isEnded = (a, { selfId = null, provider = 'claude', since = 0 } = {}) => Boolean(a?.ended) && !(a.stoppedAt > since) && problem(a, selfId, provider) === 'not running'
 
 /** Top-level live agents to tell to pause: `[{ id, name }]`. Pure. */
 export function pauseTargets(agents, selfId = null, provider = 'claude') {
@@ -118,7 +129,7 @@ export function resumeTargets(record, agents, selfId = null, provider = 'claude'
 /** Stopped on the limit, because its login (or the pool's own) was refused, by a throttle, or cut off by the network (the private facts serve.mjs passes on). */
 export const isStopped = (a) => a.limitStopAt > 0 || a.authStopAt > 0 || a.poolDownAt > 0 || a.tempStop?.at > 0 || a.netStopAt > 0
 
-const fresh = () => ({ state: 'running', since: null, until: null, reason: null, agents: [], resumed: [], deferred: [] })
+const fresh = () => ({ state: 'running', since: null, until: null, reason: null, agents: [], resumed: [], deferred: [] }) // `left` is kept from one pause to the next
 
 /**
  * `agents()`: the current agents (the /api/agents shape); `blocked()`: auto-switch's `info().blocked` or null;
@@ -126,11 +137,12 @@ const fresh = () => ({ state: 'running', since: null, until: null, reason: null,
  * active account has room; `log(entry)`: one fleet-log line (object, ids and statuses only); `selfId`:
  * Agentville's own agent id; `sleep(ms)`: for the resume stagger (tests pass a fake); `toldAt(id)`: when that agent last
  * got a "continue" from any path (limit-resume.mjs), 0 for never; `early(agent)`: a "continue" now would be lost or refused
- * (autoswitch.mjs).
+ * (autoswitch.mjs); `onLeft([{ id, name }])`: these waited for the end of the pause and aren't told to go on -> the ids that are
+ * dealt with (the others are tried again at the next tick).
  */
 export function createUsagePause({ dataDir, provider = 'claude', file: fileName = 'usage-pause.json', text = {}, agents, blocked, deliverTo, canRequest, log = () => {}, now = Date.now, selfId = null,
   staggerMs = STAGGER_MS, sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
-  covered = () => false, owner = () => 'pause', toldAt = () => 0, early = () => false, deferMaxMs = DEFER_MAX_MS }) {
+  covered = () => false, owner = () => 'pause', toldAt = () => 0, early = () => false, deferMaxMs = DEFER_MAX_MS, onLeft = (list) => list.map((a) => a.id) }) {
   const file = path.join(dataDir, fileName)
   const pauseText = text.pause ?? PAUSE_TEXT, resumeText = text.resume ?? RESUME_TEXT
   let state = loadSync()
@@ -140,7 +152,7 @@ export function createUsagePause({ dataDir, provider = 'claude', file: fileName 
   function loadSync() {
     let s = null
     try { s = JSON.parse(fs.readFileSync(file, 'utf8')) } catch { s = null }
-    const out = { enabled: true, ...fresh() }
+    const out = { enabled: true, left: [], ...fresh() }
     if (!s || typeof s !== 'object' || Array.isArray(s)) return out
     if (typeof s.enabled === 'boolean') out.enabled = s.enabled
     if (!STATES.has(s.state)) return out
@@ -149,7 +161,8 @@ export function createUsagePause({ dataDir, provider = 'claude', file: fileName 
     out.until = Number(s.until) || null
     out.reason = typeof s.reason === 'string' ? s.reason : null
     const list = (v) => (Array.isArray(v) ? v.filter((x) => x && typeof x.id === 'string') : [])
-    out.agents = list(s.agents).map((a) => ({ id: a.id, name: typeof a.name === 'string' ? a.name : '', ...(a.stopped === true && { stopped: true }), ...(Number(a.at) > 0 && { at: Number(a.at) }) }))
+    out.agents = list(s.agents).map((a) => ({ id: a.id, name: typeof a.name === 'string' ? a.name : '', ...(a.stopped === true && { stopped: true }), ...(Number(a.at) > 0 && { at: Number(a.at) }), ...(Number(a.since) > 0 && { since: Number(a.since) }) }))
+    out.left = list(s.left).map((a) => ({ id: a.id, name: typeof a.name === 'string' ? a.name : '', since: Number(a.since) || 0, at: Number(a.at) || 0 }))
     out.resumed = list(s.resumed).map((r) => ({ id: r.id, status: typeof r.status === 'string' ? r.status : 'failed', ...(Number(r.at) > 0 && { at: Number(r.at) }) }))
     out.deferred = list(s.deferred).map((d) => ({ id: d.id, name: typeof d.name === 'string' ? d.name : '', since: Number(d.since) || 0, at: Number(d.at) || 0, ...(Number(d.asked) > 0 && { asked: Number(d.asked) }), ...(d.early === true && { early: true }) }))
     return out
@@ -167,6 +180,21 @@ export function createUsagePause({ dataDir, provider = 'claude', file: fileName 
   }
   const ownerOf = (id, since) => { try { return owner(id, since) || 'pause' } catch { return 'pending' } }
   const tooEarly = async (a) => { try { return Boolean(a && await early(a)) } catch { return false } }
+  const ended = (a, since) => isEnded(a, { selfId, provider, since })
+  /** To be named to the user: recorded here, saved by the caller, named by tellLeft. */
+  const leave = (a, since) => { state.left = [...state.left.filter((x) => x.id !== a.id), { id: a.id, name: a.name, since, at: now() }] }
+  async function tellLeft() {
+    if (!state.left.length) return
+    const byId = new Map((await list()).map((a) => [a.id, a]))
+    // Not one that is gone from the list, that a person stopped, or that went on meanwhile.
+    const still = state.left.filter((x) => { const a = byId.get(x.id); return a && now() - x.at < LEFT_KEEP_MS && !(a.stoppedAt > x.since) && !(toldAt(x.id) > x.at) && !(a.replyAt > x.at) })
+    let heard = []
+    try { heard = still.length ? await onLeft(still.map(({ id, name, since }) => ({ id, name, since }))) || [] : [] } catch { /* never let a notice break a tick */ }
+    const next = still.filter((x) => !heard.includes(x.id))
+    if (next.length === state.left.length) return
+    state.left = next
+    await save()
+  }
   const isCovered = (id) => { try { return Boolean(covered(id)) } catch { return true } }
   /** Agents to tell to pause now: the pause targets the handoff flow isn't handling. */
   const toPause = async () => pauseTargets(await list(), selfId, provider).filter((a) => !isCovered(a.id))
@@ -186,7 +214,7 @@ export function createUsagePause({ dataDir, provider = 'claude', file: fileName 
   async function enter(b, t) {
     // Agents still deferred from the last pause already got a pause message and still wait for their resume (one told to go
     // on since doesn't: it is told to pause like any other).
-    const carried = state.deferred.filter((d) => !d.asked).map((d) => ({ id: d.id, name: d.name }))
+    const carried = state.deferred.filter((d) => !d.asked).map((d) => ({ id: d.id, name: d.name, ...(d.since > 0 && { since: d.since }) }))
     Object.assign(state, fresh(), { state: 'paused', since: t, until: Number(b.until) || null, reason: String(b.why), agents: carried })
     await save()
     const known = new Set(carried.map((a) => a.id))
@@ -219,7 +247,11 @@ export function createUsagePause({ dataDir, provider = 'claude', file: fileName 
       } else { state.resumed.push({ id: a.id, status: 'handoff' }); results.push({ id: a.id, status: 'handoff' }) }
     }
     const byId = new Map(current.map((a) => [a.id, a]))
-    const atWork = (id) => { const a = byId.get(id), told = toldAt(id); return told > state.since && a?.replyAt > told && !isStopped(a) }
+    // One without a process may also have been continued by a person: a reply to a prompt that wasn't the pause message.
+    const atWork = (id) => {
+      const a = byId.get(id), told = toldAt(id), asked = a?.ended && a.promptAt > state.since && !a.promptIsPause ? a.promptAt : 0
+      return (told > state.since && a?.replyAt > told || asked > 0 && a.replyAt > asked) && !isStopped(a)
+    }
     for (const a of mine) if (atWork(a.id)) { state.resumed.push({ id: a.id, status: 'working' }); results.push({ id: a.id, status: 'working' }) }
     for (const a of mine) {
       const asked = toldAt(a.id)
@@ -228,8 +260,8 @@ export function createUsagePause({ dataDir, provider = 'claude', file: fileName 
       results.push({ id: a.id, status: 'deferred' })
     }
     for (const a of mine) {
-      if (state.resumed.some((r) => r.id === a.id) || state.deferred.some((d) => d.id === a.id) || !(await tooEarly(byId.get(a.id)))) continue
-      state.deferred.push({ id: a.id, name: a.name, since: state.since || 0, at: now(), early: true })
+      if (state.resumed.some((r) => r.id === a.id) || state.deferred.some((d) => d.id === a.id) || !(ended(byId.get(a.id), sinceOf(a)) || await tooEarly(byId.get(a.id)))) continue
+      state.deferred.push({ id: a.id, name: a.name, since: sinceOf(a), at: now(), early: true })
       results.push({ id: a.id, status: 'deferred' })
     }
     const deferredIds = new Set(state.deferred.map((d) => d.id))
@@ -244,12 +276,15 @@ export function createUsagePause({ dataDir, provider = 'claude', file: fileName 
       await save()
       results.push({ ...entry })
     }
+    // limit-resume.mjs tries a stopped one again.
+    for (const a of targets) if (results.some((r) => r.id === a.id && r.status === 'failed') && !isStopped(byId.get(a.id))) leave(a, state.since || 0)
     const done = new Set(state.resumed.map((r) => r.id))
     for (const a of state.agents) if (!done.has(a.id) && !deferredIds.has(a.id)) { state.resumed.push({ id: a.id, status: 'skipped' }); results.push({ id: a.id, status: 'skipped' }) }
     for (const r of state.resumed) if (r.status === 'sending') r.status = 'sent-unconfirmed' // interrupted by a restart
     const at = now()
     Object.assign(state, { state: 'running', since: at, until: null, reason: null, agents: [] })
     await save()
+    await tellLeft()
     safeLog({ at, action: 'usage-resume', source: 'usage-pause', results })
   }
 
@@ -281,20 +316,28 @@ export function createUsagePause({ dataDir, provider = 'claude', file: fileName 
       const o = ownerOf(d.id, d.since)
       if (o === 'pending' && t - d.at < deferMaxMs) continue
       state.deferred = state.deferred.filter((x) => x !== d)
-      if (o !== 'pause') { const status = o === 'pending' ? 'expired' : 'handoff'; await save(); results.push({ id: d.id, status }); continue }
+      if (o !== 'pause') { const status = o === 'pending' ? 'expired' : 'handoff'; if (o === 'pending') leave(d, d.since); await save(); results.push({ id: d.id, status }); continue }
       current ??= await list()
       const ok = resumeTargets({ agents: [d], resumed: [] }, current, selfId, provider).length > 0
-      if (!ok) { await save(); results.push({ id: d.id, status: 'skipped' }); continue }
+      const x = current.find((a) => a.id === d.id)
+      if (!ok) { if (ended(x, d.since)) leave(d, d.since); await save(); results.push({ id: d.id, status: 'skipped' }); continue }
       if (results.some((r) => r.status === 'sent' || r.status === 'failed') && staggerMs > 0) await sleep(staggerMs)
       // Removed from `deferred` and saved before the send: a restart in between skips it rather than sending it twice.
       await save()
       // limit-resume.mjs may have told it while the ones before it were told.
-      results.push({ id: d.id, status: toldAt(d.id) > d.at ? 'working' : (await send(d.id, resumeText)) ? 'sent' : 'failed' })
+      const status = toldAt(d.id) > d.at ? 'working' : (await send(d.id, resumeText)) ? 'sent' : 'failed'
+      if (status === 'failed' && !isStopped(x)) { leave(d, d.since); await save() }
+      results.push({ id: d.id, status })
     }
+    await tellLeft()
     if (results.length) safeLog({ at: t, action: 'usage-resume', source: 'usage-pause', deferred: true, results })
   }
 
+  /** Since when `a` of the pause's list is known to have run: it was listed because it did. */
+  const sinceOf = (a) => a.since || a.at || state.since || 0
+
   async function tickOnce() {
+    await tellLeft()
     if (state.state === 'running' && state.deferred.length) await settleDeferred()
     if (state.state === 'running' && !state.enabled) return info()
     const t = now()
@@ -340,5 +383,11 @@ export function createUsagePause({ dataDir, provider = 'claude', file: fileName 
   /** Does this agent wait for the end of a pause: on the list of the one that is on now, or kept waiting after it (`deferred`)? From the saved state, so also after a restart. */
   const has = (id) => (state.state !== 'running' && state.agents.some((a) => a.id === id)) || state.deferred.some((d) => d.id === id)
 
-  return { tick, info, setEnabled, holding, has }
+  /** Does `a` wait like that although its process is gone, and nobody stopped it? Then nobody can tell it to go on. */
+  const lost = (a) => {
+    const d = state.deferred.find((x) => x.id === a?.id), l = state.state !== 'running' && state.agents.find((x) => x.id === a?.id)
+    return Boolean(d || l) && ended(a, d ? d.since : sinceOf(l))
+  }
+
+  return { tick, info, setEnabled, holding, has, lost }
 }

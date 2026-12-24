@@ -14,7 +14,8 @@ import { isDeepStrictEqual } from 'node:util'
 import { createServer } from '../server/serve.mjs'
 import { CUT_NOTICE, POOL_DOWN_NOTICE, POOL_DOUBT_MS, PROBE_EVERY_MS, PROBE_GAP_MS, PROBE_HOLD_MS } from '../server/autoswitch.mjs'
 import { REPEAT_MS, TRIES_MAX } from '../server/limit-resume.mjs'
-import { PAUSE_TEXT, RESUME_TEXT } from '../server/usage-pause.mjs'
+import { LEFT_TITLE } from '../server/left-notice.mjs'
+import { ANSWER_MS, PAUSE_TEXT, RESUME_TEXT } from '../server/usage-pause.mjs'
 import { PERSONAL_ROUTING_ENV } from '../server/account.mjs'
 import { makeAccountHome, SETTINGS, TOKEN } from './fixtures/account-home.mjs'
 import { fakeAnthropic, TOKEN_MARK, UUID } from './fixtures/fake-anthropic.mjs'
@@ -47,6 +48,7 @@ async function world(t, { ago = 3 * H, jobs = { [J1]: MIN, [J2]: MIN, [J3]: MIN 
   Object.assign(process.env, home.env, api.env, { AGENTVILLE_FLEET_SOCKET_ROOT: sockRoot, AGENTVILLE_ACCOUNT_POLL_MS: '20' })
   for (const k of ['FAKE_AUTH', 'FAKE_RESPAWN_FAIL', 'FAKE_RESPAWN_MS', 'FAKE_CLOBBER', 'FAKE_NO_LIVE', 'FAKE_REPLY', 'FAKE_RESPAWN_TERMINAL', 'FAKE_RESPAWN_AT', 'AGENTVILLE_SAMPLE_MS', 'AGENTVILLE_FLEET_DRY_RUN']) delete process.env[k]
   if (timer) process.env.AGENTVILLE_SAMPLE_MS = String(timer)
+  process.env.AGENTVILLE_BOOT_TIME = String(Date.now() - 30 * 24 * H) // else it moves with the fake clock
 
   const w = { now: Date.now(), dataDir, home, api }
   process.env.FAKE_RESPAWN_AT = String(w.now)
@@ -55,6 +57,10 @@ async function world(t, { ago = 3 * H, jobs = { [J1]: MIN, [J2]: MIN, [J3]: MIN 
   w.since = w.now - ago
   const iso = (at) => new Date(at).toISOString()
   const append = (short, r) => fs.appendFileSync(path.join(home.home, 'projects', '-w', `${sid(short)}.jsonl`), JSON.stringify(r) + '\n')
+  for (const short of Object.keys(jobs)) if (!home.files[short]) { // more jobs than the fake home has
+    fs.mkdirSync(path.join(home.home, 'jobs', short), { recursive: true })
+    home.files[short] = path.join(home.home, 'jobs', short, 'state.json')
+  }
   const state = (short, st, at = w.now) => fs.writeFileSync(home.files[short], JSON.stringify({ sessionId: sid(short), name: short, cwd: root, respawnFlags: [], providerEnv: {}, ...st, updatedAt: iso(at) }))
   const session = (short, status) => fs.writeFileSync(path.join(home.home, 'sessions', `${short}.json`), JSON.stringify({ pid: LIVE_PID, sessionId: sid(short), jobId: short, kind: 'bg', status, startedAt: w.started[short], messagingSocketPath: sockPath(sockRoot, short), peerProtocol: 1 }))
   w.started = Object.fromEntries(Object.entries(jobs).map(([short, after]) => [short, w.since + after]))
@@ -67,6 +73,18 @@ async function world(t, { ago = 3 * H, jobs = { [J1]: MIN, [J2]: MIN, [J3]: MIN 
     append(short, { type: 'assistant', timestamp: iso(at), isApiErrorMessage: true, error: 'rate_limit', message: { role: 'assistant', model: '<synthetic>', stop_reason: 'stop_sequence', content: [{ type: 'text', text }] } })
     state(short, { state: 'blocked', tempo: 'blocked', detail: text }, at)
     session(short, 'idle')
+  }
+
+  /** `short` waits for the next message. `reply`: after an answer of the model, which also shows that requests work. */
+  w.waits = (short, reply = false) => {
+    if (reply) append(short, { type: 'assistant', timestamp: iso(w.now), message: { role: 'assistant', model: 'claude-opus-5-5', stop_reason: 'end_turn', content: [{ type: 'text', text: 'Waiting.' }] } })
+    state(short, { state: 'blocked', tempo: 'blocked', detail: 'Waiting' })
+    session(short, 'idle')
+  }
+  /** Claude Code ends the process of `short`, as it does after an hour of waiting. Its state stays; `st`: what `claude stop` writes. */
+  w.ends = (short, st) => {
+    fs.rmSync(path.join(home.home, 'sessions', `${short}.json`))
+    if (st) state(short, { state: st, tempo: 'idle', detail: st })
   }
 
   const peers = [], pings = new Map()
@@ -103,8 +121,15 @@ async function world(t, { ago = 3 * H, jobs = { [J1]: MIN, [J2]: MIN, [J3]: MIN 
   for (const short of Object.keys(jobs)) w.reply(short, w.now - H)
   const asked = [30, 25, 20].map((min) => w.now - min * MIN)
   fs.writeFileSync(path.join(dataDir, 'limit-resume.json'), JSON.stringify({ enabled: true, told: Object.fromEntries(unanswered.map((short) => [id(short), asked.at(-1)])), asked: Object.fromEntries(unanswered.map((short) => [id(short), asked])) }))
-  const server = w.server = createServer({ dataDir })
-  await new Promise((r) => server.listen(0, '127.0.0.1', r))
+  let server, base
+  const start = async () => {
+    server = w.server = createServer({ dataDir })
+    await new Promise((r) => server.listen(0, '127.0.0.1', r))
+    base = `http://127.0.0.1:${server.address().port}`
+  }
+  await start()
+  /** Agentville is restarted. */
+  w.restart = async () => { server.close(); await start() }
   t.after(async () => {
     server.close()
     await server.limitResume.tick() // joins one still running, which would write to the folder after it is gone
@@ -113,7 +138,6 @@ async function world(t, { ago = 3 * H, jobs = { [J1]: MIN, [J2]: MIN, [J3]: MIN 
     await api.close()
     fs.rmSync(root, { recursive: true, force: true })
   })
-  const base = `http://127.0.0.1:${server.address().port}`
   const req = w.req = async (method, p, body) => {
     const r = await fetch(`${base}${p}`, { method, headers: { origin: base, 'content-type': 'application/json' }, body: body && JSON.stringify(body) })
     const text = await r.text()
@@ -123,6 +147,7 @@ async function world(t, { ago = 3 * H, jobs = { [J1]: MIN, [J2]: MIN, [J3]: MIN 
   }
   w.autoSwitch = (enabled) => req('POST', '/api/autoswitch', { enabled })
   w.agents = async () => (await req('GET', '/api/agents')).agents
+  w.notice = async (title) => (await w.agents()).filter((a) => a.notice?.title === title).map((a) => [a.jobId, a.notice.message, a.notice.at])
   w.notices = async () => (await w.agents()).filter((a) => a.notice).map((a) => [a.jobId, a.notice.title, a.notice.count])
   w.signIn = (text) => fs.writeFileSync(path.join(home.home, '.credentials.json'), text)
   for (const who of Object.keys(people)) {
@@ -566,3 +591,156 @@ for (const [what, options, act] of [['an open switch and a switch by hand', {}, 
     assert.deepEqual(said.map((x) => /\baaaa\d+\b/.exec(x)[0]), [J2])
   })
 }
+
+const isContinue = (x) => x === RESUME_TEXT || x === 'continue'
+/** `n` jobs on the pool: the first two refused, the rest waiting after the pause message. -> the world in that pause, and their ids. */
+async function pausedWorld(t, n) {
+  const all = Array.from({ length: n }, (_, i) => `aaaa${String(i + 1).padStart(4, '0')}`)
+  const w = await outWorld(t, { jobs: Object.fromEntries(all.map((short) => [short, MIN])) })
+  await w.tick()
+  assert.equal(w.server.usagePause.info().agents.length, n)
+  assert.deepEqual(all.filter((short) => w.got[short].includes(PAUSE_TEXT)), all.slice(2), 'a stopped job is only recorded')
+  w.pass(MIN)
+  for (const short of all.slice(2)) w.waits(short)
+  /** The reset passes, one running job is asked, answers, and the pause ends. -> the jobs that were asked. */
+  const lift = async () => {
+    w.pass(w.resetAt - w.now)
+    await w.tick()
+    const asked = all.filter((short) => w.got[short].includes('continue'))
+    w.pass(MIN)
+    for (const short of asked) w.reply(short)
+    await w.tick()
+    assert.equal(w.server.usagePause.info().state, 'running')
+    return asked
+  }
+  /** Minutes in which the jobs that were told answer. */
+  const minutes = async (m) => { for (let i = 0; i < m; i++) { w.pass(MIN); for (const short of all) if (isContinue(w.got[short].at(-1))) w.reply(short); await w.tick() } }
+  return { w, all, lift, minutes }
+}
+
+const OWN = 'Waited for usage and was not told to continue. It is no longer running. Open it and tell it to continue if you still need it.'
+const NOBODY = /^Usage may be back, but no agent that waits for it is running any more/
+
+test('15 jobs wait in a pause and Claude Code ends three of them: twelve go on, and a notice on each of the three and with their names on one that runs', async (t) => {
+  const { w, all, lift, minutes } = await pausedWorld(t, 15), dead = [all[1], all[7], all[14]]
+  for (const short of dead) w.ends(short)
+  const asked = await lift()
+  assert.deepEqual(all.filter((short) => w.got[short].some(isContinue)), all.filter((short) => !dead.includes(short)))
+  assert.deepEqual(asked.map((short) => w.got[short]), [['continue']], 'one was asked, and is at work already')
+  assert.deepEqual(await w.notice(LEFT_TITLE), [], 'maybe in the middle of a restart')
+  await minutes(ANSWER_MS / MIN + 1)
+  const all4 = await w.notice(LEFT_TITLE), [[on, names], ...more] = all4.filter(([short]) => !dead.includes(short))
+  assert.deepEqual(all4.filter(([short]) => dead.includes(short)).map(([short, message]) => [short, message]).sort(), dead.map((short) => [short, OWN]))
+  assert.ok(on && !more.length, 'and one that runs')
+  assert.equal(names, `3 agents waited for usage and were not told to continue: ${dead[0]}, ${dead[1]} and ${dead[2]}. They are no longer running. Open one and tell it to continue if you still need it.`)
+  await minutes(15)
+  assert.deepEqual(await w.notice(LEFT_TITLE), all4, 'once')
+  assert.ok(all.every((short) => w.got[short].filter(isContinue).length <= 1))
+  assert.deepEqual(w.respawned(), [], 'nothing is started')
+})
+
+test('not named: a job somebody stopped since, one that came back in time (it is told), and one a person continued', async (t) => {
+  const { w, all, lift, minutes } = await pausedWorld(t, 8), [, , stopped, back, before, after, gone, again] = all
+  const person = (short) => fs.appendFileSync(path.join(w.home.home, 'projects', '-w', `${sid(short)}.jsonl`), JSON.stringify({ type: 'user', timestamp: new Date(w.now).toISOString(), message: { role: 'user', content: 'go on' } }) + '\n')
+  const continued = (short) => { person(short); w.pass(1000); w.waits(short, true); w.ends(short) }
+  w.ends(stopped, 'stopped')
+  const file = w.home.files[again], old = JSON.parse(fs.readFileSync(file, 'utf8'))
+  fs.writeFileSync(file, JSON.stringify({ ...old, state: 'stopped', updatedAt: new Date(w.since).toISOString() })) // stopped long before the pause and started again since
+  for (const short of [back, after, gone, again]) w.ends(short)
+  w.pass(MIN)
+  continued(before)
+  await lift()
+  await minutes(2)
+  w.waits(back)
+  continued(after)
+  await minutes(ANSWER_MS / MIN + 2)
+  assert.deepEqual(w.got[back], [PAUSE_TEXT, RESUME_TEXT])
+  assert.deepEqual((await w.notice(LEFT_TITLE)).map(([short, message]) => ([gone, again].includes(short) ? message : message.split('. ')[0])).sort(), [`2 agents waited for usage and were not told to continue: ${gone} and ${again}`, OWN, OWN])
+})
+
+test('every job of a pause has ended: it goes on until the reset, then the user hears that nobody is left to ask; one that is opened ends it, and the others are named', async (t) => {
+  const { w, all, minutes } = await pausedWorld(t, 3), state = () => w.server.usagePause.info().state
+  for (const short of all) w.ends(short)
+  while (w.now + 5 * MIN < w.resetAt) { w.pass(4 * MIN); await w.tick(); assert.equal(state(), 'paused', 'still out') }
+  assert.deepEqual(await w.notice(LEFT_TITLE), [], 'too early')
+  w.pass(w.resetAt - w.now)
+  await minutes(2)
+  assert.deepEqual(await w.notice(LEFT_TITLE), [], 'maybe in the middle of a restart')
+  await minutes(ANSWER_MS / MIN)
+  const told = await w.notice(LEFT_TITLE)
+  assert.deepEqual(told.map(([short]) => short).sort(), all)
+  assert.ok(told.every(([, message]) => NOBODY.test(message)))
+  for (let i = 0; i < 11; i++) { w.pass(H); await w.tick() }
+  assert.deepEqual([state(), await w.notice(LEFT_TITLE), await w.notice('Agents stopped')], ['paused', told, []], 'once, and nothing over it')
+  w.pass(2 * H)
+  await w.tick()
+  assert.ok((await w.notice(LEFT_TITLE)).every(([, , at]) => at > told[0][2]), 'again after 12 hours')
+
+  w.reply(all[1]) // the user opened it and told it to go on
+  await w.tick()
+  assert.equal(state(), 'running')
+  w.pass(MIN)
+  for (let i = 0; i < 7; i++) { w.pass(MIN); w.reply(all[1]); await w.tick() }
+  assert.deepEqual((await w.notice(LEFT_TITLE)).filter(([short]) => short !== all[1]).map(([short, message]) => [short, message]).sort(), [[all[0], OWN], [all[2], OWN]])
+  assert.deepEqual([w.got[all[0]], w.got[all[2]]], [[], [PAUSE_TEXT]])
+})
+
+test('Agentville is restarted before it could name them: they are named after it, once', async (t) => {
+  for (const minute of [1, 4]) await t.test(`${minute} min after the pause`, async (t) => {
+    const { w, all, lift, minutes } = await pausedWorld(t, 4)
+    w.ends(all[3])
+    await lift()
+    await minutes(minute)
+    await w.restart()
+    await minutes(ANSWER_MS / MIN + 2)
+    const told = await w.notice(LEFT_TITLE)
+    assert.deepEqual(told.filter(([short]) => short === all[3]).map(([, message]) => message), [OWN])
+    await w.restart()
+    await minutes(8)
+    assert.deepEqual(await w.notice(LEFT_TITLE), told)
+  })
+})
+
+test('a crash of the computer ended them: "Restore after crash" names them; if the user dismissed that, they are named here', async (t) => {
+  for (const dismissed of [false, true]) await t.test(dismissed ? 'dismissed' : 'not dismissed', async (t) => {
+    const { w, all, lift, minutes } = await pausedWorld(t, 4)
+    w.ends(all[3])
+    process.env.AGENTVILLE_BOOT_TIME = String(w.now)
+    w.pass(MIN)
+    await w.restart()
+    await w.agents() // the page shows it first
+    if (dismissed) await w.req('POST', '/api/restore/dismiss', {})
+    await lift()
+    await minutes(ANSWER_MS / MIN + 2)
+    assert.equal((await w.notice(LEFT_TITLE)).some(([short]) => short === all[3]), dismissed)
+  })
+})
+
+test('no pause: a job that stopped on a limit and has no process any more is named once usage is back, together with the ones before it', async (t) => {
+  const w = await world(t), rows = async () => (await w.notice(LEFT_TITLE)).map(([short, message]) => [short, message.split('.')[0]]).sort(), own = OWN.split('.')[0]
+  w.fails(J1, OUT, w.now - 60 * MIN) // reset after 48 min
+  w.ends(J1)
+  for (let i = 0; i < 4; i++) { w.pass(MIN); w.reply(J3); await w.tick() }
+  assert.deepEqual(await rows(), [])
+  for (let i = 0; i < 4; i++) { w.pass(MIN); w.reply(J3); await w.tick() }
+  const names = (await rows()).filter(([short]) => short !== J1)
+  assert.deepEqual([(await rows()).length, names[0][1]], [2, `${J1} waited for usage and was not told to continue`])
+  w.fails(J2, OUT, w.now - 50 * MIN)
+  w.ends(J2)
+  for (let i = 0; i < 8; i++) { w.pass(MIN); w.reply(J3); await w.tick() }
+  assert.deepEqual(await rows(), [[J1, own], [J2, own], [J3, `2 agents waited for usage and were not told to continue: ${J1} and ${J2}`]])
+})
+
+test('no pause: not named are a terminal the user closed and a job stopped since its limit', async (t) => {
+  const w = await world(t), term = 'bbbb0001-0000-4000-8000-000000000000'
+  for (const short of [J1, J2]) w.fails(short, OUT, w.now - 60 * MIN)
+  w.ends(J1, 'stopped')
+  w.ends(J2)
+  const iso = (ago) => new Date(w.now - ago * MIN).toISOString(), away = 'API Error: Connection refused — a firewall or proxy may be blocking it (ECONNREFUSED)'
+  fs.writeFileSync(path.join(w.home.home, 'projects', '-w', `${term}.jsonl`), [{ type: 'user', timestamp: iso(61), cwd: '/w', message: { role: 'user', content: 'go' } },
+    { type: 'assistant', timestamp: iso(60), isApiErrorMessage: true, message: { role: 'assistant', model: '<synthetic>', stop_reason: 'stop_sequence', content: [{ type: 'text', text: away }] } }].map((r) => JSON.stringify(r)).join('\n') + '\n')
+  for (let i = 0; i < 9; i++) { w.pass(MIN); w.reply(J3); await w.tick() }
+  const facts = (await w.server.limitResumeAgents()).find((a) => a.id === `claude-code:${term}`)
+  assert.ok(facts && !facts.live && facts.netStopAt > 0, 'its last request failed, and others got replies since')
+  assert.deepEqual((await w.notice(LEFT_TITLE)).map(([short]) => short).sort(), [J2, J3])
+})

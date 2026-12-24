@@ -57,8 +57,9 @@ import { agyDir as agyDirOf, defaultHome as agyHome } from './gemini/scan.mjs'
 import { createSampler, roomNow } from './autoswitch.mjs'
 import { onLoginFrom } from './login-evidence.mjs'
 import { createSubLimitNudger } from './sub-limit.mjs'
-import { createUsagePause, quietOnly, RESUME_TEXT } from './usage-pause.mjs'
+import { createUsagePause, isStopped, quietOnly, RESUME_TEXT } from './usage-pause.mjs'
 import { createLimitResume, stoppedAgents } from './limit-resume.mjs'
+import { LEFT_TITLE, leftMessage, leftTarget, ownMessage } from './left-notice.mjs'
 import { loadActedStops } from './acted-stops.mjs'
 import { loadPoolPressure } from './pool-pressure.mjs'
 import { createSwitchCompact } from './switch-compact.mjs'
@@ -539,7 +540,8 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
     // The scan's agents plus, privately, when each job's scheduler record last said the harness limit (claude-code.mjs).
     agents: async () => agentsOf('claude'),
     // A stale-login nudge skips agents in a non-terminal handoff (§3.6).
-    nudge: (ids, opts) => nudgeAgents(ids.filter((id) => !handoffs?.inFlight(id)), opts), holding: () => usagePause.holding(), paused: (id) => usagePause.has(id),
+    nudge: (ids, opts) => nudgeAgents(ids.filter((id) => !handoffs?.inFlight(id)), opts), holding: () => usagePause.holding(), paused: (id) => usagePause.has(id), lost: (a) => usagePause.lost(a),
+    nobody: (agents) => tellLeft(agents, { nobody: true }),
     // Nobody works who could show that requests work again: one agent is asked to go on, also during a pause.
     probe: async (id) => {
       if (sendingBlocked() || dryRun() || handoffs?.inFlight(id) || !(await limitResume.gate([id])).length) return false
@@ -571,7 +573,7 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
     const f = privateFacts.get(a.id) || {}
     return { ...a, limitStopAt: limitStops.get(a.id)?.at || 0, limitText: limitStops.get(a.id)?.text || '', authStopAt: authStops.get(a.id) || 0,
       ...(f.limitStop && !a.limitStop && { limitStop: f.limitStop }), ...(f.handoffId && { handoffId: f.handoffId }),
-      ...f.evidence, ...(f.runId && { runId: f.runId }), ...(f.sessionId && { sessionId: f.sessionId }), ...(f.transcriptFile && { transcriptFile: f.transcriptFile }), ...(f.liveSince && { liveSince: f.liveSince }), ...(f.quietOnly && { quietOnly: true }) }
+      ...f.evidence, ...(f.runId && { runId: f.runId }), ...(f.sessionId && { sessionId: f.sessionId }), ...(f.transcriptFile && { transcriptFile: f.transcriptFile }), ...(f.liveSince && { liveSince: f.liveSince }), ...(f.quietOnly && { quietOnly: true }), ...(f.ended && { ended: true }), ...(f.stoppedAt && { stoppedAt: f.stoppedAt }), ...(f.promptAt && { promptAt: f.promptAt }), ...(f.promptIsPause && { promptIsPause: true }) }
   }
   // ---- the browser panel: agents' own browsers (agent-browsers.mjs), their live view (browser-relay.mjs), and URLs agents open (browser-open.mjs) ----
   /** The agent a CLI session id belongs to, as the gateway resolves callers: its id, a fork's session, or its run/session id. */
@@ -719,6 +721,34 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
       if (ok) await logFleet({ at: Date.now(), action: 'resume-subagents', source: 'sub-limit', results: [{ id, status: 'sent' }] })
       return ok
     } })
+  let leftNotice = { id: '', at: 0, names: new Map() } // the notice with the names that was shown last: on which agent, when, whom it names
+  /**
+   * These agents (`[{ id, name, since | stopAt }]`) waited for usage and won't be told to continue (left-notice.mjs): a notice on
+   * each, and one with their names on an agent that runs. While that one hasn't been opened, the next one names its agents too,
+   * except those at work again. Jobs that a crash of the computer ended are left to "Restore after crash" until the user has
+   * dismissed it. `nobody`: they all wait still, but none of them can be asked whether usage is back. -> the ids that are dealt with.
+   */
+  async function tellLeft(left, { nobody = false } = {}) {
+    if (sendingBlocked() || dryRun()) return []
+    const agents = (await snapshot()).agents.map(withPrivate), byId = new Map(agents.map((a) => [a.id, a]))
+    const crash = nobody ? null : await restore.examine({ live: (id) => Boolean(byId.get(id)?.live) }).catch(() => null)
+    const lost = new Set(crash?.crashBoot && !crash.dismissed ? crash.jobs.filter((j) => j.verdict === 'lost').map((j) => j.id) : [])
+    const covered = (a) => lost.has(a.id) && (a.stopAt || a.since || 0) < crash.boot // ended by the crash, not since
+    const mine = left.filter((a) => !covered(a))
+    if (!mine.length) return left.map((a) => a.id)
+    const shown = !nobody && (await notifications.load())[leftNotice.id]?.at === leftNotice.at // before the notices below: one may go on that agent
+    const to = leftTarget(agents), about = (id, name) => ({ name: byId.get(id)?.name || name, live: byId.get(id)?.live })
+    const heard = new Set(left.filter(covered).map((a) => a.id))
+    for (const a of mine) if (a.id !== to) for (const id of await raiseNotice([a.id], { title: LEFT_TITLE, message: ownMessage({ ...about(a.id, a.name), nobody }) })) heard.add(id)
+    if (!to) return [...heard]
+    const names = new Map(shown ? [...leftNotice.names].filter(([id]) => { const a = byId.get(id); return a && (!a.live || isStopped(a)) }) : [])
+    for (const a of mine) names.set(a.id, a.name)
+    const up = await raiseNotice([to], { title: LEFT_TITLE, message: leftMessage([...names].map(([id, name]) => about(id, name)), { nobody }) })
+    for (const id of up) if (mine.some((a) => a.id === id)) heard.add(id)
+    if (shown && leftNotice.id !== to && !mine.some((a) => a.id === leftNotice.id)) await notifications.clear(leftNotice.id)
+    if (up.length) leftNotice = { id: to, at: (await notifications.load())[to]?.at || 0, names }
+    return [...heard]
+  }
   // Every account out (auto-switch blocked): tell the top-level agents once to checkpoint and wait, hold every
   // automated nudger, and tell them once to continue when an account has room again (usage-pause.mjs).
   // Only agents the handoff flow left with no target are paused (§3.6: handoff.covers). The resume side sees every
@@ -736,6 +766,7 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
       if (text !== RESUME_TEXT) return deliverText(id, text, 'usage-pause', 'deliver')
       return limitResume.noting(id, () => deliverText(id, text, 'usage-pause')) // a "continue": limit-resume never repeats it
     },
+    onLeft: async (left) => { const heard = await tellLeft(left); await limitResume.noteLeft(heard); return heard },
     log: (entry) => logFleet(entry) })
   // The safety net (limit-resume.mjs): once usage is back, a live top-level Claude agent still stopped on the limit
   // gets one "continue", whether or not a switch or a pause noticed the outage (a reset on the same account).
@@ -750,12 +781,7 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
     holding: () => usagePause.holding() || Boolean(sendingBlocked()) || dryRun() || account.isBusy(),
     over: (a, told) => sampler.over(a, told), early: (a) => sampler.early(a), online: () => account.accounts.reachable(), pool: async () => (await account.profile()) === 'pool', auto: async () => (await sampler.info()).enabled,
     onLimit: (id, { tries, retryAt }) => raiseNotice([id], { title: 'No answer', message: `Told to continue ${tries} times without an answer. It is not asked again before ${new Date(retryAt).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })}; a message from you starts it sooner.` }),
-    // One notice for all of them, where it is seen: on one of the top agents at work, else on the one that has stopped longest.
-    onLeft: async (left) => {
-      const up = (await agentsOf('claude')).filter((a) => a.live && !a.hidden && a.bucket !== 'resting')
-      const top = ['boss', 'lead', 'solo'].map((role) => up.find((a) => a.role === role)).find(Boolean), n = left.length
-      return raiseNotice([(top || [...left].sort((a, b) => a.stopAt - b.stopAt)[0]).id], { title: 'Agents not resumed', message: `${n} agent${n === 1 ? '' : 's'} stopped at a usage limit and ${n === 1 ? 'was' : 'were'} not resumed: ${left.slice(0, 3).map((a) => a.name).join(', ')}${n > 3 ? ` and ${n - 3} more` : ''}. Tell ${n === 1 ? 'it' : 'them'} to continue if you still need ${n === 1 ? 'it' : 'them'}.` })
-    },
+    onLeft: (left) => tellLeft(left), waits: (id) => usagePause.has(id),
     // A handoff in flight, done, or undone after the stop owns the agent: only the hand-back resumes it.
     owner: (id, since) => (handoffs?.inFlight(id) ? 'pending' : handoffs?.resumeOwner ? handoffs.resumeOwner(id, since) : 'pause'),
     deliverTo: async (id, text) => {
@@ -842,6 +868,9 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
     authStops = new Map(facts.filter((f) => f.authStopAt).map((f) => [f.id, f.authStopAt]))
     privateFacts = new Map(facts.map((f) => [f.id, { limitStop: f.limitStop && f.limitStopAt ? f.limitStop : null, handoffId: f.handoffId || null,
       runId: f.runId || null, sessionId: f.sessionId || null, transcriptFile: f.transcriptFile || null, liveSince: f.liveSince || 0, quietOnly: quietOnly(f, now),
+      // A background job without a process that wasn't replaced: Claude Code ends an idle one after an hour (usage-pause.mjs `isEnded`).
+      ended: f.kind === 'job' && !f.live && !['replaced', 'superseded'].includes(f.lifecycle), stoppedAt: f.stoppedAt || 0,
+      promptAt: f.promptAt || 0, promptIsPause: f.promptIsPause === true,
       // Its last reply and its refusals since, for judging a login (login-evidence.mjs). Absent where no transcript is read.
       ...(f.replyAt !== undefined && { evidence: { replyAt: f.replyAt, replyModel: f.replyModel, refusals: f.refusals, refusedModel: f.refusedModel, refusedReset: f.refusedReset, tempStop: f.tempStop, poolDownAt: f.poolDownAt, netStopAt: f.netStopAt } }) }]))
     const keptIds = new Set(facts.map((f) => f.id))

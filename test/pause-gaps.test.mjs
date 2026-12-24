@@ -188,7 +188,7 @@ const OUT = { fiveHour: win(100, NOW + 2 * H), weekly: win(OUT_AT, NOW + 3 * DAY
 const PERSONAL = [{ id: 'A', label: 'a', orgKind: 'personal' }, { id: 'B', label: 'b', orgKind: 'personal' }]
 
 /** The sampler with a fake account and clock; `env.usage`: every saved account's reading, `env.reading`: the active one's. */
-function rig({ active, agents, state = null, list = PERSONAL, usage = new Map([['A', OUT], ['B', OUT]]), reading = null, up = true, pool = true, reach = () => true }) {
+function rig({ active, agents, state = null, list = PERSONAL, usage = new Map([['A', OUT], ['B', OUT]]), reading = null, up = true, pool = true, reach = () => true, hooks = {} }) {
   const dataDir = temp('sampler')
   const env = { active, agents, usage, reading, up, at: NOW, changeAt: SINCE }
   fs.writeFileSync(path.join(dataDir, 'account-log.jsonl'), JSON.stringify({ at: SINCE, action: 'switch', auto: true, to: active, restored: false, restart: { jobs: [] } }) + '\n')
@@ -204,7 +204,7 @@ function rig({ active, agents, state = null, list = PERSONAL, usage = new Map([[
     },
   }
   const start = () => createSampler({ dataDir, account, network: null, agents: async () => env.agents, now: () => env.at, probe: async (id) => { asked.push([id.slice(12), env.at]); return reach(id.slice(12)) },
-    notice: async (ids, text) => { if (env.unheard) return []; notices.push({ at: env.at, ids, ...text }); return ids } })
+    notice: async (ids, text) => { if (env.unheard) return []; notices.push({ at: env.at, ids, ...text }); return ids }, ...hooks })
   const r = { env, calls, notices, sampler: start(), whom: () => asked.map(([id]) => id), when: () => asked.map(([, at]) => (at - NOW) / MIN) }
   /** The server starts again: only what is on disk is left. */
   r.restart = () => { r.sampler = start() }
@@ -562,6 +562,41 @@ test('onLeft: not while the fleet is paused, and again at the next tick while it
   assert.equal(w.left.length, 3)
 })
 
+test('onLeft: a job whose process is gone, once it could go on again, and for 5 min before that: no age is too young', async () => {
+  const gone = (at, reset = null, x = {}) => limitJob('a', at, reset, { live: false, ended: true, ...x })
+  for (const [name, job, after, extra] of [ // `after`: minutes until it is named, null for never
+    ['stopped an hour ago', gone(T0 - H), 5],
+    ['stopped a minute ago', gone(T0 - MIN), 5],
+    ['its reset is still to come', gone(T0 - H, T0 + 40 * MIN), 40],
+    ['its reset was 11 h ago', gone(T0 - 30 * H, T0 - 11 * H), 5],
+    ['its reset was 23 h ago', gone(T0 - 30 * H, T0 - 23 * H), 5],
+    ['too long ago: over 24 h', gone(T0 - 25 * H), null],
+    ['stopped by somebody since', gone(T0 - H, null, { stoppedAt: T0 - MIN }), null],
+    ['stopped before that, and started again', gone(T0 - H, null, { stoppedAt: T0 - 2 * H }), 5],
+    ['no background job, or replaced', gone(T0 - H, null, { ended: false }), null],
+    ['hidden', gone(T0 - H, null, { hidden: true }), null],
+    ['a handoff owns it', gone(T0 - H), null, { owner: () => 'handoff' }],
+    ['the usage pause names it', gone(T0 - H), null, { waits: () => true }],
+  ]) {
+    const w = resumeAged([job], extra)
+    w.t = T0 - MIN
+    let named = null
+    for (let min = 0; min < 50; min++) { await w.tick(); if (w.left.length && named === null) named = min }
+    assert.equal(named, after, name)
+    assert.equal(w.left.length, after === null ? 0 : 1, `${name}: once`)
+    assert.deepEqual(w.sent, [], name)
+  }
+})
+
+test('onLeft: only those that got the notice are done; the others are tried again. And one that three messages did not reach', async () => {
+  const gone = (id) => limitJob(id, T0 - H, null, { live: false, ended: true }), w = resumeAged([gone('a'), gone('b')], { onLeft: async (list) => { w.left.push(list.map((a) => a.id.slice(12))); return ['claude-code:a'] } })
+  for (let i = 0; i < 8; i++) await w.tick()
+  assert.deepEqual(w.left, [['a', 'b'], ['b'], ['b']])
+  const x = resumeAged([limitJob('a', T0 - H)], { deliverTo: async () => false })
+  for (let i = 0; i < 9; i++) await x.tick()
+  assert.deepEqual(x.left, [[{ id: 'claude-code:a', name: 'n-a' }]])
+})
+
 // ---- 11. "Agents stopped": when they stop, then every 12 hours (autoswitch.mjs) ----
 /**
  * Two jobs stopped with nowhere to go, `why`: every account is out ('accounts'), or both have room but opus is out on them ('model').
@@ -907,3 +942,33 @@ for (const hours of [11, 23, 30, 60]) {
     } finally { w.done() }
   })
 }
+
+// ---- none of the jobs that wait for the end of a pause has a process any more: nobody can be asked ----
+test('nobody is left to ask: the user hears of it 5 min after the question was due, and every 12 hours; not while one runs', async () => {
+  const dead = (id, x = {}) => job(id, { live: false, bucket: 'stalled', ...x }), EXPIRED = { error: 'Token expired' }, BACK = { fiveHour: win(100, NOW + 30 * MIN), weekly: win(20, NOW + 3 * DAY) }
+  for (const [name, active, first, agents] of [
+    ['an account that can\'t be read, once its limit is reset', 'A', 30, () => [dead('j1', { limitStopAt: NOW, limitText: "You've hit your session limit" }), dead('j2')]],
+    ['the pool, once its limit is reset', 'pool', 30, () => [dead('j1', { refusals: [NOW], refusedModel: 'opus', refusedReset: NOW + 30 * MIN, limitStopAt: NOW, limitText: 'Quota exhausted for opus' }), dead('j2')]],
+  ]) for (const runs of [null, 'waits', 'other']) {
+    const told = [], waiting = new Set(['claude-code:j1', 'claude-code:j2', ...(runs === 'waits' ? ['claude-code:live'] : [])])
+    const live = agents().map((a) => ({ ...a, live: true })), extra = runs ? [job('live', { ...live[0], id: 'claude-code:live', jobId: 'live' })] : []
+    const r = rig({ active, pool: active === 'pool', reading: BACK, usage: new Map([['A', BACK], ['B', OUT]]), agents: [...live, ...extra],
+      hooks: { holding: () => true, paused: (id) => waiting.has(id), lost: (a) => !a.live && waiting.has(a.id), nobody: async (list) => { told.push([Math.round((r.env.at - NOW) / MIN), list.map((a) => a.jobId).join()]); return r.env.unheard ? [] : list.map((a) => a.id) } } })
+    for (let i = 0; i < 6; i++) await r.tick() // the outage is known
+    r.env.agents = [...agents(), ...extra]
+    r.env.reading = active === 'A' ? EXPIRED : null
+    r.env.usage = new Map([['A', active === 'A' ? EXPIRED : OUT], ['B', OUT]])
+    if (runs === 'other') r.env.agents.at(-1).harness = 'codex' // runs, but can't be asked
+    r.env.unheard = true
+    while (r.env.at < NOW + (first + 7) * MIN) await r.tick()
+    if (runs === 'waits') { assert.deepEqual([told, r.whom()[0]], [[], 'live'], name); continue }
+    assert.deepEqual(told.slice(0, 2), [[first + 5, 'j1,j2'], [first + 6, 'j1,j2']], `${name}: again while it reaches nobody`)
+    r.env.unheard = false
+    await r.tick()
+    r.restart()
+    const n = told.length
+    while (r.env.at < NOW + 13 * H) await r.tick(10 * MIN)
+    assert.deepEqual([told.length, told.at(-1)[0] >= 12 * 60 + first], [n + 1, true], `${name}: every 12 hours, also after a restart`)
+    assert.deepEqual(r.whom(), [], name)
+  }
+})

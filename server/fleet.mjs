@@ -14,6 +14,8 @@ export const PENDING_MS = 48 * 60 * 60 * 1000 // a prep stays "pending resume" t
 export const PAUSED = { offline: 'Paused for internet loss', reboot: 'Paused for reboot prep' }
 /** Marks a prep message in a transcript, so a later prompt can be told apart from it. */
 export const PREP_MARKER = /\[(?:Agentville|Village AI) · prep for / // the old name too, for preps sent before the rename
+/** The same for the message of a usage pause (usage-pause.mjs PAUSE_TEXT). */
+export const PAUSE_MARKER = /Agentville: usage is out on every /
 
 const STEPS_1_2 = `1. Finish or drop the step you are on. Don't start anything that needs the network (push, installs, web fetches, API calls, PR or CI work).
 2. Commit your work in progress locally on your current branch with a message starting "WIP:". Do not push.`

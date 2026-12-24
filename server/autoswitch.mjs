@@ -169,7 +169,7 @@ import { writeAtomic } from './accounts.mjs'
 import { pickReset } from './free-reset.mjs'
 import { CRED_CACHE_MS, lastAnswerOn, lastReplyOn, onLoginFrom, refusalsOf, refusedAt, stateOn } from './login-evidence.mjs'
 import { stopReset } from './classify.mjs'
-import { isStopped, problem } from './usage-pause.mjs'
+import { ANSWER_MS, isStopped, problem } from './usage-pause.mjs'
 import { project, projectWeekly, weeklyPerFive, binding, RATIO_PRIOR } from './projection.mjs'
 
 export const OUT_AT = 99 // % used: the account is really out (the only thing that moves us off a manual pick)
@@ -400,7 +400,13 @@ export const STUCK_NOTICE_EVERY_MS = 3600e3 // the stuck notice at most this oft
 export const STUCK_NOTICE_AGAIN_MS = 12 * 3600e3 // and again for the same ones: a limit can last for days
 const STUCK_JOIN_MS = 10 * 60e3 // the agents of one outage don't all stop at once, nor go on the moment a limit is reset: this long the last notice still stands for it
 /** Its text, with the next reset if one is known. */
-const stuckNotice = (until) => (until < Infinity ? { ...STUCK_NOTICE, message: `${STUCK_NOTICE.message} The next limit is reset on ${new Date(until).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}: agents that wait for it go on by themselves then.` } : STUCK_NOTICE)
+export const stuckNotice = (until, { live = 1, dead = 0 } = {}) => {
+  const next = until < Infinity ? ` The next limit is reset on ${new Date(until).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}` : ''
+  // One without a process (`dead`, see `lost`) doesn't go on by itself.
+  const then = !live && dead ? `${next ? `${next}, but none` : ' None'} of the agents that wait is running any more: open one ${next ? 'then' : 'once an account has room'} and tell it to continue.`
+    : !next ? '' : dead ? `${next}: agents that wait for it and still run go on by themselves then, the others have to be opened.` : `${next}: agents that wait for it go on by themselves then, if they still run.`
+  return { ...STUCK_NOTICE, message: STUCK_NOTICE.message + then }
+}
 /** The network cut them off and nobody has had a reply since: an hour after the first cut-off, then every STUCK_NOTICE_AGAIN_MS. */
 export const CUT_NOTICE = { title: 'Agents stopped', message: 'The network cut the agents off, and none of them has had an answer since. They go on by themselves once it works again. Check the internet connection and the VPN.' }
 /** The pool answers that its own accounts are signed out (claude-code.mjs `poolDownAt`). */
@@ -726,12 +732,14 @@ export function blockedUntil({ active, activeUsage, saved, usage, now, onWork = 
  * `restarted`: agent ids just restarted on a compacted session, nudged even if their limit stop is no longer recorded);
  * `holding()`: true while the fleet is paused for usage (usage-pause.mjs): no "continue" nudge and no stale-login respawn then.
  * `paused(id)`: true while that agent waits for the end of such a pause: it counts here then, however long it has been quiet;
+ * `lost(agent)`: it waits like that, but its process is gone (usage-pause.mjs): a notice still reaches it, a question doesn't;
+ * `nobody(agents)`: usage may be back, but these, who wait for it, are all `lost`, so none can be asked -> the ids that got the notice;
  * `probe(id)`: send that one agent "continue", also while the fleet is paused; resolves true when it was delivered;
  * `notice(ids, { title, message })`: raise the agent notice (notify.mjs) on those agents (a dead login, nowhere to go);
  * `unnotice(ids, message)`: clear it from those that still show that message (the account was signed in again);
  * `waits(agents)`: those of them that stopped and nobody has told to go on since, `[{ stopAt }]` (limit-resume.mjs stoppedAgents).
  */
-export function createSampler({ dataDir, provider = 'claude', file: fileName = 'autoswitch.json', tuning = {}, account, agents, network, nudge = null, probe = null, notice = null, unnotice = null, waits = () => [], freeReset = null, holding = () => false, paused = () => false, now = Date.now, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) }) {
+export function createSampler({ dataDir, provider = 'claude', file: fileName = 'autoswitch.json', tuning = {}, account, agents, network, nudge = null, probe = null, notice = null, unnotice = null, waits = () => [], freeReset = null, holding = () => false, paused = () => false, lost = () => false, nobody = null, now = Date.now, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) }) {
   const file = path.join(dataDir, fileName)
   const T = { SWITCH_AT, ...tuning }
   const decideT = (o) => decide({ ...o, tuning })
@@ -744,6 +752,8 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
   let view = null // the login the last tick looked at, and when what refused an agent on it was reset (over)
   let lastGood = null // the last good reading of the active account, as state.outRead
   const isHolding = () => { try { return Boolean(holding()) } catch { return false } }
+  /** The agents of a scan that wait for the end of a pause and have no process any more. */
+  const lostOf = (scan) => (scan || []).filter((a) => { try { return a && !a.live && lost(a) } catch { return false } })
   /**
    * The agents of a scan that take part in what is decided here: live and not resting. An agent told to wait is quiet until the
    * pause ends, and after a day it rests (classify.mjs) although it still waits. While the pause has it on its list (`paused(id)`,
@@ -997,6 +1007,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     const d = await decideTick()
     await noteBlocked(d)
     if (asking && d.action !== 'switch') await askOne(asking)
+    if (state.nobody && !state.stuck) { delete state.nobody; await save() }
     if (notice) await afterTick(d).catch((e) => console.error(`login notices: ${e.code || 'failed'}`))
     return d
   }
@@ -1007,7 +1018,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
    * after a sign-in); and, while auto-switch has nowhere to move the agents (`state.stuck`, `state.halted`), the loud
    * STUCK_NOTICE with the next reset, for the same agents and reason (`state.stuckNotice`) again every STUCK_NOTICE_AGAIN_MS
    * until it lifts, for others at most every STUCK_NOTICE_EVERY_MS. Not over POOL_DOWN_NOTICE (an agent shows its last notice
-   * only), which says who can help. When it has somewhere, CUT_NOTICE while the network keeps them all from a reply
+   * only), which says who can help, nor over the one of `nobody`. When it has somewhere, CUT_NOTICE while the network keeps them all from a reply
    * (`state.cutNotice`): STUCK_NOTICE_EVERY_MS after the first cut-off, then as rarely, and taken back with the first reply.
    */
   async function afterTick(d) {
@@ -1056,11 +1067,11 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     if (was && (stuck ? was.free && !again : !was.free)) { was.free = stuck ? 0 : at; changed = true }
     if (was && stops.length && at - was.at < STUCK_JOIN_MS) { Object.assign(was, { to: at, ids: [...new Set([...was.ids, ...stops.map((a) => a.id)])] }); changed = true }
     const known = was && was.why === stuck?.why && !again && at - was.at < STUCK_NOTICE_AGAIN_MS && !(at - was.until > STUCK_JOIN_MS) && stops.every((a) => was.ids.includes(a.id) && !(state.halted && a.replyAt > was.to))
-    if (stuck && !known && !(latest?.pool && state.poolDown) && at - (was?.at || 0) >= STUCK_NOTICE_EVERY_MS) {
+    if (stuck && !known && !(latest?.pool && state.poolDown) && !state.nobody?.told && at - (was?.at || 0) >= STUCK_NOTICE_EVERY_MS) {
       // With every account out also the resets that the refusals on this login name: no reading may say so yet.
       const since = (await account.lastChangeAt()) || 0, named = state.stuck ? stops.filter((a) => a.limitStopAt > since && !a.refusedModel).map(stopReset) : []
       const until = Math.min(...[stuck.until, latest?.pool && state.poolOut?.until, ...named].filter((x) => x > at))
-      const ids = await raiseNotice(stuckNotice(until), [], await scanned())
+      const ids = await raiseNotice(stuckNotice(until, { live: live.length, dead: lostOf(await scanned()).length }), [], await scanned())
       if (ids.length) { // only one that reached somebody counts
         state.stuckNotice = { at, to: at, why: stuck.why, ids: (state.stuck ? live : stops).map((a) => a.id), ...(until < Infinity && { until }) }
         console.warn('auto-switch: every account is out or signed out; nowhere to move the agents')
@@ -1250,7 +1261,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     if (replied) latest.replied = true
     // Not one that uses a model known to be out here: its answer would say nothing about the login. Nor, when only the network
     // stopped some, one that it didn't: that one is done.
-    else if (open && (waiting || idle)) asking = { up, login, due: mark, about: (a) => (waiting || stoppedOnUse(a) || a.netStopAt > 0) && !limited.some((x) => refusedFor(x) === modelOf(a)), at }
+    else if (open && (waiting || idle)) asking = { up, gone: lostOf(scan), login, due: mark, about: (a) => (waiting || stoppedOnUse(a) || a.netStopAt > 0) && !limited.some((x) => refusedFor(x) === modelOf(a)), at }
     const blind = open && !replied && Boolean(waiting || (held && outNow(kept)))
     let limitAgents = limited.filter((a) => refusedAt(a) > (state.waitUntil || 0))
     if (state.waitUntil && at >= state.waitUntil) {
@@ -1390,14 +1401,14 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
    * the reset that one named (null: none); `since`, the first one nobody got a reply after, which POOL_DOUBT_MS counts from (an
    * agent that keeps trying must not restart it); `models`, what was refused ('' in it: everything).
    */
-  async function poolIsOut(up, login, at) {
+  async function poolIsOut(up, login, at, gone = []) {
     const on = up.filter((a) => onLoginFrom(a, login) < Infinity) // the others still run on the login before
     const after = (a, reply) => refusalsOf(a).filter((t) => t > Math.max(onLoginFrom(a, login), reply))
     const stopped = on.filter((a) => after(a, lastReplyOn(on, login, refusedFor(a))).length).sort((a, b) => refusedAt(b) - refusedAt(a))
     const unanswered = stopped.flatMap((a) => after(a, lastReplyOn(on, login)))
     const models = [...new Set(stopped.map(refusedFor))].sort()
-    const last = state.poolOut
-    const was = last?.at > login.since && !last.models.some((m) => lastReplyOn(on, login, m) > last.at) && on.some((a) => uses(a, last.models)) ? last : null
+    const last = state.poolOut, still = up.some((a) => paused(a.id)) ? on : [...on, ...gone] // none of those that wait runs any more: it stays out for them
+    const was = last?.at > login.since && !last.models.some((m) => lastReplyOn(on, login, m) > last.at) && still.some((a) => uses(a, last.models)) ? last : null
     const since = was?.since ?? Math.min(...unanswered)
     const all = () => on.every((a) => stateOn(a, login) === 'stopped') && !up.some((a) => a.jobId && onLoginFrom(a, login) === Infinity && account.restartDue?.(a.jobId)) // one still to come may use another model
     const out = Boolean(was || (unanswered.length && (at - since >= POOL_DOUBT_MS || all())))
@@ -1441,8 +1452,8 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     const list = await account.accounts.load(), saved = list.map((a) => a.id)
     const company = companyOf(list, provider)
     const net = network ? (await network.status()).current : { work: false }
-    const up = present(await agents()), login = loginOf(await account.lastChangeAt(), await lastChange())
-    const poolOut = await poolIsOut(up, login, at)
+    const scan = await agents(), up = present(scan), gone = lostOf(scan), login = loginOf(await account.lastChangeAt(), await lastChange())
+    const poolOut = await poolIsOut(up, login, at, gone)
     latest = { id: 'pool', pool: true, at, out: poolOut }
     // A reset the pool names can't be checked. Refused again after one: the agent may go on after the next, but it doesn't start
     // its count of tries again (`true`), or with resets that aren't kept that would never end.
@@ -1456,7 +1467,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
       const went = last > since && up.some((a) => asked[a.id] === last && a.replyAt > last)
       // Asked in vain since it is out: the reset wasn't kept, so not at the next one if that comes sooner.
       const due = went ? Math.max(until || 0, last) : !until ? Math.max(since, last) + PROBE_EVERY_MS : last > since ? Math.max(until, last + PROBE_EVERY_MS) : until
-      asking = { up, login, due, gap: went ? 0 : PROBE_GAP_MS, about: (a) => uses(a, models), at }
+      asking = { up, gone, login, due, gap: went ? 0 : PROBE_GAP_MS, about: (a) => uses(a, models), at }
     }
     await poolDown(up, login)
     const base = { enabled: state.enabled, active: 'pool', saved, activeUsage: null, poolOut, limitHit: false, busy: account.isBusy(), lastAutoAt: state.lastAutoAt, retryAt: state.retryAt || 0,
@@ -1493,7 +1504,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
    * pool works: by itself it holds nothing back, and both together do so for PROBE_HOLD_MS at most, from when the question was
    * due (known from `state`, so also after a restart).
    */
-  async function askOne({ up, login, due, gap = PROBE_GAP_MS, about = () => true, at }) {
+  async function askOne({ up, gone = [], login, due, gap = PROBE_GAP_MS, about = () => true, at }) {
     if (!probe || !state.enabled || account.isBusy()) return
     const was = state.probe?.since === login.since ? state.probe : { since: login.since, at: 0, asked: {} }
     const from = Math.max(due, was.at + gap)
@@ -1503,6 +1514,8 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     const rank = (a) => (stoppedOnUse(a) || a.netStopAt > 0 ? 0 : a.bucket === 'building' ? 2 : 1), stop = (a) => Math.max(refusedAt(a), a.netStopAt || 0)
     const early = (a) => Number(a.refusedReset > at && refusedAt(a) > onLoginFrom(a, login))
     const list = up.filter((a) => !problem(a) && onLoginFrom(a, login) < Infinity && about(a)).sort((a, b) => rank(a) - rank(b) || early(a) - early(b) || (was.asked[a.id] || 0) - (was.asked[b.id] || 0) || stop(a) - stop(b))
+    // Not while one that waits runs, but can't be asked yet, as its restart onto this login is still to come.
+    await noteNobody(list.length || up.some((a) => paused(a.id) && !problem(a) && about(a)) ? [] : gone.filter(about), login, at)
     for (const a of list) {
       state.probe = { ...was, at, asked: { ...was.asked, [a.id]: at } }
       await save() // before it goes out: a restart in between never asks twice
@@ -1512,6 +1525,20 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     }
     state.probe = was
     await save()
+  }
+
+  /**
+   * It is time to ask, but all who wait for it have no process any more (`gone`): then nothing would ever end the pause, so the
+   * user is told, and again every STUCK_NOTICE_AGAIN_MS. Not for the first ANSWER_MS: maybe one is in the middle of a restart.
+   */
+  async function noteNobody(gone, login, at) {
+    const was = state.nobody?.since === login.since && state.nobody.from <= at ? state.nobody : null
+    if (!gone.length || !nobody) { if (state.nobody) { delete state.nobody; await save() } return }
+    if (!was) { state.nobody = { since: login.since, from: at }; await save(); return }
+    if (at - was.from < ANSWER_MS || at - (was.told ?? -Infinity) < STUCK_NOTICE_AGAIN_MS) return
+    let heard = []
+    try { heard = await nobody(gone) || [] } catch { /* tried again at the next tick */ }
+    if (heard.length) { was.told = at; await save() }
   }
 
   /** Accounts a free reset is never spent on: company seats (their own last-resort rules), quarantine ones on the work Wi-Fi. */
@@ -1649,8 +1676,8 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
   async function raiseNotice(text, stoppedIds, scan) {
     const live = (scan || []).filter((a) => a && a.live)
     let ids = [...new Set([...stoppedIds, ...live.filter((a) => a.self).map((a) => a.id)])]
-    const there = present(live)
-    for (const role of ['boss', 'lead', 'solo']) {
+    // Nobody runs any more: on the ones that wait for the end of a pause.
+    for (const there of [present(live), lostOf(scan)]) for (const role of ['boss', 'lead', 'solo']) {
       if (ids.length) break
       ids = there.filter((a) => a.role === role).map((a) => a.id)
     }

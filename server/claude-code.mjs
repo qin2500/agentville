@@ -10,7 +10,7 @@ import os from 'node:os'
 import { jsonLines, listDirs, listFiles, projectOf, readHead, readJson, readLinesMatching, readTail } from './fsutil.mjs'
 import { readWaitEvidence, currentWait, jobWaitEvidence } from './waiting.mjs'
 import { REST_MS, REASONS } from './classify.mjs'
-import { PREP_MARKER } from './fleet.mjs'
+import { PAUSE_MARKER, PREP_MARKER } from './fleet.mjs'
 
 /** AGENTVILLE_CLAUDE_HOME (tests/fixtures) > CLAUDE_CONFIG_DIR (the CLI's own) > ~/.claude. */
 export const home = () => process.env.AGENTVILLE_CLAUDE_HOME || process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude')
@@ -178,7 +178,7 @@ async function tailFacts(file, stamp, main = true) {
   if (hit?.stamp === stamp) return hit.facts
   const tail = await readTail(file, TAIL_BYTES).catch(() => null)
   const records = jsonLines(tail || '')
-  const facts = { evidence: readWaitEvidence(records, 'claude-code'), turnEnded: false, interrupted: false, apiError: false, apiErrorReason: '', cutOff: '', transcriptAt: 0, pendingAt: 0, promptAt: 0, promptIsPrep: false, cwd: '', terminated: false, apiErrorAt: 0, netErrorAt: 0, limit: null,
+  const facts = { evidence: readWaitEvidence(records, 'claude-code'), turnEnded: false, interrupted: false, apiError: false, apiErrorReason: '', cutOff: '', transcriptAt: 0, pendingAt: 0, promptAt: 0, promptIsPrep: false, promptIsPause: false, cwd: '', terminated: false, apiErrorAt: 0, netErrorAt: 0, limit: null,
     // The last real reply, and what refused the login since (a refusal stands until a reply, whatever comes after it).
     replyAt: 0, replyModel: '', replyCopied: false, refusals: [], refusedModel: '', refusedReset: null, authRefusedAt: 0 }
   for (const r of records) {
@@ -191,6 +191,7 @@ async function tailFacts(file, stamp, main = true) {
     if (text && !(Array.isArray(r.message?.content) && r.message.content.some((b) => b?.type === 'tool_result'))) {
       facts.promptAt = Date.parse(r.timestamp) || facts.promptAt
       facts.promptIsPrep = PREP_MARKER.test(text.slice(0, 400))
+      facts.promptIsPause = PAUSE_MARKER.test(text.slice(0, 400))
     }
     // Stop-hook summaries, turn_duration, attachments, sidechains and local slash commands are not
     // new work (waiting-status.md): they must not supersede a scheduler record.
@@ -842,6 +843,9 @@ export async function scan(now = Date.now()) {
       modelConfig: jobModelConfig(j),
       promptAt: f?.promptAt || 0,
       promptIsPrep: Boolean(f?.promptIsPrep),
+      promptIsPause: Boolean(f?.promptIsPause),
+      // Server-private: when `claude stop` (or Agentville) wrote that state, 0 for any other state.
+      stoppedAt: j.state === 'stopped' ? updatedAt : 0,
       // `/color`: the job's own record, else the latest one in its transcript.
       color: agentColor(j.color) || (current && edgeCache.get(current.file)?.color) || null,
       fanAgents: (Array.isArray(j.fan) ? j.fan : []).filter((x) => x?.kind === 'agent').length,
