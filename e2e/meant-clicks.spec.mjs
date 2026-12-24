@@ -5,19 +5,30 @@ import { test, expect } from './fixtures.mjs'
 import { claudeId, menuItem, openMenu } from './helpers.mjs'
 import { card, load, mail, message, middle, popup, press } from './messages.mjs'
 
+// The page keeps polling, also while it is closed at the end.
+test.afterEach(({ page }) => page.unrouteAll({ behavior: 'ignoreErrors' }))
+
 const GAPS = [0, 250, 300, 450, 600] // ms from when the other button is under the pointer to the second click
 const poll = (page) => page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
-/** Resolves once the button is under the point, with the page's time then. */
-const comesTo = async (loc, at) => (await loc.elementHandle()).evaluate((b, { x, y }) => new Promise((done, fail) => {
-  const until = performance.now() + 5000
-  const look = () => (b.contains(document.elementFromPoint(x, y)) ? done(performance.now()) : performance.now() > until ? fail(new Error('The button did not come under the pointer')) : setTimeout(look, 1))
-  look()
-}), at)
-/** Presses `gap` ms after `since`; returns how long it was, by the page's clock. */
-async function pressAfter(page, at, since, gap, count) {
-  await page.waitForTimeout(Math.max(0, gap - await page.evaluate((t) => performance.now() - t, since)))
+const now = (page) => page.evaluate(() => performance.now())
+/**
+ * Resolves once the button is under the point. It came at some time between `from`, the page's time before whatever brings
+ * it (the last click, if nothing else is given), and `to`, when it was seen there.
+ */
+async function comesTo(loc, at, from) {
+  from ??= await loc.page().evaluate(() => window.lastClick)
+  const to = await (await loc.elementHandle()).evaluate((b, { x, y }) => new Promise((done, fail) => {
+    const until = performance.now() + 5000
+    const look = () => (b.contains(document.elementFromPoint(x, y)) ? done(performance.now()) : performance.now() > until ? fail(new Error('The button did not come under the pointer')) : setTimeout(look, 1))
+    look()
+  }), at)
+  return { from, to }
+}
+/** Presses once the button has been there for `gap` ms: at most, or for a long gap at least. Returns the most it can have been. */
+async function pressAfter(page, at, { from, to }, gap, count) {
+  await page.waitForTimeout(Math.max(0, gap - await page.evaluate((t) => performance.now() - t, gap > 500 ? to : from)))
   await press(page, at, count)
-  return page.evaluate((t) => window.lastClick - t, since)
+  return page.evaluate((t) => window.lastClick - t, from)
 }
 /** A busy machine can click later than asked for. Then nothing was shown, so the page starts again. */
 async function inTime(gap, run) {
@@ -71,9 +82,10 @@ for (const gap of GAPS) {
       const at = await middle(card(page, 'two').locator('.primary'))
       await page.mouse.move(at.x, at.y)
       const look = await next.evaluate((b) => b.outerHTML + getComputedStyle(b).color + getComputedStyle(b).opacity)
+      const from = await now(page)
       outbox.pop()
       await poll(page)
-      const since = await comesTo(next, at)
+      const since = await comesTo(next, at, from)
       expect(await next.evaluate((b) => b.outerHTML + getComputedStyle(b).color + getComputedStyle(b).opacity)).toBe(look) // nothing shows that it waits
       const took = await pressAfter(page, at, since, gap, 1)
       if (!acts && took >= 495) return took
@@ -94,7 +106,8 @@ for (const gap of GAPS) {
     const was = await reject.boundingBox(), at = await middle(hold)
     await press(page, at, 1)
     await expect(card(page, 'one').locator('.gw-clock')).toHaveText('Held: waits for you')
-    await pressAfter(page, at, await page.evaluate(() => performance.now()), gap, 2)
+    const held = await now(page)
+    await pressAfter(page, at, { from: held, to: held }, gap, 2)
     await settle(page)
     expect(ctl.sent).toEqual(['hold one'])
     expect(Math.abs((await reject.boundingBox()).x - was.x)).toBeLessThan(3) // it doesn't come under the pointer at all
@@ -108,9 +121,10 @@ for (const gap of GAPS) {
       const ctl = await popup(page, { outbox })
       const at = await middle(card(page, 'one').locator('.gw-hold'))
       await page.mouse.move(at.x, at.y)
+      const from = await now(page)
       outbox[0].autoAt = null // sending by itself was turned off
       await poll(page)
-      const took = await pressAfter(page, at, await comesTo(card(page, 'one').locator('.gw-reject'), at), gap, 1)
+      const took = await pressAfter(page, at, await comesTo(card(page, 'one').locator('.gw-reject'), at, from), gap, 1)
       if (!acts && took >= 495) return took
       await settle(page)
       expect(ctl.sent).toEqual(acts ? ['reject one'] : [])

@@ -4,6 +4,9 @@ import { test, expect } from './fixtures.mjs'
 import { claudeId, menuItem, openMenu } from './helpers.mjs'
 import { card, mail, message, middle, popup, press } from './messages.mjs'
 
+// The page keeps polling, also while it is closed at the end.
+test.afterEach(({ page }) => page.unrouteAll({ behavior: 'ignoreErrors' }))
+
 test.use({ viewport: { width: 1100, height: 780 } })
 
 /** Where the card is, and which controls of what is open it covers: the ones a person can see right now. */
