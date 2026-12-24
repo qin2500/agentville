@@ -208,6 +208,21 @@ test('one refusal names this account\'s reset, another names none: the fleet mov
   }
 })
 
+test('one that was told to go on here and is not at it yet is not told again after the move; one that was refused again since is', async (t) => {
+  for (const [name, again] of [['not at it yet', false], ['refused again', true]]) {
+    const s = rig(t, { usage: { A: u(97, 20), B: other(16, 50), C: third(10, 60) } })
+    await s.tick(5e3); assert.equal(s.active, 'B'); s.went.length = 0
+    const [a, b] = s.agents, told = []; s.onTell = (ids) => told.push([s.active, ...ids])
+    s.refuse(null, s.t - 1e3, [b])
+    while (!told.length) await s.tick(20e3)
+    assert.deepEqual(told, [['B', 'b']], `${name}: the old login's refusal, told once here`)
+    if (again) s.refuse(null, s.t - 1e3, [b])
+    s.held.add('B'); s.refuse(NOW + 2 * H, s.t - 500, [a])
+    await s.tick(20e3)
+    assert.deepEqual([s.went, told.slice(1).map(([on, ...ids]) => [on, ...ids.sort()])], [['C'], [again ? ['C', 'a', 'b'] : ['C', 'a']]], name)
+  }
+})
+
 test('the same without a move: off or the move fails, and it is told here as ever; nowhere to go, and it waits like the others', async (t) => {
   const scene = async (o, rest) => {
     const s = rig(t, { usage: { A: u(97, 20), B: other(16, 50), ...rest } })

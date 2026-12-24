@@ -1466,7 +1466,9 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
         if (full) tellHere = (quiet) => staleLogin(stale, since, at, u.id, quiet)
         else await staleLogin(stale, since, at, u.id)
       }
-      limitAgents = full ? [...new Set([...limitAgents, ...stale])] : limitAgents.filter((a) => refusedFor(a) || own(a))
+      // One that was told here and is not at it yet still shows its old stop: after the move it isn't told a second time for it.
+      const heard = (a) => state.stale?.for === since && Math.max(a.limitStopAt || 0, a.authStopAt || 0) <= state.stale.nudged[a.id]
+      limitAgents = full ? [...new Set([...limitAgents, ...stale])].filter((a) => refusedFor(a) || own(a) || !heard(a)) : limitAgents.filter((a) => refusedFor(a) || own(a))
     }
     const byReading = blind || loginExpired || Boolean(hardOut(reserveFor(eff, u.id, lowOf(list), company, reservesOf(list), seat.company), false, tuning))
     if (!limitAgents.length) limitAgents = ended
