@@ -195,6 +195,7 @@ test('really out is not held by the cooldown; a soft reason still is', () => {
   }
   assert.deepEqual([decide({ ...base, limitHit: true }).action, decide({ ...base, limitHit: true }).why], ['switch', 'limit'])
   assert.equal(decide({ ...base, activeUsage: { fiveHour: w(30), weekly: w(100, 4 * DAY) } }).action, 'switch')
-  assert.equal(decide({ ...base, activeUsage: { fiveHour: w(96), weekly: w(30, 4 * DAY) } }).why, 'cooldown')
-  assert.equal(decide({ ...base, projectedMs: 60e3 }).why, 'cooldown')
+  // The week nearly full, the 5-hour window in a few minutes: soft. That window at 95 % or full within WALL_MS is not (account-levels.test.mjs).
+  assert.equal(decide({ ...base, activeUsage: { fiveHour: w(40), weekly: w(96, 4 * DAY) } }).why, 'cooldown')
+  assert.equal(decide({ ...base, projectedMs: 4 * MIN }).why, 'cooldown')
 })
