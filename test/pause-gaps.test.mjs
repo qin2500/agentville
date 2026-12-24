@@ -204,7 +204,7 @@ function rig({ active, agents, state = null, list = PERSONAL, usage = new Map([[
     },
   }
   const start = () => createSampler({ dataDir, account, network: null, agents: async () => env.agents, now: () => env.at, probe: async (id) => { asked.push([id.slice(12), env.at]); return reach(id.slice(12)) },
-    notice: async (ids, text) => { notices.push({ at: env.at, ids, ...text }); return ids } })
+    notice: async (ids, text) => { if (env.unheard) return []; notices.push({ at: env.at, ids, ...text }); return ids } })
   const r = { env, calls, notices, sampler: start(), whom: () => asked.map(([id]) => id), when: () => asked.map(([, at]) => (at - NOW) / MIN) }
   /** The server starts again: only what is on disk is left. */
   r.restart = () => { r.sampler = start() }
@@ -635,7 +635,8 @@ test('nowhere to go: a newly stopped agent, one that had an answer in between, o
     news(r)
     await r.tick(0)
     await r.until(at + 300)
-    assert.deepEqual(r.said(), [0, said], `${why}: ${name} after ${at} min`)
+    // While every account is out, one that got through shows nothing: that is over once there is somewhere to go.
+    assert.deepEqual(r.said(), why === 'accounts' && /answer/.test(name) ? [0] : [0, said], `${why}: ${name} after ${at} min`)
   }
   for (const [at, said] of [[20, 60], [180, 180]]) {
     const r = await nowhere('model'), full = { fiveHour: win(10, NOW + 3 * H), weekly: win(100, NOW + 3 * DAY) }
@@ -644,6 +645,95 @@ test('nowhere to go: a newly stopped agent, one that had an answer in between, o
     await r.until(at + 300)
     assert.deepEqual(r.said(), [0, said], `opus was out, now everything is, after ${at} min`)
   }
+})
+
+/**
+ * Two jobs told to wait before any of them hits a limit, as every account is out, and the notice is there. `r.lift()`: B has room, and the
+ * fleet moves there; `r.out()`: that one is out too. `r.reply(id)`: it gets a reply. A tick each time.
+ */
+async function pausedOut(reset = NOW + 11 * H) {
+  const out = { fiveHour: win(10, NOW + 3 * H), weekly: win(100, reset) }, room = { fiveHour: win(0, NOW + 4 * H), weekly: win(50, NOW + 5 * DAY) }
+  const r = rig({ active: 'A', agents: [job('j1'), job('j2')], pool: false, reading: out, usage: new Map([['A', out], ['B', out]]) })
+  r.lift = async () => { r.env.usage = new Map([['A', out], ['B', room]]); await r.tick(0); assert.deepEqual([r.calls, r.env.active], [['B'], 'B']); r.env.reading = room }
+  r.out = async () => { Object.assign(r.env, { reading: out, usage: new Map([['A', out], ['B', out]]) }); await r.tick(0) }
+  r.reply = async (id) => { r.env.agents = r.env.agents.map((a) => (a.jobId === id ? { ...a, replyAt: r.env.at } : a)); await r.tick(0) }
+  r.said = () => r.notices.filter((n) => n.message.startsWith(STUCK_NOTICE.message)).map((n) => (n.at - NOW) / MIN)
+  r.until = async (m) => { while (r.env.at < NOW + m * MIN) await r.tick(10 * MIN) }
+  await r.tick(0)
+  assert.deepEqual(r.said(), [0], 'when they are told to wait')
+  return r
+}
+
+test('nowhere to go, and nobody has hit a limit: an outage after somebody worked again is a new one, never within the hour', async () => {
+  for (const [lift, out, said] of [[30, 120, 120], [20, 40, 60]]) for (const restarts of [false, true]) {
+    const r = await pausedOut()
+    await r.until(lift)
+    await r.lift()
+    r.env.at += MIN
+    await r.reply('j1')
+    if (restarts) r.restart()
+    r.env.at = NOW + out * MIN
+    await r.out()
+    await r.until(out + 300)
+    assert.deepEqual(r.said(), [0, said], `room after ${lift} min, out again after ${out}`)
+  }
+})
+
+test('nowhere to go, and nobody has hit a limit: a way out that nobody worked on, a turn that ends later or a limit hit then is no new outage', async () => {
+  for (const [name, between] of [
+    ['room for an hour, and nobody goes on', async (r) => { await r.until(30); await r.lift(); await r.until(90); await r.out() }],
+    ['a turn that was under way ends', async (r) => { await r.until(10); r.env.at += 5 * MIN; await r.reply('j1') }],
+    ['it ends, then there is room for a moment', async (r) => { await r.until(10); await r.reply('j1'); await r.until(70); await r.lift(); await r.out() }],
+    ['room for a moment, and then it ends', async (r) => { await r.until(10); await r.lift(); await r.out(); await r.until(20); await r.reply('j1') }],
+    ['one hits the limit all the same', async (r) => { await r.until(90); const at = r.env.at; r.env.agents = [job('j1', { bucket: 'stalled', replyAt: at - MIN, refusals: [at], limitStopAt: at, limitText: WEEK_TEXT }), r.env.agents[1]] }],
+  ]) {
+    const r = await pausedOut()
+    await between(r)
+    await r.until(600)
+    assert.deepEqual(r.said(), [0], name)
+  }
+})
+
+test('a model is out, and somebody worked on it again before it is out once more: a new outage, also if nobody is stopped on it any more', async () => {
+  for (const works of [true, false]) {
+    const r = await nowhere('model')
+    await r.until(120)
+    const { reading, usage } = r.env, stopped = r.env.agents
+    r.env.agents = stopped.map((a) => ({ ...a, bucket: 'building', limitStopAt: 0, limitText: '', ...(works && { replyAt: r.env.at, refusals: [], refusedModel: '', refusedReset: null }) }))
+    await r.tick(MIN)
+    await r.until(180)
+    Object.assign(r.env, { reading, usage })
+    if (works) for (const id of ['j1', 'j2']) r.stop(id, { replied: true }); else r.env.agents = stopped
+    await r.until(500)
+    assert.equal(r.said().length, works ? 2 : 1, `${works}: ${r.said()}`)
+  }
+})
+
+test('the notice names the next reset of what is out: of the model on this account, or of the pool; not one from a login left since', async () => {
+  const room = { fiveHour: win(10, NOW + 3 * H), weekly: win(50, NOW + 5 * DAY) }, sonnet = (id, extra) => job(id, { replyModel: 'sonnet', ...extra })
+  const before = sonnet('j3', { bucket: 'stalled', liveSince: SINCE - H, replyAt: SINCE - H, refusals: [SINCE - MIN], limitStopAt: SINCE - MIN, refusedModel: 'sonnet', refusedReset: NOW + 10 * MIN, limitText: 'Quota exhausted for sonnet' })
+  const model = rig({ active: 'A', agents: [refused('j1', NOW, NOW + 30 * H, { liveSince: SINCE + MIN }), before, sonnet('j4', { replyAt: NOW }), sonnet('j5', { replyAt: NOW })], pool: false, reading: room, usage: new Map([['A', room], ['B', OUT]]) })
+  await model.tick(0)
+  const pool = rig({ active: 'pool', agents: [refused('j1', NOW - MIN, NOW + 40 * MIN), refused('j2', NOW - MIN, NOW + 40 * MIN)] })
+  for (let i = 0; i < 3; i++) await pool.tick()
+  assert.deepEqual([model, pool].map((r) => r.notices.map((n) => n.message.includes(shownTime(r === model ? NOW + 30 * H : NOW + 40 * MIN)))), [[true], [true]])
+})
+
+test('nowhere to go: a notice that reached nobody is tried again on the next tick', async () => {
+  const out = { fiveHour: win(10, NOW + 3 * H), weekly: win(100, NOW + 11 * H) }, r = rig({ active: 'A', agents: [job('j1')], pool: false, reading: out, usage: new Map([['A', out], ['B', out]]) })
+  r.env.unheard = true
+  for (let i = 0; i < 5; i++) await r.tick()
+  r.env.unheard = false
+  for (let i = 0; i < 5; i++) await r.tick()
+  assert.deepEqual(r.notices.map((n) => (n.at - NOW) / MIN), [6])
+})
+
+test('a notice from the future, by a clock that ran ahead, counts as none', async () => {
+  const later = NOW + 9 * H, stuck = { stuckNotice: { at: later, to: later, why: 'all accounts low', ids: ['claude-code:j1'], until: later + H } }
+  const out = { fiveHour: win(10, NOW + 3 * H), weekly: win(100, NOW + 11 * H) }
+  const r = rig({ active: 'A', agents: [job('j1')], pool: false, reading: out, usage: new Map([['A', out], ['B', out]]), state: stuck })
+  for (let i = 0; i < 30; i++) await r.tick(10 * MIN)
+  assert.deepEqual(r.notices.map((n) => (n.at - NOW) / MIN), [10])
 })
 
 test('nowhere to go: agents that stop within 10 minutes of a notice are covered by it', async () => {

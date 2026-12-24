@@ -1037,16 +1037,20 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     let changed = JSON.stringify(dead) !== JSON.stringify(state.deadLogins || {})
     if (changed) state.deadLogins = dead
     const stuck = state.stuck || state.halted
-    // Known: the same agents, stopped for the same reason, none has had a reply since the last notice, and the reset it named isn't
-    // over. Also when there was somewhere to go in between, if it was no use to them.
-    const stops = stuck ? (await scanned()).filter((a) => a.live && a.bucket !== 'resting' && isStopped(a)) : [], was = state.stuckNotice
+    // Known: an outage the last notice was about, and the reset it named isn't over. Not after somewhere to go that somebody worked on
+    // (`free`: since when there was; a turn that was still under way at the notice shows nothing), for another reason, or for
+    // an agent that wasn't there. With every account out the agents are told to wait, so they are all meant, stopped or not.
+    // With a model out only those stopped on it are, until they get a reply. One from the future is none (the clock was set back).
+    const live = (await scanned()).filter((a) => a.live && a.bucket !== 'resting'), stops = stuck ? live.filter(isStopped) : [], was = state.stuckNotice?.at <= at ? state.stuckNotice : null
+    const again = was?.free > 0 && live.some((a) => a.replyAt > was.free)
+    if (was && (stuck ? was.free && !again : !was.free)) { was.free = stuck ? 0 : at; changed = true }
     if (was && stops.length && at - was.at < STUCK_JOIN_MS) { Object.assign(was, { to: at, ids: [...new Set([...was.ids, ...stops.map((a) => a.id)])] }); changed = true }
-    const known = was && was.why === stuck?.why && at - was.at < STUCK_NOTICE_AGAIN_MS && !(at - was.until > STUCK_JOIN_MS) && stops.every((a) => was.ids.includes(a.id) && !(a.replyAt > was.to))
+    const known = was && was.why === stuck?.why && !again && at - was.at < STUCK_NOTICE_AGAIN_MS && !(at - was.until > STUCK_JOIN_MS) && stops.every((a) => was.ids.includes(a.id) && !(state.halted && a.replyAt > was.to))
     if (stuck && !known && !(latest?.pool && state.poolDown) && at - (was?.at || 0) >= STUCK_NOTICE_EVERY_MS) {
-      const until = Math.min(...[stuck.until, ...stops.map(stopReset)].filter((x) => x > at))
+      const until = Math.min(...[stuck.until, latest?.pool && state.poolOut?.until].filter((x) => x > at))
       const ids = await raiseNotice(stuckNotice(until), [], await scanned())
       if (ids.length) { // only one that reached somebody counts
-        state.stuckNotice = { at, to: at, why: stuck.why, ids: stops.map((a) => a.id), ...(until < Infinity && { until }) }
+        state.stuckNotice = { at, to: at, why: stuck.why, ids: (state.stuck ? live : stops).map((a) => a.id), ...(until < Infinity && { until }) }
         console.warn('auto-switch: every account is out or signed out; nowhere to move the agents')
         const line = { at, ...(provider !== 'claude' && { provider }), action: 'autoswitch_stuck_notice', why: stuck.why, until: stuck.until ?? null, noticed: ids.length }
         await fsp.mkdir(dataDir, { recursive: true })
@@ -1055,7 +1059,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
       }
     }
     const up = (await scanned()).filter((a) => a.live), reply = Math.max(0, ...up.map((a) => a.replyAt || 0)), last = state.cutNotice
-    if (last && reply > last.at) {
+    if (last && (reply > last.at || last.at > at)) {
       if (unnotice) await Promise.resolve(unnotice(last.ids, CUT_NOTICE.message)).catch(() => {})
       delete state.cutNotice
       changed = true
@@ -1090,7 +1094,8 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     }
     const decided = d.action === 'switch' || !UNDECIDED.has(d.why)
     if (state.stuck && decided) { delete state.stuck; await save() }
-    if (d.halted ? !state.halted : state.halted && decided) { state.halted = d.halted; await save() }
+    const until = d.halted?.until < Infinity ? d.halted.until : null
+    if (d.halted ? !state.halted || state.halted.until !== until : state.halted && decided) { state.halted = d.halted && { why: state.halted?.why ?? d.halted.why, until }; await save() }
   }
 
   /**
@@ -1339,7 +1344,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     const d = decideT({ ...base, usage, busy: account.isBusy() })
     if (d.waitUntil && state.waitUntil !== d.waitUntil) { state.waitUntil = d.waitUntil; state.waitSetAt = at; await save() }
     // Stopped on a model's limit with nowhere to go: no pause, as the others go on, and each of these at its model's reset.
-    const halted = (x) => ({ ...x, halted: { why: `out of ${model}` } })
+    const halted = (x) => ({ ...x, halted: { why: `out of ${model}`, until: Math.min(...limitAgents.map(stopReset).filter((t) => t > at)) } })
     if (forModel && d.action !== 'switch') return d.why === NO_TARGET_WHY ? halted(d) : d
     const nowhere = d.why === NO_TARGET_WHY && (loginExpired || hardOut(reserveFor(eff, u.id, base.lowPriority, company, base.reserves, seat.company), base.limitHit, tuning))
     // Every account is out: spend a free reset (on this account or another) before the shared pool.

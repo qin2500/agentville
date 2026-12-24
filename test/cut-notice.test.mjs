@@ -18,7 +18,7 @@ function rig(t, { on = 'pool', reading = { ...ROOM, error: "Couldn't reach Anthr
   t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }))
   fs.writeFileSync(path.join(dataDir, 'account-log.jsonl'), JSON.stringify({ at: NOW - 3 * H, action: 'switch', from: on === 'pool' ? 'personal' : 'B', to: on, auto: true, restored: false }) + '\n')
   const job = (id, cut, extra = {}) => ({ id, jobId: id, live: true, bucket: 'stalled', role: 'solo', kind: 'job', harness: 'claude-code', provider: 'claude', liveSince: NOW - 2 * H, replyAt: NOW - MIN, netStopAt: cut, ...extra })
-  const w = { t: NOW, told: {}, agents: [job('j1', NOW), job('j2', NOW + MIN)], notices: [], taken: [], reach: true }
+  const w = { dataDir, t: NOW, told: {}, agents: [job('j1', NOW), job('j2', NOW + MIN)], notices: [], taken: [], reach: true }
   const list = ['A', 'B'].map((id) => ({ id, label: id, orgKind: 'personal' })), usage = new Map([['A', on === 'pool' ? OUT : reading], ['B', OUT]])
   const account = {
     profile: async () => (on === 'pool' ? 'pool' : 'personal'), poolAvailable: async () => on === 'pool', lastChangeAt: async () => NOW - 3 * H, isBusy: () => false,
@@ -93,6 +93,14 @@ test('not over the notice that says who can help, nor next to the one that every
   await out.until(5 * H)
   assert.deepEqual(out.at(), [])
   assert.equal(out.notices.length, 1, 'the stuck notice, for the same agent not every hour')
+})
+
+test('one from the future, by a clock that ran ahead, counts as none', async (t) => {
+  const w = rig(t)
+  fs.writeFileSync(path.join(w.dataDir, 'autoswitch.json'), JSON.stringify({ cutNotice: { at: NOW + 20 * H, ids: ['j1'] } }))
+  w.start()
+  await w.until(5 * H)
+  assert.deepEqual(w.at(), [EVERY])
 })
 
 test('only a model is out, and the network cut the others off: of that too, an hour after the notice about the model', async (t) => {
