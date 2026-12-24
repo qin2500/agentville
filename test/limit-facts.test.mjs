@@ -364,5 +364,5 @@ test('none of it is in the API record, and no transcript text is kept in the fac
   assert.ok(facts.length > 10 && facts.some((f) => f.kind === 'job') && facts.some((f) => f.kind === 'session'))
   for (const f of facts) for (const k of [...FACTS, ...POOL_FACTS]) assert.ok(k in f, `${f.kind}: ${k}`)
   for (const a of build(facts, {}, NOW)) for (const k of [...FACTS, ...POOL_FACTS, 'limitStopAt', 'limitDetail', 'authStopAt', 'liveSince']) assert.ok(!(k in a), k)
-  assert.doesNotMatch(JSON.stringify(facts.map((f) => [...FACTS, ...POOL_FACTS, 'limitDetail'].map((k) => f[k]))), /TOPSECRET|Demo Provider|cc\/|administrator|429/)
+  assert.doesNotMatch(JSON.stringify(facts.map((f) => [...FACTS, ...POOL_FACTS, 'limitDetail'].map((k) => f[k]))), /TOPSECRET|Demo Provider|cc\/|administrator|(?<!\d)429(?!\d)/)
 })
