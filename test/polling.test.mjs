@@ -34,8 +34,9 @@ function page(t, { cameAt = Infinity, old = 0, hidden = true, gateway = true, ou
   return out
 }
 
+// A hidden browser runs timers on whole seconds: there it takes up to about 6 s after one old answer, 8 s after two.
 for (const cameAt of [10, 2990, 3010, 8000, 11_990, 12_010, 14_990]) {
-  test(`hidden: a message ${cameAt} ms after a poll shows in under 6 s, also after two old answers`, async (t) => {
+  test(`hidden: a message ${cameAt} ms after a poll shows in under 6 s on exact timers, after two old answers`, async (t) => {
     const p = page(t, { cameAt, old: 2 })
     await p.run(cameAt + 6000)
     assert.ok(p.shownAt !== null && p.shownAt - cameAt < 6000, `shown at ${p.shownAt}, came at ${cameAt}`)
