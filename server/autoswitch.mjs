@@ -28,7 +28,8 @@
  * (AUTO_POOL): with nowhere at all to go it stays put, and `info().blocked` says so ({ why, until }) and the account log gets one line. It uses the normal switch (backups, canary,
  * rollback, audit log, running jobs only). Guards: a persisted toggle (default on), one automatic
  * switch per COOLDOWN_MS unless the account is really out (OUT_AT % or a limit hit) or its 5-hour window is at the wall (SWITCH_AT %, or
- * projected to fill within WALL_MS; not for an account picked by hand), never during another switch. Leaving the pool ignores the cooldown and a hand pick (see AUTO_POOL).
+ * projected to fill within WALL_MS; not for an account picked by hand: there it moves at once, and with nowhere to go the cooldown goes on,
+ * so a usage pause neither ends nor begins with it), never during another switch. Leaving the pool ignores the cooldown and a hand pick (see AUTO_POOL).
  *
  * The right account (account-levels.mjs). An account that isn't in use may not have been read since the fleet used it up, so an older
  * reading of it counts as at least the level the fleet left it at, however it was left (a switch, by hand, for the pool, the network
@@ -664,7 +665,9 @@ export function decide({ enabled, active, saved, activeUsage, usage, limitHit, l
   // Nor at the wall: agents that use up a window in minutes would be cut off before it ends.
   const five = activeUsage?.fiveHour?.used, week = activeUsage?.weekly?.used
   const wall = !manual && (five >= T.SWITCH_AT || (projectedMs != null && projectedMs <= WALL_MS))
-  if (!banned && !hard && !leaveCompany && !wall && lastAutoAt && now - lastAutoAt < COOLDOWN_MS) return { action: 'none', why: 'cooldown' }
+  // With nowhere to go there, the cooldown is still what the fleet waits for (`cooling`): no news that ends a usage pause or begins one.
+  const cooling = Boolean(!banned && !hard && !leaveCompany && lastAutoAt && now - lastAutoAt < COOLDOWN_MS)
+  if (cooling && !wall) return { action: 'none', why: 'cooldown' }
   const soft = manual ? '' : five >= T.SWITCH_AT ? 'five_hour' : week >= T.SWITCH_AT ? 'weekly' : projectedMs != null && projectedMs <= PROJECT_WITHIN_MS ? 'projected' : ''
   const out = hard || soft
   const why = banned ? 'quarantine' : out || (leaveCompany ? 'rebalance' : '') || (prefer && !onWork && !quarantine.has(active) ? 'prefer' : '') || (rebalance && !manual ? 'rebalance' : '')
@@ -745,7 +748,7 @@ export function decide({ enabled, active, saved, activeUsage, usage, limitHit, l
   }
   // The gap filler: really out and nothing else can run (company seat included).
   if (AUTO_POOL && poolAvailable && (hard || banned)) return { action: 'switch', to: 'pool', why, pool: true, note: POOL_NOTE }
-  return { action: 'none', why: NO_TARGET_WHY }
+  return { action: 'none', why: NO_TARGET_WHY, ...(cooling && { cooling }) }
 }
 
 /** Really out: either window at OUT_AT, or the harness said "You've hit your … limit". -> the reason, or ''. */
@@ -1563,9 +1566,10 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     if (nowhere) { // really out, and every other account is too: say so
       return { ...d, blocked: { why: 'all accounts low', until: blockedUntil({ ...base, activeUsage: eff, usage }), account: u.id, accounts: saved.length } }
     }
-    if (d.action !== 'switch') return d
+    if (d.action !== 'switch') return d.cooling ? { ...d, why: 'cooldown' } : d
     const again = () => decideT({ ...base, usage: targets(all.accounts), busy: account.isBusy() })
     const r = await switchOrNext(d, again, u.id, at, info, all)
+    if (r.cooling) return { ...r, why: 'cooldown' } // every target's login failed its check, but something is left here
     // The pool couldn't be reached, or every target's login failed its check: nowhere to go, so say so (the usage pause starts).
     if (((d.to === 'pool' || r.to === 'pool') && !switched(r)) || (r.action === 'none' && r.why === NO_TARGET_WHY)) return forModel || most ? halted(r) : { ...r, blocked: { why: 'all accounts low', until: blockedUntil({ ...base, activeUsage: eff, usage }), account: u.id, accounts: saved.length } }
     return r
