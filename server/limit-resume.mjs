@@ -103,7 +103,7 @@ export function stoppedAgents(agents, { told = {}, now = Date.now(), selfId = nu
 
 /**
  * `agents({ fresh })`: Claude's agents with the private `limitStopAt` (fresh: a new scan); `canRequest()`: true when
- * the active account has room; `readingAt()`: when that reading was taken (ms); `unread()`: it can't be read; `changedAt()`:
+ * the active account has room; `readingAt()`: when that reading was taken (ms); `unread()`: it can't be read, and nothing known says it is out; `changedAt()`:
  * when Claude's account last changed (ms); `blocked()`: auto-switch's `info().blocked` or null; `holding()`: true while nothing
  * automated may message agents; `owner(id, since)`: 'pause' when no handoff owns the agent (handoff.resumeOwner);
  * `deliverTo(id, text)`: resolves true when delivered; `log(entry)`: one fleet-log line (ids and statuses only).

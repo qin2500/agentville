@@ -754,7 +754,7 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
   const limitResume = createLimitResume({ dataDir, selfId: selfId(),
     agents: async ({ fresh } = {}) => { if (fresh) cached = null; return agentsOf('claude') },
     canRequest: subLimitRoom,
-    readingAt: () => sampler.reading()?.at || 0, unread: () => Boolean(sampler.reading()?.error),
+    readingAt: () => sampler.reading()?.at || 0, unread: () => Boolean(sampler.reading()?.unread),
     changedAt: () => account.lastChangeAt(),
     blocked: async () => (await sampler.info()).blocked,
     // Not in the middle of a switch either: its restarts would cut the answer short.

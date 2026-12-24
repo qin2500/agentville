@@ -64,7 +64,7 @@ function world(agents, { read, active = read.A, spend = null }) {
   const blocked = async () => (await w.sampler.info()).blocked, canRequest = async () => roomNow({ profile: 'personal', reading: w.sampler.reading(), changedAt: w.since })
   w.pause = createUsagePause({ dataDir, agents: scan, blocked, canRequest, now, sleep: async () => {}, toldAt: (id) => w.lr.info().told[id] || 0, early: (a) => w.sampler.early(a),
     onLeft: async (left) => { const heard = await tellLeft(left); await w.lr.noteLeft(heard); return heard }, deliverTo: (id, text) => (text === RESUME_TEXT ? go('told to go on')(id) : tell(id, text)) })
-  w.lr = createLimitResume({ dataDir, agents: scan, blocked, canRequest, now, sleep: async () => {}, readingAt: () => w.sampler.reading()?.at || 0, unread: () => Boolean(w.sampler.reading()?.error), changedAt: () => w.since, online: async () => true, auto: async () => true, pool: async () => false,
+  w.lr = createLimitResume({ dataDir, agents: scan, blocked, canRequest, now, sleep: async () => {}, readingAt: () => w.sampler.reading()?.at || 0, unread: () => Boolean(w.sampler.reading()?.unread), changedAt: () => w.since, online: async () => true, auto: async () => true, pool: async () => false,
     holding: () => w.pause.holding(), over: (a, told) => w.sampler.over(a, told), early: (a) => w.sampler.early(a), onLeft: tellLeft, waits: (id) => w.pause.has(id), deliverTo: (id, text) => tell(id, text) })
   let paused = false
   w.until = async (ms) => {
@@ -273,6 +273,29 @@ for (const [what, o, late] of [
   await w.until(20 * H)
   assert.deepEqual([w.on, w.pause.holding(), named(w)], ['A', false, [['j1', late], ['j2', 120 + late]]], JSON.stringify(w.log))
   assert.equal(w.log.filter(([, x]) => x === 'free reset on A').length, Number(Boolean(o.used)))
+})
+
+for (const [window, spent, back] of [
+  ['week', (x) => ({ fiveHour: win(10, x + 3 * H), weekly: x < NOW + 48 * H ? win(100, NOW + 48 * H) : win(0, x + 7 * DAY) }), 48],
+  ['5-hour window', (x) => ({ fiveHour: x < NOW + 7 * H ? win(100, NOW + 7 * H) : win(0, x + 5 * H), weekly: win(40, NOW + 5 * DAY) }), 7],
+]) for (const [what, blind] of [
+  ['one check fails for 3 minutes', (x) => x >= NOW + 6 * H + MIN && x < NOW + 6 * H + 4 * MIN],
+  ['nobody renews the token', (x) => x >= NOW + 3 * H],
+]) test(`auto-switch off, and the account's ${window} is used up when their models' limits are over; ${what}: they are named once it has room again, and once only`, async (t) => {
+  const w = await onModels(t, { later: (x) => (blind(x) ? lapsed() : x < NOW + 2 * H ? roomy(x) : spent(x)) })
+  await w.sampler.setEnabled(false)
+  await w.until((back + 14) * H)
+  const at = named(w)
+  assert.deepEqual([w.pause.holding(), at.map(([id]) => id)], [false, ['j1', 'j2']], JSON.stringify(w.log))
+  assert.ok(at.every(([, m]) => m >= (back - 4) * 60 && m <= (back - 4) * 60 + 2), JSON.stringify(at))
+})
+
+test('auto-switch off, and the account itself refused a job that still runs until later, which no reading shows: the ended one is named after that', async (t) => {
+  const w = await onModels(t, { gone: ['j1'] })
+  await w.sampler.setEnabled(false)
+  Object.assign(w.agents[1], stop(RESET + 10 * H, '', w.t, WEEKLY))
+  await w.until(20 * H)
+  assert.deepEqual([w.pause.holding(), named(w)], [false, [['j1', 601], ['j2', 601]]], JSON.stringify(w.log)) // on itself, and on the one that runs
 })
 
 test('one of them keeps its process and waits for a later reset: the other one is named after its own', async (t) => {
