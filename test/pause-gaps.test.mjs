@@ -1115,6 +1115,13 @@ test('nobody is left to ask, and one that this account refused for its model end
   assert.deepEqual(r.told.slice(1), [[95, 'j1,j2,j3']])
 })
 
+test('the ended ones all use the model that is out for one that still runs: they are not named as if nobody ran, and the user gets "Agents stopped"', async () => {
+  const r = await nobodyLeftOnA([refused('j3', NOW, NOW + 20 * H, { replyModel: 'sonnet', limitText: "You've hit your Sonnet limit" })])
+  for (const a of r.env.agents.slice(0, 2)) a.replyModel = 'sonnet'
+  await r.until(3 * 60)
+  assert.deepEqual([r.told, r.whom(), r.stopped()], [[], [], [1, 61]])
+})
+
 test('nobody was left to ask, then the account can be read and its week is used up: one that the user opens and that stops there gets "Agents stopped", not 12 hours after the notice before; without one nothing more comes', async () => {
   for (const [name, stop] of [['refused', (at) => ({ refusals: [at], limitStopAt: at, limitText: "You've hit your weekly limit" })], ['cut off', (at) => ({ netStopAt: at })], ['nobody opened', null]]) {
     const r = await nobodyLeftOnA()
