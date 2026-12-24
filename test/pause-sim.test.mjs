@@ -230,8 +230,7 @@ async function simulate(seed, stats, counts) {
       for (const a of w.agents) if (a.offline > 0) a.offline--; else if (once(6000)) a.offline = Math.ceil(between(1, 90)) // only this one can't get through
       if (hasPool && w.pool === 'up' && !w.poolRefuses ? once(300) && w.t >= calm : hasPool && !w.poolBackAt && once(100)) {
         // Out for every model or for one. Most refusals name the reset, a few one that isn't kept, or none.
-        // On purpose harder than what was seen: 15 % name none here, and none of 14 real outages (112 refusals in 60 days) did. With 15 %,
-        // that would happen about 1 time in 10, so those are too few to call it wrong.
+        // On purpose harder than what was seen: 15 % name none here, and no real one did.
         if (w.pool === 'out' || w.poolRefuses) Object.assign(w, { pool: 'up', poolRefuses: '' })
         else {
           const kind = random()
