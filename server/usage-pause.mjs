@@ -79,8 +79,12 @@ export function problem(a, selfId, provider = 'claude') {
   return ''
 }
 
-/** Does the scan's fact `a` rest only because it has been quiet for a day (classify.mjs asks for that first)? Not finished, stopped, closed or replaced, nor a teammate, which rests sooner. */
-export const quietOnly = (a, now = Date.now()) => a.kind !== 'teammate' && classify(a, now).bucket === 'resting' && classify({ ...a, lastActivityAt: now }, now).bucket !== 'resting'
+/**
+ * May the scan's fact `a`, which rests, still wait for the end of a pause? 'quiet': it rests only because it has been quiet for a day
+ * (classify.mjs asks for that first). 'done': Claude Code's verdict on its last turn, which the one after the pause's message gets too.
+ * '' for no: it was stopped, closed or replaced, or is a teammate, which rests sooner.
+ */
+export const mayWait = (a, now = Date.now()) => (a.kind === 'teammate' || classify(a, now).bucket !== 'resting' ? '' : a.lifecycle === 'done' ? 'done' : classify({ ...a, lastActivityAt: now }, now).bucket !== 'resting' ? 'quiet' : '')
 
 /** Top-level live agents to tell to pause: `[{ id, name }]`. Pure. */
 export function pauseTargets(agents, selfId = null, provider = 'claude') {

@@ -746,11 +746,12 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
   const isHolding = () => { try { return Boolean(holding()) } catch { return false } }
   /**
    * The agents of a scan that take part in what is decided here: live and not resting. An agent told to wait is quiet until the
-   * pause ends, and after a day it rests (classify.mjs) although it still waits. While the pause has it on its list (`paused(id)`,
-   * usage-pause.mjs) it goes on to count: the user hears of the outage, one is asked after the reset, and the account to move to
-   * has the models they use. Not one that rests for another reason too, such as a finished one (`quietOnly`).
+   * pause ends, and after a day it rests (classify.mjs) although it still waits; or its last turn before that counts as done, and it
+   * rests at once. While the pause has it on its list (`paused(id)`, usage-pause.mjs) it goes on to count (`mayWait`): the user hears
+   * of the outage, one is asked after the reset, and the account to move to has the models they use. A job that was done before the
+   * pause isn't on the list, nor is one that rested then.
    */
-  const present = (scan) => (scan || []).filter((a) => a?.live).map((a) => (a.bucket === 'resting' && a.quietOnly && paused(a.id) ? { ...a, bucket: 'waiting' } : a)).filter((a) => a.bucket !== 'resting')
+  const present = (scan) => (scan || []).filter((a) => a?.live).map((a) => (a.bucket === 'resting' && a.mayWait && paused(a.id) ? { ...a, bucket: 'waiting' } : a)).filter((a) => a.bucket !== 'resting')
 
   async function load() {
     if (state) return state
@@ -1500,7 +1501,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     if (at < from) return
     const cut = up.some((a) => a.netStopAt > Math.max(onLoginFrom(a, login), lastAnswerOn(up, login)))
     if (cut && at - from < PROBE_HOLD_MS && typeof account.accounts.reachable === 'function' && !(await account.accounts.reachable().catch(() => false))) return
-    const rank = (a) => (stoppedOnUse(a) || a.netStopAt > 0 ? 0 : a.bucket === 'building' ? 2 : 1), stop = (a) => Math.max(refusedAt(a), a.netStopAt || 0)
+    const rank = (a) => (stoppedOnUse(a) || a.netStopAt > 0 ? 0 : a.bucket === 'building' ? 2 : a.mayWait === 'done' ? 1.5 : 1), stop = (a) => Math.max(refusedAt(a), a.netStopAt || 0)
     const early = (a) => Number(a.refusedReset > at && refusedAt(a) > onLoginFrom(a, login))
     const list = up.filter((a) => !problem(a) && onLoginFrom(a, login) < Infinity && about(a)).sort((a, b) => rank(a) - rank(b) || early(a) - early(b) || (was.asked[a.id] || 0) - (was.asked[b.id] || 0) || stop(a) - stop(b))
     for (const a of list) {

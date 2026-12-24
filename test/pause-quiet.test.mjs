@@ -1,14 +1,15 @@
 // A pause that lasts longer than a day. The jobs told to wait are quiet all the time, and after 24 hours they rest for the list and
 // the village (classify.mjs). They still wait, so they go on to count for auto-switch until the pause ends: the user hears every
 // 12 hours that the agents stand, one of them is asked once the account was reset but can't be read, and the fleet doesn't move
-// to an account without the model that most of them use. Not a job that is finished, nor one that the pause never told.
+// to an account without the model that most of them use. Also one whose last turn before it stopped counts as done, but not a job
+// that was done or quiet before the pause, which never told it.
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { PROBE_EVERY_MS, STUCK_NOTICE } from '../server/autoswitch.mjs'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { createUsagePause, RESUME_TEXT } from '../server/usage-pause.mjs'
+import { createUsagePause, mayWait, RESUME_TEXT } from '../server/usage-pause.mjs'
 import { acct, createWorld, NOW, MIN, H, DAY } from './pause-world.mjs'
 
 const JOBS = ['j1', 'j2', 'j3', 'j4'], OUT = 57 * H
@@ -65,15 +66,31 @@ scene('such a pause, and the other account has room but not the model that most 
   assert.ok(w.agents.every((a) => a.replyAt > NOW + 50 * H))
 })
 
-scene('a finished job, and one that was quiet for a day before the pause and never told: they rest, and neither shows the notice nor is asked', { accounts: { A: usedUp({ tokenIn: 8 * H }) } }, async (w) => {
+scene('a job that was done before the pause, and one that was quiet for a day by then: never told, they rest, and neither shows the notice nor is asked. One done since counts, one stopped since doesn\'t', { agents: [...JOBS, 'j5'], accounts: { A: usedUp({ tokenIn: 8 * H }) } }, async (w) => {
+  Object.assign(w.agents[2], { done: true, waiting: true })
   Object.assign(w.agents[3], { waiting: true, turnEnds: NOW - 30 * H, replyAt: NOW - 30 * H, liveSince: NOW - 31 * H })
   await until(w, 2 * H)
-  w.agents[2].done = true
+  w.agents[0].done = true
+  w.agents[4].stopped = true
   await until(w, OUT + 30 * MIN)
   assert.deepEqual(hours(w), [0, 12, 24, 36, 48])
-  assert.deepEqual(stuck(w).map((n) => names(n.ids).join()), ['j1,j2,j3', 'j1,j2', 'j1,j2', 'j1,j2', 'j1,j2'])
-  assert.ok(w.by('probe').every((m) => ['claude-code:j1', 'claude-code:j2'].includes(m.id)))
-  assert.deepEqual(w.sent.filter((m) => m.id === 'claude-code:j4'), [])
+  assert.deepEqual(stuck(w).map((n) => names(n.ids).join()), ['j1,j2,j5', ...Array(4).fill('j1,j2')])
+  assert.deepEqual(w.by('probe').map((m) => m.id), ['claude-code:j2'], 'the one that isn\'t done first')
+  assert.deepEqual(told(w).slice(0, 4), [1, 1, 0, 0])
+  assert.deepEqual(w.sent.filter((m) => /j[34]$/.test(m.id)), [])
+})
+
+for (const restarts of [false, true]) scene(`the only agent is told to wait, and its last turn counts as done: the notice every 12 hours, and it is asked after the reset${restarts ? ', also after the server starts again' : ''}`, { agents: ['j1'], accounts: { A: usedUp({ tokenIn: 8 * H }) } }, async (w) => {
+  while (!w.by('pause').length) await w.minute()
+  await w.minute()
+  w.agents[0].done = true
+  assert.deepEqual(await resting(w), ['j1'])
+  await until(w, 30 * H)
+  if (restarts) { w.stop(); w.start() }
+  await until(w, OUT + 30 * MIN)
+  assert.deepEqual(hours(w), [0, 12, 24, 36, 48])
+  assert.deepEqual([w.by('probe').length, w.state(), told(w)], [1, 'running', [1]])
+  assert.ok(w.agents[0].replyAt > NOW + OUT)
 })
 
 scene('a login refused once, long before the reset, doesn\'t count for longer than its job does elsewhere: one is asked after the reset all the same', {
@@ -88,6 +105,12 @@ scene('a login refused once, long before the reset, doesn\'t count for longer th
   await until(w, OUT + 30 * MIN)
   assert.equal(w.state(), 'running')
   assert.deepEqual(told(w), [1, 1, 1, 1])
+})
+
+test('which resting agents may still wait for the end of a pause: one that rests only for being quiet, and one whose last turn counts as done', () => {
+  const says = (x) => mayWait({ kind: 'job', live: true, lifecycle: 'idle', lastActivityAt: NOW - 25 * H, ...x }, NOW)
+  assert.deepEqual([says({}), says({ lifecycle: 'failed' }), says({ lifecycle: 'done' }), says({ lifecycle: 'done', lastActivityAt: NOW - MIN })], ['quiet', 'quiet', 'done', 'done'])
+  for (const x of [{ lastActivityAt: NOW - MIN }, { kind: 'teammate' }, { kind: 'teammate', lastActivityAt: NOW - H }, ...['stopped', 'closed', 'replaced', 'superseded'].map((lifecycle) => ({ lifecycle }))]) assert.equal(says(x), '', JSON.stringify(x))
 })
 
 test('which agents wait for the end of a pause: those on its list, and after it the ones kept waiting, also after a restart', async () => {
