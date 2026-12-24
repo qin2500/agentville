@@ -230,6 +230,22 @@ test('auto-switch off: a job the network cut off is not told, and nobody asks fo
   assert.deepEqual([await w.tick(), await w.tick()], [[], ['0']], 'on again: twice in a row')
 })
 
+test('a network that comes and goes: with a reply each time the job is told again at once, but three times in an hour at most, then every REPEAT_MS', async () => {
+  const w = cutOff(1), a = w.agents[0], other = job('claude-code:1', { bucket: 'building' }), from = w.t, at = [], again = []
+  w.agents.push(other)
+  w.up = true
+  /** Told, it gets a reply and is cut off again within the minute. */
+  const run = async (until) => { while (w.t < until) for (const id of await w.tick()) { (id === '0' ? at : again).push(Math.round((w.t - from) / MIN)); Object.assign(w.agents[id], { replyAt: w.t + 10, netStopAt: w.t + 20 }) } }
+  await run(from + 40 * MIN)
+  assert.deepEqual(at, [2, 4, 6, 37], 'REPEAT_MS, and the network has to be seen twice again')
+  const lr = w.make({ online: async () => true }) // the count outlives a restart of the server
+  w.tick = async () => { w.t += MIN; w.readAt = w.t; const n = w.sent.length; await lr.tick(); return w.sent.slice(n).map((m) => m.id.slice(12)) }
+  Object.assign(other, { replyAt: w.t + 10, netStopAt: w.t + 20, bucket: 'stalled' })
+  await run(from + 100 * MIN)
+  assert.deepEqual(at.slice(4), [65, 67, 98], 'the first two are an hour ago then, and at 67 there are three again')
+  assert.deepEqual(again.slice(0, 4).map((x) => x - again[0]), [0, 2, 4, 35], 'each job has its own count')
+})
+
 test('the network goes away again while they are told: the rest wait', async () => {
   const n = 2 * NET_FRESH_MS / STAGGER_MS, w = cutOff(n)
   w.up = true
