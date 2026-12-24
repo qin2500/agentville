@@ -1651,7 +1651,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
    */
   async function raiseNotice(text, stoppedIds, scan) {
     const live = (scan || []).filter((a) => a && a.live)
-    let ids = [...new Set([...stoppedIds, ...live.filter((a) => a.self).map((a) => a.id)])]
+    let ids = [...new Set([...stoppedIds, ...live.filter((a) => a.self && !a.hidden).map((a) => a.id)])]
     const there = present(live)
     for (const role of ['boss', 'lead', 'solo']) {
       if (ids.length) break
