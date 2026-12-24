@@ -40,7 +40,8 @@
  * ticks, at most MAX_TRIES times per stop. Every other path that sends a "continue" calls `noteSent(ids)`, so an
  * agent is never told twice for one stop. One that stopped on a limit and wasn't told in time is named to the user once
  * (`onLeft`), and so is one that could be told now, but has had no process for ANSWER_MS (Claude Code ends a job that has been
- * idle for an hour), or that three messages didn't reach. Ids and statuses only in logs. State: `<dataDir>/limit-resume.json`.
+ * idle for an hour), also on an account that can't be read once the reset its refusal named has passed, or that three messages
+ * didn't reach. Ids and statuses only in logs. State: `<dataDir>/limit-resume.json`.
  */
 import fs from 'node:fs'
 import fsp from 'node:fs/promises'
@@ -102,8 +103,8 @@ export function stoppedAgents(agents, { told = {}, now = Date.now(), selfId = nu
 
 /**
  * `agents({ fresh })`: Claude's agents with the private `limitStopAt` (fresh: a new scan); `canRequest()`: true when
- * the active account has room; `readingAt()`: when that reading was taken (ms); `changedAt()`: when Claude's
- * account last changed (ms); `blocked()`: auto-switch's `info().blocked` or null; `holding()`: true while nothing
+ * the active account has room; `readingAt()`: when that reading was taken (ms); `unread()`: it can't be read; `changedAt()`:
+ * when Claude's account last changed (ms); `blocked()`: auto-switch's `info().blocked` or null; `holding()`: true while nothing
  * automated may message agents; `owner(id, since)`: 'pause' when no handoff owns the agent (handoff.resumeOwner);
  * `deliverTo(id, text)`: resolves true when delivered; `log(entry)`: one fleet-log line (ids and statuses only).
  * `over(agent, told)`: the time (ms) its limit was reset, true when it may go on for another reason (it was refused on the login
@@ -114,14 +115,14 @@ export function stoppedAgents(agents, { told = {}, now = Date.now(), selfId = nu
  * `onLeft(agents)`: these stopped on a limit and nobody will tell them any more, once per stop. -> the ids that are dealt with;
  * `waits(id)`: the usage pause still deals with that agent and names it itself.
  */
-export function createLimitResume({ dataDir, agents, canRequest, readingAt = () => 0, changedAt = () => 0, blocked = () => null,
+export function createLimitResume({ dataDir, agents, canRequest, readingAt = () => 0, unread = () => false, changedAt = () => 0, blocked = () => null,
   holding = () => false, owner = () => 'pause', over = () => 0, early = () => false, online = () => false, pool = () => false, auto = () => true, onLimit = () => {}, onLeft = () => [], waits = () => false, deliverTo, selfId = null, log = () => {}, now = Date.now,
   sleep = (ms) => new Promise((r) => setTimeout(r, ms)), repeatMs = REPEAT_MS, settleMs = SETTLE_MS, maxTries = MAX_TRIES,
   staggerMs = STAGGER_MS, text = RESUME_TEXT }) {
   const file = path.join(dataDir, 'limit-resume.json')
   let state = loadSync()
   let running = null
-  let reached = false // `online()` said yes in the last tick, asked for a job without a process
+  let reached = false // `online()` said yes in the last tick, asked for a job without a process that no reading and no reply speaks for
   let netWorked = 0 // when the last tick found that it works, 0 if it didn't
   let saving = Promise.resolve()
 
@@ -270,8 +271,10 @@ export function createLimitResume({ dataDir, agents, canRequest, readingAt = () 
     // Usage must really be back: auto-switch not blocked, room on the active account, the credential cache past the last change.
     if (shouldPause({ blocked: await safe(blocked, null), now: t })) return []
     // To be named, one that the network cut off needs no room: with no agent running nobody renews the login, so no reading may work.
-    const ended = await refusals(lost), room = await safe(canRequest, false)
-    if (!room && !ended.some((a) => a.net)) return []
+    // Nor does one whose refusal, by this login, named a reset that has passed, on an account that can't be read: nobody renews that token either.
+    const ended = await refusals(lost), room = await safe(canRequest, false), blind = !room && await safe(unread, false)
+    const past = (a) => blind && a.resetsAt > 0 && a.resetsAt <= t && a.over > 1 // `over` is a time: not of the login before (true)
+    if (!room && !ended.some((a) => a.net || past(a))) return []
     const change = Number(await safe(changedAt, 0)) || 0
     if (t - change < settleMs) return []
     const readAt = Number(await safe(readingAt, 0)) || 0
@@ -282,12 +285,13 @@ export function createLimitResume({ dataDir, agents, canRequest, readingAt = () 
     const due = (a) => readAt > a.stopAt && free(a) // a reading taken since it stopped says there is room
     let answer = null // of `online()`, asked once in a tick
     const reachable = async () => (answer ??= Boolean(await safe(online, false)))
-    // Named only when it could go on. After the network cut it off that must work: a reply since shows it, or `online()` in two ticks
-    // in a row, as there may be no agent left to reply. After NET_LEFT_MS it is named in any case.
+    // Named only when it could go on. After the network cut it off, or without a reading, that must work: a reply since the cut-off shows it, or
+    // `online()` in two ticks in a row, as there may be no agent left to reply. After NET_LEFT_MS one that was cut off is named in any case.
     const heard = (a) => all.some((x) => x.replyAt > a.stopAt), late = (a) => a.net && t - state.gone[a.id].at >= NET_LEFT_MS
-    const named = ended.filter((a) => late(a) || (a.net ? free(a) : room && due(a)))
-    if (named.some((a) => a.net && !late(a) && !heard(a))) reached = await reachable()
-    await leave(named.filter((a) => !a.net || late(a) || heard(a) || (before && reached)))
+    const named = ended.filter((a) => late(a) || (a.net ? free(a) : room ? due(a) : past(a)))
+    const sure = (a) => (a.net ? late(a) || heard(a) : room)
+    if (named.some((a) => !sure(a))) reached = await reachable()
+    await leave(named.filter((a) => sure(a) || (before && reached)))
     const waiting = room ? first.filter(due) : []
     if (!waiting.length) return []
     let far = false, ask = false // `ask`: nobody can say whether the pool can be reached, so one agent finds out

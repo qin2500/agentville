@@ -36,7 +36,7 @@ const stop = (reset, model = '', at = NOW, text = SESSION) => ({ bucket: 'stalle
  * job, a notice on one ("j1: title"), a free reset. `spend(t)`: Agentville uses one of A's.
  */
 function world(agents, { read, active = read.A, spend = null }) {
-  const dataDir = fs.mkdtempSync(path.join(root, 'w-')), w = { t: NOW, on: 'A', since: NOW - DAY, agents, log: [], notices: [] }
+  const dataDir = fs.mkdtempSync(path.join(root, 'w-')), w = { t: NOW, on: 'A', since: NOW - DAY, agents, read, log: [], notices: [] }
   const say = (what) => w.log.push([(w.t - NOW) / MIN, what]), now = () => w.t, scan = async () => w.agents.map((a) => ({ ...a })), shown = new Map()
   fs.writeFileSync(path.join(dataDir, 'account-log.jsonl'), JSON.stringify({ at: w.since, action: 'switch', auto: true, to: 'A', restored: false, restart: { jobs: [] } }) + '\n')
   const all = () => new Map(Object.entries(read).map(([id, f]) => [id, f(w.t)]))
@@ -64,7 +64,7 @@ function world(agents, { read, active = read.A, spend = null }) {
   const blocked = async () => (await w.sampler.info()).blocked, canRequest = async () => roomNow({ profile: 'personal', reading: w.sampler.reading(), changedAt: w.since })
   w.pause = createUsagePause({ dataDir, agents: scan, blocked, canRequest, now, sleep: async () => {}, toldAt: (id) => w.lr.info().told[id] || 0, early: (a) => w.sampler.early(a),
     onLeft: async (left) => { const heard = await tellLeft(left); await w.lr.noteLeft(heard); return heard }, deliverTo: (id, text) => (text === RESUME_TEXT ? go('told to go on')(id) : tell(id, text)) })
-  w.lr = createLimitResume({ dataDir, agents: scan, blocked, canRequest, now, sleep: async () => {}, readingAt: () => w.sampler.reading()?.at || 0, changedAt: () => w.since, online: async () => true, auto: async () => true, pool: async () => false,
+  w.lr = createLimitResume({ dataDir, agents: scan, blocked, canRequest, now, sleep: async () => {}, readingAt: () => w.sampler.reading()?.at || 0, unread: () => Boolean(w.sampler.reading()?.error), changedAt: () => w.since, online: async () => true, auto: async () => true, pool: async () => false,
     holding: () => w.pause.holding(), over: (a, told) => w.sampler.over(a, told), early: (a) => w.sampler.early(a), onLeft: tellLeft, waits: (id) => w.pause.has(id), deliverTo: (id, text) => tell(id, text) })
   let paused = false
   w.until = async (ms) => {
@@ -78,6 +78,8 @@ function world(agents, { read, active = read.A, spend = null }) {
   }
   /** Claude Code ends the processes of these jobs. */
   w.end = (...ids) => { for (const a of w.agents) if (ids.includes(a.jobId)) Object.assign(a, { live: false, ended: true, liveSince: 0 }) }
+  /** The user switches accounts by hand. */
+  w.move = (to) => { Object.assign(w, { on: to, since: w.t }); fs.appendFileSync(path.join(dataDir, 'account-log.jsonl'), JSON.stringify({ at: w.t, action: 'switch', to, restored: false, restart: { jobs: [] } }) + '\n') }
   /** What happened from `from` ms on, and when (min). */
   w.after = (from) => w.log.filter(([m]) => m * MIN >= from)
   return w
@@ -243,3 +245,69 @@ for (const ended of [false, true]) for (const [back, late] of [['right after it'
     await w.until(from + 5 * MIN)
     assert.deepEqual(w.after(from).filter(([, x]) => /^free/.test(x)).map(([, x]) => x), ['free reset on B'], JSON.stringify(w.log)) // nothing else is left
   })
+
+// ---- stopped by their models' own limits: the account has room, so there is no pause; with nobody at work its login runs out ----
+const roomy = (t) => ({ fiveHour: win(10, t + 3 * H), weekly: win(40, NOW + 5 * DAY) })
+const lapsed = () => ({ ...unread(), tokenExpiresAt: NOW + H }) // it worked until then
+const named = (w) => w.notices.filter((n) => n.title === LEFT_TITLE).flatMap((n) => n.ids.map((id) => [id.slice(12), (n.at - RESET) / MIN]))
+/** j1 waits until RESET, j2 two hours longer, and `gone` of them end after an hour; from then on `later` is the account's reading. `used`: a free reset had refilled it just before. */
+const onModels = async (t, { gone = ['j1', 'j2'], later = lapsed, used = false } = {}) => {
+  t.mock.method(console, 'warn', () => {})
+  let up = used
+  const w = world(used ? both(RESET) : [job('j1'), job('j2')], { read: { A: (x) => ({ ...(up ? five(97) : roomy)(x), ...(used && grants(up ? 2 : 1)) }), B: full }, spend: used && (() => { up = false }),
+    active: (x) => (x < NOW + H ? { ...(up ? five(97) : roomy)(x), ...(used && grants(up ? 2 : 1)) } : later(x)) })
+  await w.until(5 * MIN)
+  Object.assign(w.agents[0], stop(RESET, 'opus', w.t))
+  Object.assign(w.agents[1], stop(RESET + 2 * H, 'sonnet', w.t), { refusals: [w.t - MIN, w.t] })
+  await w.until(H)
+  w.end(...gone)
+  return w
+}
+
+for (const [what, o, late] of [
+  ['the account can be read', { later: roomy }, 0], // as before
+  ['nobody is left who renews the token, so the account can\'t be read', {}, 1],
+  ['the same after a free reset, which lifts no model\'s limit', { used: true }, 1],
+]) test(`each ended job that its model's limit stopped is named once that is over, and once only; ${what}`, async (t) => {
+  const w = await onModels(t, o)
+  await w.until(20 * H)
+  assert.deepEqual([w.on, w.pause.holding(), named(w)], ['A', false, [['j1', late], ['j2', 120 + late]]], JSON.stringify(w.log))
+  assert.equal(w.log.filter(([, x]) => x === 'free reset on A').length, Number(Boolean(o.used)))
+})
+
+test('one of them keeps its process and waits for a later reset: the other one is named after its own', async (t) => {
+  const w = await onModels(t, { gone: ['j1'] })
+  await w.until(5 * H)
+  assert.deepEqual(named(w), [['j1', 1], ['j2', 1]], 'on itself, and on the one that runs')
+  assert.match(w.notices.findLast((n) => n.title === LEFT_TITLE && n.ids[0] === 'claude-code:j2').message, /^j1 waited for usage/)
+})
+
+for (const [what, read, when] of [['reads', roomy, true], ['can\'t be read either', lapsed, false]])
+  test(`the user moves to another account before the reset, and that one ${what}: ${when ? 'they are named there at once, once' : 'what the first one said isn\'t held against it, so nobody is named'}`, async (t) => {
+    const w = await onModels(t)
+    await w.until(2 * H)
+    w.read.B = read
+    w.move('B')
+    await w.until(20 * H)
+    const at = named(w)
+    assert.deepEqual([w.on, at.map(([id]) => id)], ['B', when ? ['j1', 'j2'] : []], JSON.stringify(w.log))
+    assert.ok(at.every(([, m]) => m > -120 && m <= -110), JSON.stringify(at))
+  })
+
+for (const on of [true, false]) test(`a login that is known to be dead, auto-switch ${on ? 'on' : 'off'}: the user hears that it expired, and no word that they go on once they are opened`, async (t) => {
+  const w = await onModels(t, { later: () => ({ ...lapsed(), error: 'Login expired', loginExpired: true }) })
+  await w.sampler.setEnabled(on)
+  await w.until(20 * H)
+  assert.deepEqual([w.log.filter(([, x]) => x.endsWith('Login expired')).length, w.pause.holding(), named(w)], [2, true, []], JSON.stringify(w.log))
+})
+
+test('a login that died unnoticed: they are named, and the one that is opened then says that the login expired', async (t) => {
+  let opened = Infinity
+  const w = await onModels(t, { later: (x) => (x > opened + MIN ? { ...lapsed(), loginExpired: true } : lapsed()) })
+  await w.until(4 * H + 10 * MIN)
+  assert.deepEqual(named(w), [['j1', 1]])
+  opened = w.t
+  Object.assign(w.agents[0], { live: true, ended: false, liveSince: w.t, limitStopAt: 0, limitText: '', authStopAt: w.t + 5e3, personAt: w.t })
+  await w.until(4 * H + 20 * MIN)
+  assert.ok(w.log.some(([, x]) => x === 'j1: Login expired'), JSON.stringify(w.log))
+})
