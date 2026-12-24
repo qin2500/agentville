@@ -166,7 +166,7 @@
 import fsp from 'node:fs/promises'
 import path from 'node:path'
 import { writeAtomic } from './accounts.mjs'
-import { pickReset, refills, RESET_OUT_AT } from './free-reset.mjs'
+import { pickReset, refills } from './free-reset.mjs'
 import { CRED_CACHE_MS, lastAnswerOn, lastReplyOn, onLoginFrom, refusalsOf, refusedAt, stateOn } from './login-evidence.mjs'
 import { REST_MS, stopReset } from './classify.mjs'
 import { ANSWER_MS, isStopped, problem } from './usage-pause.mjs'
@@ -459,10 +459,13 @@ const RESET_DROP = 5 // usage never falls within a window: this many points less
 const WINDOW_MS = { fiveHour: 5 * 3600e3, weekly: 7 * 24 * 3600e3 }
 /** The window a harness limit string names: 'weekly', 'fiveHour', or null when it names none. */
 const limitWindow = (text) => (/\bweekly\b/i.test(text) ? 'weekly' : /\b(session|5-hour|five-hour)\b/i.test(text) ? 'fiveHour' : null)
-/** Reading `x` with those `windows` that read as used up taken as unused: a free reset has cleared them since. Pure. */
+/**
+ * Reading `x` with those `windows` that still read as used (from 50 %, where free-reset.mjs confirmed() draws the line too) taken as
+ * unused: a free reset has cleared them since. `was`: which ones, so the first reading that shows it is still seen as the drop. Pure.
+ */
 const refilled = (x, windows) => {
-  const old = windows.filter((k) => x?.[k]?.used >= RESET_OUT_AT)
-  return old.length ? { ...x, ...Object.fromEntries(old.map((k) => [k, { ...x[k], used: 0, resetsAt: null }])) } : x
+  const old = windows.filter((k) => x?.[k]?.used >= 50)
+  return old.length ? { ...x, was: old, ...Object.fromEntries(old.map((k) => [k, { ...x[k], used: 0, resetsAt: null }])) } : x
 }
 /**
  * When the window that refused agent `a` was reset on the active account since (ms), so its stop says nothing any more; 0:
@@ -1229,7 +1232,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     const loginExpired = loginDead(u) || tokenDead || authLate.length > 0
     if (loginExpired) latest.loginExpired = true // the dead-login notice (afterTick) sees every kind of evidence
     const authHit = loginExpired ? authStops.map((a) => a.id) : []
-    // A free reset refilled this account a moment ago: a window it cleared that still reads as used up is one from before it. What is refused since counts (`limited`).
+    // A free reset refilled this account a moment ago: a window it cleared that still reads as used is one from before it (resetFirst).
     const late = lateReset(at), cleared = late?.outcome === 'used' && late.id === u.id ? late.cleared || Object.keys(WINDOW_MS) : []
     const sinceReset = (x) => refilled(x, cleared)
     // The active account's good readings while it is out or a job is stopped: usage dropping between two of them is a reset
@@ -1237,9 +1240,9 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     if (readGood && u.id) {
       const before = state.outRead?.id === u.id && state.outRead.since === since ? state.outRead : null
       const seen = state.resetSeen?.id === u.id ? state.resetSeen : { id: u.id }
-      const dropped = Object.keys(WINDOW_MS).filter((k) => !u[k]?.none && before?.[k]?.used - u[k]?.used >= RESET_DROP) // `none`: the reply left the window out
+      const dropped = Object.keys(WINDOW_MS).filter((k) => !u[k]?.none && (before?.[k]?.used - u[k]?.used >= RESET_DROP || (before?.was?.includes(k) && u[k]?.used < 50))) // `none`: the reply left the window out
       // `early`: the week started again before its own end, so it was a free reset, which lifts one model's limit too.
-      if (dropped.length) state.resetSeen = { ...seen, ...Object.fromEntries(dropped.map((k) => [k, at])), ...(dropped.includes('weekly') && before.weekly.resetsAt > at && { early: at }) }
+      if (dropped.length) state.resetSeen = { ...seen, ...Object.fromEntries(dropped.map((k) => [k, at])), ...(dropped.includes('weekly') && (before.weekly.resetsAt > at || before.was?.includes('weekly')) && { early: at }) }
       lastGood = sinceReset({ id: u.id, since, fiveHour: u.fiveHour, weekly: u.weekly })
       const next = state.stuck || stops.length || refused.length ? lastGood : undefined
       if (JSON.stringify(next) !== JSON.stringify(state.outRead)) { state.outRead = next; await save() }
@@ -1569,7 +1572,9 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
    * Every account is out: spend a free reset (free-reset.mjs pickReset: the grant ending soonest, on an account it
    * refills) and go there, before the pool. Where most of the agents `up` can't go on for a model's limit, only one that lifts
    * the limits of all the models they use there too. At most two attempts per tick (each runs Claude Code for up to a minute),
-   * and none for RESET_SHOWS_MS after one that was used or may have been, unless the fleet is out again on that account.
+   * and none for RESET_SHOWS_MS after one that was used or may have been, unless something else keeps the fleet from working on that
+   * account (a login that died, a window it didn't clear). A refusal since that names its window doesn't count while the usage still
+   * shows the old numbers: nobody can tell then whether it is about the time before. If it is really out again, that ends after these minutes.
    * Returns the tick's result, or null when no reset was used (the caller goes on to the pool, or says blocked).
    * `state.lastReset` records the latest attempt for the menu.
    */
@@ -1578,7 +1583,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     const labels = new Map((await account.accounts.load()).map((a) => [a.id, a.label]))
     if (state.lastReset?.models || state.lastReset?.outcome === 'unconfirmed') resetTried.set(state.lastReset.id, state.lastReset.at) // also after a restart
     // Not while the usage may still have to show the last one, or they would go one after the other. For one used on this login
-    // decideTick knows that: the agents were refused since, or something else keeps them from working here.
+    // decideTick knows that: something else keeps them from working here.
     const late = lateReset(at)
     if (late && !(late.outcome === 'used' && late.id === from)) return null
     for (let n = 0; n < 2; n++) {

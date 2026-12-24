@@ -10,16 +10,17 @@ import { acct, createWorld, DAY, H, MIN, NOW, OPUS } from './pause-world.mjs'
 
 const FULL = ['five_hour', 'seven_day']
 const resets = (endsIn = 5 * DAY, clears = FULL) => ({ atLimit: true, grants: [{ id: `g${endsIn}`, type: 'full', label: 'full', left: 1, total: 1, usableNow: true, needsLimit: false, endsAt: NOW + endsIn, startsAt: null, clears, why: '' }] })
-/** Every account is out for hours and has a reset, A's ends first; the agents have just stopped on A. `shows`: ms until the usage shows a reset that was used. */
+/** Every account is out for hours and has a reset, A's ends first; the agents have just stopped on A. `shows`: ms until the usage shows a reset that was used (or by account). */
 function world(t, { ids = ['A', 'B'], shows = 0, outcome = () => 'used', accounts = {}, ...o } = {}) {
   const w = createWorld({ agents: ['j1', 'j2', 'j3'], ...o, accounts: Object.fromEntries(ids.map((id, i) => [id, acct({ resets: resets((i + 2) * DAY), ...accounts[id] })])),
     freeReset: async (w, id) => {
       const x = w.accounts[id], is = outcome(id)
       w.spent.push(id)
       if (is !== 'used') return { outcome: is, message: '' }
-      const clears = x.resets.grants[0].clears, full = () => Object.assign(x, { limitAt: 100, ...(clears.includes('five_hour') && { five: 0 }), ...(clears.includes('seven_day') && { week: 0 }) })
+      const clears = x.resets.grants[0].clears, full = () => Object.assign(x, { limitAt: 100, ...(x.lifts && { opusOut: false }), ...(clears.includes('five_hour') && { five: 0 }), ...(clears.includes('seven_day') && { week: 0 }) })
       x.resets = null
-      if (shows) { x.limitAt = Infinity; w.after(shows, full) } else full()
+      const late = shows[id] ?? (Number(shows) || 0)
+      if (late) { x.limitAt = Infinity; w.after(late, full) } else full()
       return { outcome: 'used', message: '' }
     } })
   w.spent = []
@@ -98,15 +99,49 @@ test('nor does an old reading move them: not to an account that is reset by itse
   assert.ok(works(w))
 })
 
-test('a refusal since the reset counts: the next one is spent, once', async (t) => {
-  const w = world(t, { ids: ['A', 'B', 'C'], shows: 6 * MIN })
+/** 20 s into the next minute agent j1 asks for something, and account A refuses it: `limitAt` 100. */
+const refusedSoon = (w) => w.after(20e3, () => { w.accounts.A.limitAt = 100; w.request(w.agents[0]); assert.ok(w.agents[0].limitStopAt) })
+
+test('really out again while the usage is old: a refusal that names its window counts only after those minutes, then the next one is spent, once', async (t) => {
+  const w = world(t, { ids: ['A', 'B', 'C'], shows: { A: 5 * H } })
   await w.run(2 * MIN)
   assert.deepEqual(w.spent, ['A'])
-  Object.assign(w.accounts.A, { limitAt: 100 }) // out again
-  w.request(w.agents[0])
-  assert.ok(w.agents[0].limitStopAt)
-  await w.run(8 * MIN)
+  refusedSoon(w)
+  await w.run(RESET_SHOWS_MS - 3 * MIN)
+  assert.deepEqual([w.spent, moves(w)], [['A'], []])
+  await w.run(4 * MIN)
   assert.deepEqual([w.spent, moves(w)], [['A', 'B'], ['B']])
+  await w.run(H)
+  assert.deepEqual([w.spent, moves(w)], [['A', 'B'], ['B']])
+})
+
+for (const restart of [false, true]) test(`a refusal while the usage is old is over once that shows the reset${restart ? ', also when the server restarts meanwhile' : ''}`, async (t) => {
+  const w = world(t, { ids: ['A', 'B', 'C'], shows: 6 * MIN })
+  await w.run(2 * MIN)
+  refusedSoon(w)
+  await w.run(2 * MIN)
+  if (restart) w.start()
+  await w.run(H)
+  assert.deepEqual([w.spent, moves(w)], [['A'], []])
+  assert.ok(works(w))
+})
+
+for (const shows of [0, 6 * MIN]) test(`a model's limit from before the reset ends with it, the week at 97 %, ${shows ? 'the usage late' : 'the usage at once'}`, async (t) => {
+  const w = world(t, { shows, stopped: [], models: { j2: 'sonnet', j3: 'sonnet' }, accounts: { A: { five: 20, week: 97, opusOut: true, lifts: true } } })
+  w.request(w.agents[0])
+  assert.equal(w.agents[0].limitText, OPUS)
+  await w.run(2 * MIN)
+  assert.deepEqual(w.spent, [])
+  w.accounts.A.five = 100
+  await w.run(shows + 5 * MIN)
+  assert.deepEqual([w.spent, moves(w)], [['A'], []])
+  assert.ok(works(w), 'also the one that uses Opus')
+})
+
+for (const [five, week] of [[100, 92], [96, 93]]) test(`a low-priority account at ${five}/${week} % (it counts as out from 87 %): its old usage spends no other reset either`, async (t) => {
+  const w = world(t, { shows: 6 * MIN, accounts: { A: { five, week, limitAt: five, lowPriority: true } } })
+  await w.run(H)
+  assert.deepEqual([w.spent, moves(w)], [['A'], []])
 })
 
 for (const clears of [FULL, ['five_hour']]) for (const read of [true, false]) test(`the user tells them to go on while the ${read ? 'reading is old' : 'account can\'t be read'}: what refused them before the reset of ${clears.length > 1 ? 'both windows' : 'the 5-hour window'} is over`, async (t) => {
@@ -119,14 +154,28 @@ for (const clears of [FULL, ['five_hour']]) for (const read of [true, false]) te
   assert.ok(works(w))
 })
 
-test('a refusal of one model since the reset is no more than that', async (t) => {
-  const w = world(t, { shows: 8 * MIN, models: { j2: 'sonnet', j3: 'sonnet' } })
+for (const week of [40, 97]) test(`a refusal of one model since the reset (the week at ${week} % before it) is no more than that, and stands`, async (t) => {
+  const w = world(t, { shows: 8 * MIN, models: { j2: 'sonnet', j3: 'sonnet' }, accounts: { A: { week } } })
   await w.run(2 * MIN)
   for (const a of w.agents) w.message(a) // the user tells them to go on
   w.accounts.A.opusOut = true
-  await w.run(5 * MIN)
+  await w.minute()
   assert.equal(w.agents[0].limitText, OPUS)
+  const told = w.continues('j1').length
+  await w.run(4 * MIN)
+  assert.equal(w.agents[0].limitText, OPUS)
+  assert.equal(w.continues('j1').length, told, 'not told to go on')
   assert.deepEqual([w.spent, moves(w)], [['A'], []])
+})
+
+test('a model that most of them need runs out after the reset, the week at 97 % before it: they move to an account that has it', async (t) => {
+  const w = world(t, { shows: 9 * MIN, accounts: { A: { week: 97 }, B: { resets: null } } })
+  await w.run(2 * MIN)
+  Object.assign(w.accounts.A, { opusOut: true })
+  Object.assign(w.accounts.B, { five: 0 })
+  for (const a of w.agents) w.message(a)
+  await w.run(4 * MIN)
+  assert.deepEqual([w.spent, moves(w)], [['A'], ['B']])
 })
 
 test('a login that dies after the reset is left as always', async (t) => {
