@@ -59,6 +59,8 @@ export const NET_MAX_AGE_MS = 24 * 3600e3
 const KEEP_MS = RESET_MAX_MS + 3 * MAX_AGE_MS
 /** An agent that got a "continue" (from any path) is not told again for this long. */
 export const REPEAT_MS = 30 * 60e3
+/** A job that the network cut off is named this long after its process went, even if nothing shows that the network works again. */
+export const NET_LEFT_MS = 2 * 3600e3
 /** After an account change, wait out Claude's credential cache before any "continue" (autoswitch.mjs). */
 export const SETTLE_MS = NUDGE_AFTER_SWITCH_MS
 export const MAX_TRIES = 3
@@ -118,7 +120,7 @@ export function createLimitResume({ dataDir, agents, canRequest, readingAt = () 
   let state = loadSync()
   let running = null
   const gone = new Map() // agent id -> since when it has no process
-  let reached = false // the last tick had only `online()` to go by, and it said yes
+  let reached = false // `online()` said yes in the last tick, asked for a job without a process
   let netWorked = 0 // when the last tick found that it works, 0 if it didn't
   let saving = Promise.resolve()
 
@@ -216,9 +218,9 @@ export function createLimitResume({ dataDir, agents, canRequest, readingAt = () 
   }
 
   /** Now, if the network works, else 0. `all`: the scan's agents; `far`: on the pool. */
-  async function netWorks(all, far) {
+  async function netWorks(all, far, reachable = () => safe(online, false)) {
     const lost = Math.max(0, ...all.map((a) => a.netStopAt || 0)), heard = Math.max(0, ...all.map((a) => Math.max(a.replyAt || 0, busyAt(a))))
-    return (heard > lost && now() - heard < (far ? FAR_FRESH_MS : NET_FRESH_MS)) || await safe(online, false) ? now() : 0
+    return (heard > lost && now() - heard < (far ? FAR_FRESH_MS : NET_FRESH_MS)) || await reachable() ? now() : 0
   }
 
   async function tickOnce() {
@@ -250,34 +252,38 @@ export function createLimitResume({ dataDir, agents, canRequest, readingAt = () 
       if (heard.length) await save()
     }
     await leave(unnamed({ left: true }))
-    const ended = unnamed({ ended: true }).filter((a) => !waits(a.id)), dead = new Set(ended.map((a) => a.id))
+    const without = unnamed({ ended: true }).filter((a) => !waits(a.id)), dead = new Set(without.map((a) => a.id))
     for (const id of gone.keys()) if (!dead.has(id)) gone.delete(id)
     for (const id of dead) if (!gone.has(id)) gone.set(id, t)
-    const lost = ended.filter((a) => t - gone.get(a.id) >= ANSWER_MS) // else maybe in the middle of a restart
+    const lost = without.filter((a) => t - gone.get(a.id) >= ANSWER_MS) // else maybe in the middle of a restart
     if (!first.length && !lost.length) return []
     // Usage must really be back: auto-switch not blocked, room on the active account, the credential cache past the last change.
     if (shouldPause({ blocked: await safe(blocked, null), now: t })) return []
-    if (!(await safe(canRequest, false))) return []
+    // To be named, one that the network cut off needs no room: with no agent running nobody renews the login, so no reading may work.
+    const ended = await refusals(lost), room = await safe(canRequest, false)
+    if (!room && !ended.some((a) => a.net)) return []
     const change = Number(await safe(changedAt, 0)) || 0
     if (t - change < settleMs) return []
     const readAt = Number(await safe(readingAt, 0)) || 0
     const lately = (id) => (state.net[id] || []).filter((at) => t - at < NET_MAX_MS)
-    const due = (a) => readAt > a.stopAt // a reading taken since it stopped says there is room
-      && !(state.told[a.id] > change && t - state.told[a.id] < repeatMs && !(a.net && a.replyAt > state.told[a.id] && lately(a.id).length < NET_MAX)) // stopped again soon after a "continue": once per outage
+    const free = (a) => !(state.told[a.id] > change && t - state.told[a.id] < repeatMs && !(a.net && a.replyAt > state.told[a.id] && lately(a.id).length < NET_MAX)) // stopped again soon after a "continue": once per outage
       && !(a.resetsAt > t && !a.over)
       && ownerOf(a.id, a.stopAt) === 'pause' // a handoff owns it otherwise: only the hand-back resumes it
-    // Named only when it could go on. After the network cut it off that must work too: a reply since shows it. If none is to come, as
-    // no agent is working or still to be told after such a cut, `online()` has to do, in two ticks in a row.
-    const named = (await refusals(lost)).filter(due), cut = named.some((a) => a.net) && await safe(auto, false)
-    const heard = (a) => all.some((x) => x.replyAt > a.stopAt)
-    if (cut && named.some((a) => a.net && !heard(a)) && !first.some((a) => a.net) && !all.some((a) => a.live && a.bucket === 'building')) reached = Boolean(await safe(online, false))
-    await leave(named.filter((a) => !a.net || (cut && (heard(a) || (before && reached)))))
-    const waiting = first.filter(due)
+    const due = (a) => readAt > a.stopAt && free(a) // a reading taken since it stopped says there is room
+    let answer = null // of `online()`, asked once in a tick
+    const reachable = async () => (answer ??= Boolean(await safe(online, false)))
+    // Named only when it could go on. After the network cut it off that must work: a reply since shows it, or `online()` in two ticks
+    // in a row, as there may be no agent left to reply. After NET_LEFT_MS it is named in any case.
+    const heard = (a) => all.some((x) => x.replyAt > a.stopAt), late = (a) => a.net && t - gone.get(a.id) >= NET_LEFT_MS
+    const named = ended.filter((a) => late(a) || (a.net ? free(a) : room && due(a)))
+    if (named.some((a) => a.net && !late(a) && !heard(a))) reached = await reachable()
+    await leave(named.filter((a) => !a.net || late(a) || heard(a) || (before && reached)))
+    const waiting = room ? first.filter(due) : []
     if (!waiting.length) return []
     let far = false, ask = false // `ask`: nobody can say whether the pool can be reached, so one agent finds out
     if (waiting.some((a) => a.net) && await safe(auto, false)) {
       far = Boolean(await safe(pool, false))
-      netWorked = await netWorks(all, far)
+      netWorked = await netWorks(all, far, reachable)
       ask = far && !netWorked && t - Math.max(...all.map((a) => Math.max(a.netStopAt || 0, state.told[a.id] || 0))) >= PROBE_HOLD_MS
     }
     const reaches = (a) => !a.net || ask || (netWorked > 0 && worked > a.stopAt)

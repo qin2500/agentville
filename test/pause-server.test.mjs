@@ -379,25 +379,32 @@ test('jobs the network cut off are told to continue once the API host answers ag
   assert.deepEqual([w.got, w.probes()], [{ [J1]: [RESUME_TEXT], [J2]: [RESUME_TEXT], [J3]: [] }, []])
 })
 
-test('the network cuts every job off and Claude Code ends them all: the user hears of it once it works again', async (t) => {
-  const w = await world(t), host = process.env.AGENTVILLE_ANTHROPIC_API
-  process.env.AGENTVILLE_ANTHROPIC_API = 'http://127.0.0.1:1' // nothing answers there
-  w.pass(MIN)
-  for (const short of [J1, J2, J3]) w.fails(short, "API Error: Can't reach the API server — check your internet or DNS (ENOTFOUND)")
-  for (let i = 0; i < 6; i++) { w.pass(10 * MIN); if (i === 5) for (const short of [J1, J2, J3]) w.ends(short); await w.tick() }
-  for (let i = 0; i < 12; i++) { w.pass(MIN); await w.tick() }
-  assert.deepEqual(await w.notice(LEFT_TITLE), [], 'still away')
-  process.env.AGENTVILLE_ANTHROPIC_API = host
-  await w.tick()
-  assert.deepEqual(await w.notice(LEFT_TITLE), [], 'it must last a minute')
-  w.pass(MIN)
-  await w.tick()
-  const told = await w.notice(LEFT_TITLE)
-  assert.deepEqual(told.map(([short]) => short).sort(), [J1, J2, J3])
-  assert.ok(told.every(([, message]) => message === 'The network cut it off, and it is no longer running, so it does not go on by itself. Open it and tell it to continue.'))
-  for (let i = 0; i < 8; i++) { w.pass(H); await w.tick() }
-  assert.deepEqual([await w.notice(LEFT_TITLE), w.got], [told, { [J1]: [], [J2]: [], [J3]: [] }], 'once')
-})
+for (const [where, account, auto] of [['on the pool', false, true], ['on an account whose login expires meanwhile', true, true], ['the same with auto-switch off', true, false]]) {
+  test(`the network cuts every job off and Claude Code ends them all: the user hears of it once it works again (${where})`, async (t) => {
+    const w = await world(t, account ? { people: { A: { email: 'a@example.com', five: 20, week: 20 } }, before: (w) => {
+      fs.writeFileSync(w.home.files.settings, JSON.stringify({ ...SETTINGS, env: { KEEP_ME: 'yes', ...PERSONAL_ROUTING_ENV } }))
+      fs.appendFileSync(path.join(w.dataDir, 'account-log.jsonl'), JSON.stringify({ at: w.since + 1, action: 'switch', from: 'pool', to: 'personal', account: UUID.A, auto: true, verified: true, restored: false, restart: { jobs: [], profile: true } }) + '\n')
+    } } : {}), host = process.env.AGENTVILLE_ANTHROPIC_API
+    if (!auto) await w.autoSwitch(false)
+    process.env.AGENTVILLE_ANTHROPIC_API = 'http://127.0.0.1:1' // nothing answers there
+    w.pass(MIN)
+    for (const short of [J1, J2, J3]) w.fails(short, "API Error: Can't reach the API server — check your internet or DNS (ENOTFOUND)")
+    for (let i = 0; i < 6; i++) { w.pass(10 * MIN); if (i === 5) for (const short of [J1, J2, J3]) w.ends(short); await w.tick() }
+    for (let i = 0; i < 12; i++) { w.pass(MIN); await w.tick() }
+    assert.deepEqual(await w.notice(LEFT_TITLE), [], 'still away')
+    process.env.AGENTVILLE_ANTHROPIC_API = host
+    await w.tick()
+    assert.deepEqual(await w.notice(LEFT_TITLE), [], 'it must last a minute')
+    if (account) assert.match(w.server.sampler.reading()?.error || '', /expired/i, 'nobody renews the login')
+    w.pass(MIN)
+    await w.tick()
+    const told = await w.notice(LEFT_TITLE)
+    assert.deepEqual(told.map(([short]) => short).sort(), [J1, J2, J3])
+    assert.ok(told.every(([, message]) => message === 'The network cut it off, and it is no longer running, so it does not go on by itself. Open it and tell it to continue.'))
+    for (let i = 0; i < 8; i++) { w.pass(H); await w.tick() }
+    assert.deepEqual([await w.notice(LEFT_TITLE), w.got], [told, { [J1]: [], [J2]: [], [J3]: [] }], 'once')
+  })
+}
 
 test('on the pool with only the API host away: a notice after an hour, one job asked after two, and its answer starts the others and takes the notice back', async (t) => {
   const w = await world(t)
