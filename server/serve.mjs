@@ -1023,17 +1023,26 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
     fs.createReadStream(file).pipe(res)
   }
 
-  /** GET /artifact-view/<id>/<path>: a local copy of a published artifact, sandboxed to an opaque origin. */
+  /**
+   * GET /artifact-view/<id>/<path>: a local copy of a published artifact, sandboxed to an opaque origin.
+   * With `~<key>/` before the path (artifacts.frameUrl) that page may ask for its own files too.
+   */
   async function serveArtifact(req, res, url) {
-    if (!isLocalRequest(req)) return send(res, 403, { error: 'Local requests only' })
-    const m = /^\/artifact-view\/([^/]+)\/(.+)$/.exec(url.pathname)
+    const m = /^\/artifact-view\/([^/]+)\/(?:~([0-9a-f]{64})\/)?(.+)$/.exec(url.pathname)
+    const { host, origin } = req.headers
+    const keyed = !!m?.[2] && artifacts.keyFits(m[1], m[2])
+    // The key stands in for where the request comes from, and only for a page without an origin. Host and port still count.
+    const asks = keyed && (origin === undefined || origin === 'null') ? { method: req.method, socket: req.socket, headers: { host } } : req
+    if ((m?.[2] && !keyed) || !isLocalRequest(asks)) return send(res, 403, { error: 'Local requests only' })
     let rel = null
-    try { rel = m && decodeURIComponent(m[2]) } catch { /* bad escape */ }
+    try { rel = m && decodeURIComponent(m[3]) } catch { /* bad escape */ }
     const file = m && rel ? artifacts.resolveFile(m[1], rel) : null
     if (!file) return send(res, 404, { error: 'Not found' })
     res.writeHead(200, {
       'content-type': ARTIFACT_TYPES[path.extname(file).toLowerCase()] || 'application/octet-stream',
       'cache-control': 'no-store',
+      'referrer-policy': 'no-referrer', // the address has the key: other sites the page loads or opens never see it
+      ...(keyed ? { 'access-control-allow-origin': 'null' } : {}),
       'content-security-policy': 'sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox allow-forms allow-modals allow-downloads',
     })
     if (req.method === 'HEAD') return res.end()
@@ -1651,7 +1660,7 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
           artifactsScanAt = Date.now()
           await artifacts.scan().catch(logSafely)
         }
-        return send(res, 200, { artifacts: artifacts.list().map((a) => ({ ...a, viewUrl: a.viewable ? `/artifact-view/${a.id}/index.html` : null })) })
+        return send(res, 200, { artifacts: artifacts.list().map((a) => ({ ...a, viewUrl: a.viewable ? `/artifact-view/${a.id}/index.html` : null, frameUrl: a.viewable ? artifacts.frameUrl(a.id) : null })) })
       }
       if (url.pathname === '/api/spend' && req.method === 'GET') {
         const minutes = [60, 300, 1440, 10080].find((m) => String(m) === url.searchParams.get('minutes')) || 60
