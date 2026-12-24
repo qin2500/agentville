@@ -6,7 +6,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { AWAY, HALFWAY, PENDING, SESSION, SLEPT } from './pause-world.mjs'
+import { AWAY, HALFWAY, SESSION, SLEPT } from './pause-world.mjs'
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'agentville-cut-off-facts-'))
 const claude = path.join(root, 'claude'), proj = path.join(claude, 'projects', '-work-app')
@@ -40,7 +40,7 @@ async function stopAt(records, { detail, state = 'blocked', tempo = 'blocked', u
 const cut = (text) => [reply(CUT - 1000, 'I will', null), failed(CUT, text)]
 
 for (const text of [...AWAY, ...HALFWAY, SLEPT]) {
-  test(`"${text.slice(11, 44)}…": when, until the conversation goes on`, { todo: PENDING }, async () => {
+  test(`"${text.slice(11, 44)}…": when, until the conversation goes on`, async () => {
     const detail = text, later = NOW - 60_000 // a restart writes the scheduler's record again, with the old words
     assert.equal(await stopAt(cut(text), { detail }), CUT)
     assert.equal(await stopAt(cut(text), { detail, updatedAt: later }), CUT, 'the time of the error, not of the restart')
@@ -50,14 +50,14 @@ for (const text of [...AWAY, ...HALFWAY, SLEPT]) {
   })
 }
 
-test('not while a turn runs, and not for a job the user stopped', { todo: PENDING }, async () => {
+test('not while a turn runs, and not for a job the user stopped', async () => {
   const detail = HALFWAY[0], records = cut(detail)
   assert.equal(await stopAt(records, { detail, state: 'working', tempo: 'active', updatedAt: CUT + 60_000, status: 'busy' }), 0, 'a retry')
   assert.equal(await stopAt([...records, user(CUT + 60_000, '[Request interrupted by user]')], { detail }), 0, 'Esc')
   for (const state of ['stopped', 'done']) assert.equal(await stopAt(records, { detail, state, tempo: 'idle' }), 0, state)
 })
 
-test('only the harness says so: not another error, not a limit, not an agent or a user who quotes one', { todo: PENDING }, async () => {
+test('only the harness says so: not another error, not a limit, not an agent or a user who quotes one', async () => {
   for (const text of ['API Error: 500 Internal server error', 'API Error: 401 Invalid authentication credentials', 'API Error: 503 Gateway upstream account authentication failed. A pool administrator must reconnect the account.', SESSION]) {
     assert.equal(await stopAt([failed(CUT, text)], { detail: text }), 0, text)
   }

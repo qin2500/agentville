@@ -4,12 +4,12 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { STAGGER_MS } from '../server/limit-resume.mjs'
 import { RESUME_TEXT } from '../server/usage-pause.mjs'
-import { acct, AWAY, createWorld, HALFWAY, PENDING, SLEPT, MIN, H } from './pause-world.mjs'
+import { acct, AWAY, createWorld, HALFWAY, SLEPT, MIN, H } from './pause-world.mjs'
 
 const JOBS = ['j1', 'j2', 'j3', 'j4']
 const ROOM = { A: acct({ five: 10, week: 20 }), B: acct({ week: 100 }) } // A has plenty, B is out for days
 /** Four jobs at work, each at its own second of the minute, on an account with room; the pool works too. */
-const scene = (name, { todo, ...options }, body) => test(name, { todo }, async (t) => {
+const scene = (name, options, body) => test(name, async (t) => {
   t.mock.method(console, 'warn', () => {})
   const w = createWorld({ agents: JOBS, accounts: ROOM, pool: 'up', stopped: [], burn: 0.02, jitter: (a) => JOBS.indexOf(a.name) * 10_000 + 5000, ...options })
   try {
@@ -46,7 +46,7 @@ const quiet = async (w) => {
 }
 
 for (const text of AWAY) {
-  scene(`the network is away ("${text.slice(11, 33)}…"): when it is back each job is told once to go on`, { todo: PENDING }, async (w) => {
+  scene(`the network is away ("${text.slice(11, 33)}…"): when it is back each job is told once to go on`, {}, async (w) => {
     w.cutOffText = text
     const at = await away(w, 40 * MIN)
     assert.deepEqual([cutOff(w), w.switches], [4, []])
@@ -57,7 +57,7 @@ for (const text of AWAY) {
 }
 
 for (const text of HALFWAY) {
-  scene(`one answer stops halfway ("${text.slice(11, 33)}…") while the others go on: that job is told once to go on`, { todo: PENDING }, async (w) => {
+  scene(`one answer stops halfway ("${text.slice(11, 33)}…") while the others go on: that job is told once to go on`, {}, async (w) => {
     w.cutOff(w.agents[1], text)
     await until(w, 10 * MIN, () => working(w) === 4, 'the job at work again')
     await quiet(w)
@@ -65,13 +65,13 @@ for (const text of HALFWAY) {
   })
 }
 
-scene('every answer stops halfway at once: each job is told once, not all at the same time', { todo: PENDING }, async (w) => {
+scene('every answer stops halfway at once: each job is told once, not all at the same time', {}, async (w) => {
   for (const [i, a] of w.agents.entries()) w.cutOff(a, HALFWAY[i])
   await back(w, w.t)
   await quiet(w)
 })
 
-scene('the computer slept, and the network comes back some minutes after it: each job is told once, not before', { todo: PENDING }, async (w) => {
+scene('the computer slept, and the network comes back some minutes after it: each job is told once, not before', {}, async (w) => {
   await w.pass(3 * H) // no tick, no request
   for (const a of w.agents) w.cutOff(a, SLEPT)
   const at = await away(w, 3 * MIN)
@@ -80,14 +80,14 @@ scene('the computer slept, and the network comes back some minutes after it: eac
   assert.deepEqual(w.switches, [])
 })
 
-scene('the network is away for a night and the login\'s token expires in it: each job is told once, on the same account', { todo: PENDING, accounts: { A: acct({ five: 10, week: 20, tokenIn: H }), B: acct({ week: 100 }) } }, async (w) => {
+scene('the network is away for a night and the login\'s token expires in it: each job is told once, on the same account', { accounts: { A: acct({ five: 10, week: 20, tokenIn: H }), B: acct({ week: 100 }) } }, async (w) => {
   const at = await away(w, 11 * H)
   await back(w, at)
   await quiet(w)
   assert.deepEqual([w.switches, w.active], [[], 'A'])
 })
 
-scene('the same with no pool, and one job had finished: nobody is asked before the network is back, and the finished one never', { todo: PENDING, pool: 'none', accounts: { A: acct({ five: 10, week: 20, tokenIn: H }), B: acct({ week: 100 }) } }, async (w) => {
+scene('the same with no pool, and one job had finished: nobody is asked before the network is back, and the finished one never', { pool: 'none', accounts: { A: acct({ five: 10, week: 20, tokenIn: H }), B: acct({ week: 100 }) } }, async (w) => {
   const [finished, ...cut] = w.agents
   finished.bucket = 'stalled'
   const at = await away(w, 11 * H)
@@ -96,13 +96,13 @@ scene('the same with no pool, and one job had finished: nobody is asked before t
   assert.deepEqual([cut.filter((a) => a.netStopAt).length, w.switches, w.active], [0, [], 'A'])
 })
 
-scene('back, but Anthropic doesn\'t say how much is used (a 403): one job is asked, and its answer starts the others, each told once', { todo: PENDING, accounts: { A: acct({ five: 10, week: 20, brokenIn: H }), B: acct({ week: 100 }) } }, async (w) => {
+scene('back, but Anthropic doesn\'t say how much is used (a 403): one job is asked, and its answer starts the others, each told once', { accounts: { A: acct({ five: 10, week: 20, brokenIn: H }), B: acct({ week: 100 }) } }, async (w) => {
   await back(w, await away(w, 2 * H))
   await quiet(w)
   assert.deepEqual([w.switches, w.active], [[], 'A'])
 })
 
-scene('the network goes away three times in two hours: each job is told once each time', { todo: PENDING }, async (w) => {
+scene('the network goes away three times in two hours: each job is told once each time', {}, async (w) => {
   for (let i = 0; i < 3; i++) {
     await back(w, await away(w, 10 * MIN))
     await w.run(30 * MIN)
@@ -110,7 +110,7 @@ scene('the network goes away three times in two hours: each job is told once eac
   assert.deepEqual([told(w), w.switches], [[3, 3, 3, 3], []])
 })
 
-scene('the network is back for a minute only: no job hears anything after that until it is back for good', { todo: PENDING }, async (w) => {
+scene('the network is back for a minute only: no job hears anything after that until it is back for good', {}, async (w) => {
   await away(w, 20 * MIN)
   await w.minute()
   await back(w, await away(w, 30 * MIN))
@@ -119,7 +119,7 @@ scene('the network is back for a minute only: no job hears anything after that u
   assert.deepEqual(w.switches, [])
 })
 
-scene('one job still can\'t get through while the others can: told at most 3 times in 5 hours, the user hears of it once', { todo: PENDING }, async (w) => {
+scene('one job still can\'t get through while the others can: told at most 3 times in 5 hours, the user hears of it once', {}, async (w) => {
   w.agents[1].offline = true
   await w.run(6 * H)
   assert.ok(w.continues('j2').length, 'told to go on')
@@ -128,7 +128,7 @@ scene('one job still can\'t get through while the others can: told at most 3 tim
   assert.deepEqual(w.notices.filter((n) => n.type === 'limit').map((n) => n.id), ['claude-code:j2'])
 })
 
-scene('only the job that was cut off is told: not one that had finished, nor one the user stopped after it was cut off', { todo: PENDING }, async (w) => {
+scene('only the job that was cut off is told: not one that had finished, nor one the user stopped after it was cut off', {}, async (w) => {
   const [, finished, interrupted, stopped] = w.agents
   finished.bucket = 'stalled' // its turn is over
   await w.minute()
@@ -143,7 +143,7 @@ scene('only the job that was cut off is told: not one that had finished, nor one
   assert.deepEqual(told(w, at), [1, 0, 0, 0])
 })
 
-scene('a job that goes on by itself is not told to', { todo: PENDING }, async (w) => {
+scene('a job that goes on by itself is not told to', {}, async (w) => {
   const at = await away(w, 30 * MIN)
   w.request(w.agents[0]) // its own retry
   await until(w, 10 * MIN, () => working(w) === 4, 'every job at work again')
@@ -151,7 +151,7 @@ scene('a job that goes on by itself is not told to', { todo: PENDING }, async (w
   assert.deepEqual(told(w, at), [0, 1, 1, 1])
 })
 
-scene('told something after its answer stopped halfway, or done with a later turn: nothing for either', { todo: PENDING, answer: (a) => (a.name === 'j1' ? 8 * MIN : 1000) }, async (w) => {
+scene('told something after its answer stopped halfway, or done with a later turn: nothing for either', { answer: (a) => (a.name === 'j1' ? 8 * MIN : 1000) }, async (w) => {
   const [slow, finished, waits] = w.agents
   for (const a of [slow, finished, waits]) w.cutOff(a, HALFWAY[0])
   w.message(slow) // the user's: its answer takes 8 minutes
@@ -164,27 +164,27 @@ scene('told something after its answer stopped halfway, or done with a later tur
   assert.deepEqual(told(w), [0, 0, 1, 0])
 })
 
-scene('Agentville restarts while the network is away: each job is told once when it is back', { todo: PENDING }, async (w) => {
+scene('Agentville restarts while the network is away: each job is told once when it is back', {}, async (w) => {
   await away(w, 20 * MIN)
   w.start()
   await back(w, await away(w, 20 * MIN))
   await quiet(w)
 })
 
-scene('on the pool: each job is told once there, and the fleet stays', { todo: PENDING, active: 'pool', accounts: { A: acct({ week: 100 }), B: acct({ week: 100 }) } }, async (w) => {
+scene('on the pool: each job is told once there, and the fleet stays', { active: 'pool', accounts: { A: acct({ week: 100 }), B: acct({ week: 100 }) } }, async (w) => {
   const at = await away(w, 40 * MIN)
   await back(w, at)
   await quiet(w)
   assert.deepEqual([w.switches, w.active, w.poolOut()], [[], 'pool', false])
 })
 
-scene('auto-switch off: each job is told once all the same', { todo: PENDING, auto: false }, async (w) => {
+scene('auto-switch off: each job is told once all the same', { auto: false }, async (w) => {
   await back(w, await away(w, 40 * MIN))
   await quiet(w)
   assert.deepEqual(w.switches, [])
 })
 
-scene('the account has run out when the network is back, and no other has room: nobody hears anything before its reset, then each job once', { todo: PENDING, pool: 'none', accounts: { A: acct({ five: 10, fiveIn: 3 * H, week: 20 }), B: acct({ week: 100 }) } }, async (w) => {
+scene('the account has run out when the network is back, and no other has room: nobody hears anything before its reset, then each job once', { pool: 'none', accounts: { A: acct({ five: 10, fiveIn: 3 * H, week: 20 }), B: acct({ week: 100 }) } }, async (w) => {
   w.accounts.A.five = 100 // used elsewhere
   const at = await away(w, 40 * MIN)
   assert.equal(cutOff(w), 4)
@@ -195,7 +195,7 @@ scene('the account has run out when the network is back, and no other has room: 
   assert.equal(w.sent.length, 4)
 })
 
-scene('the account has run out when the network is back, and another one has room: the fleet moves there and each job is told once', { todo: PENDING, accounts: { A: acct({ five: 10, week: 20 }), B: acct({ fiveIn: 30 * MIN }) } }, async (w) => {
+scene('the account has run out when the network is back, and another one has room: the fleet moves there and each job is told once', { accounts: { A: acct({ five: 10, week: 20 }), B: acct({ fiveIn: 30 * MIN }) } }, async (w) => {
   w.accounts.A.five = 100
   await back(w, await away(w, 40 * MIN))
   await quiet(w)

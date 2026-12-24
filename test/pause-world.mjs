@@ -10,7 +10,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { createAccount } from '../server/account.mjs'
 import { createSampler, limitModel, roomNow } from '../server/autoswitch.mjs'
-import * as claudeCode from '../server/claude-code.mjs'
+import { netError } from '../server/claude-code.mjs'
 import { createUsagePause, RESUME_TEXT } from '../server/usage-pause.mjs'
 import { createLimitResume } from '../server/limit-resume.mjs'
 
@@ -24,8 +24,6 @@ export const AWAY = ["API Error: Can't reach the API server — check your inter
 export const HALFWAY = ['API Error: Connection lost mid-response. The response above may be incomplete.', 'API Error: The response stopped arriving. The response above may be incomplete.',
   'API Error: upstream connection lost', 'API Error: stream stall timeout']
 export const SLEPT = 'API Error: Your computer went to sleep mid-response. The response above may be incomplete.'
-/** Why some scenes are still marked todo: false once the server is told that the network cut a job off (all of it comes in one change). */
-export const PENDING = claudeCode.netError ? false : 'not built yet: going on after the network was away, a switch missing in the log, a pool that is tried again after 45 min'
 const MODEL_TEXT = { opus: OPUS, sonnet: SONNET }
 const TOKEN_MS = 8 * H
 const CRED_CACHE_MS = 30e3 // a running Claude Code sends requests on the login it has read for this long
@@ -89,6 +87,8 @@ export function createWorld({ accounts, active = 'A', pool = 'none', poolBackIn 
     moves: [],
     /** When the last new login was in place (S), and when the pool last refused a job: for its quota, and because it can't sign in. */
     changedAt: change.at, poolStopAt: 0, poolAdminAt: 0,
+    /** Every answer a job got there: { id, at, is }, `is` a 'reply', 'quota' (used up) or 'admin' (it can't sign in). */
+    poolAnswers: [],
   }
   const onPool = () => Boolean(JSON.parse(fs.readFileSync(settingsFile, 'utf8')).env?.ANTHROPIC_AUTH_TOKEN)
   const stash = () => { if (!fs.existsSync(stashFile)) fs.writeFileSync(stashFile, JSON.stringify({ envOrder: Object.keys(POOL_ENV), env: POOL_ENV, jobs: {} })) }
@@ -187,21 +187,23 @@ export function createWorld({ accounts, active = 'A', pool = 'none', poolBackIn 
   }
   /** When agent `a`'s refusal was reset, if that starts its count of tries again: on the pool only the first one since its reply does. */
   const resetClears = (a) => (a.poolDownAt || !(a.refusedReset <= t) || (a.refusedOn === 'pool' && a.refusals.filter((x) => x > Math.max(a.liveSince, w.changedAt)).length > 1) ? 0 : a.refusedReset || 0)
+  const answered = (a, is) => w.poolAnswers.push({ id: a.id, at: t, is })
   /** A request by agent `a` is refused by login `on` now, as Claude Code writes it down: `{ text, reset }`, or `{ auth }` (the login). */
   const refuse = (a, on, { text: said, model = limitModel(said || ''), reset = null, auth = false }) => {
     a.clearedAt = Math.max(a.clearedAt, resetClears(a))
-    if (on === 'pool') w.poolStopAt = t
+    if (on === 'pool') { w.poolStopAt = t; answered(a, 'quota') }
     Object.assign(a, { bucket: 'stalled', turnEnds: t, recordAt: t, ...NO_STOP }, auth ? { authStopAt: t } : { limitStopAt: t, limitText: says(said) })
     if (!auth) Object.assign(a, { refusals: [...a.refusals, t].slice(-KEEP_REFUSALS), refusedModel: model, refusedReset: reset, refusedOn: on })
     return false
   }
   /** A request that ends in an API error: the server sees it when claude-code.mjs takes the text for one of the network. */
-  const cutOff = (text) => ({ failedAt: t, netStopAt: claudeCode.netError?.(text) ? t : 0 })
+  const cutOff = (text) => ({ failedAt: t, netStopAt: netError(text) ? t : 0 })
   /** Agent `a`'s request on login `on` ends now, using `used` % of the 5-hour window, or `cut` off with that text. -> whether it went through. */
   const finish = (a, on, used, cut = '') => {
     a.lastActivityAt = t
     const no = w.offline || a.offline ? { error: cut || w.cutOffText } : refusal(a, on, used) || (cut ? { error: cut, some: /response above/.test(cut) } : null)
-    if (no?.admin) w.poolAdminAt = t
+    if (no?.admin) { w.poolAdminAt = t; answered(a, 'admin') }
+    if (on === 'pool' && (!no || no.some)) answered(a, 'reply')
     if (no?.some) Object.assign(a, REPLIED, { replyAt: t - 500, replyModel: a.model, clearedAt: t - 500 }) // what came of the answer is a reply
     if (no?.error || no?.retryIn || no?.admin) {
       Object.assign(a, { bucket: 'stalled', turnEnds: t, recordAt: t, ...NO_STOP }, no.error ? cutOff(no.error) : no.admin ? { poolDownAt: t } : { tempStop: { at: t, retryAt: t + no.retryIn } })
@@ -337,7 +339,7 @@ export function createWorld({ accounts, active = 'A', pool = 'none', poolBackIn 
     })
     const account = w.account = { ...real,
       async switchTo(body, agents_, meta) {
-        switching = { from: w.active, to: body.to, at: t, why: meta?.why?.reason, model: meta?.why?.model, poolOut: w.poolOut(), poolStopAt: w.poolStopAt, poolAdminAt: w.poolAdminAt, offline: w.offline, unread: w.active !== 'pool' && Boolean(reading(w.active, true).error), usage: Object.fromEntries(Object.keys(w.accounts).map((id) => [id, w.windows(id)])),
+        switching = { from: w.active, to: body.to, at: t, why: meta?.why?.reason, model: meta?.why?.model, poolOut: w.poolOut(), poolStopAt: w.poolStopAt, poolAdminAt: w.poolAdminAt, short: w.shortOfModel(), offline: w.offline, unread: w.active !== 'pool' && Boolean(reading(w.active, true).error), usage: Object.fromEntries(Object.keys(w.accounts).map((id) => [id, w.windows(id)])),
           modelOut: Object.fromEntries(Object.keys(w.accounts).map((id) => [id, Object.keys(MODEL_TEXT).filter((m) => w.modelReset(id, m))])) }
         try { return await real.switchTo(body, agents_, meta) } finally { switching = null }
       } }
@@ -348,7 +350,7 @@ export function createWorld({ accounts, active = 'A', pool = 'none', poolBackIn 
     const now = () => t
     const deliver = ask(async (id, body, by) => {
       const a = w.agents.find((x) => x.id === id), m = { id, text: body, by, at: t, ok: !a.unreachable, stopAt: a.limitStopAt || a.poolDownAt || a.failedAt, cutOff: a.failedAt > 0, offline: w.offline, replyAt: a.replyAt, on: loginOf(a) }
-      if (body === RESUME_TEXT) Object.assign(m, { tries: w.tries(a), early: !a.poolDownAt && a.refusedReset > t && a.refusedOn === loginOf(a) && a.refusals.at(-1) > w.changedAt && !answered(a) })
+      if (body === RESUME_TEXT) Object.assign(m, { tries: w.tries(a), early: !a.poolDownAt && a.refusedReset > t && a.refusedOn === loginOf(a) && a.refusals.at(-1) > w.changedAt && !lifted(a) })
       if (m.early) Object.assign(m, { unknowable: lostTrack(a), oneTry: maybeLate(a) })
       w.sent.push(m)
       if (m.ok && !a.deaf) w.message(a, body !== RESUME_TEXT) // `deaf`: in a long tool step, it reads its messages after that
@@ -369,7 +371,7 @@ export function createWorld({ accounts, active = 'A', pool = 'none', poolBackIn 
       probe: async (id) => { const [may] = await gate([id]); return may ? go('probe')(may) : false } })
     const canRequest = async () => roomNow({ profile: await account.profile(), reading: w.sampler.reading(), changedAt: await account.lastChangeAt() })
     const blocked = async () => (await w.sampler.info()).blocked
-    w.pause = createUsagePause({ dataDir, agents: agentsNow, blocked, canRequest, now, sleep, toldAt: (id) => w.lr.info().told[id] || 0,
+    w.pause = createUsagePause({ dataDir, agents: agentsNow, blocked, canRequest, now, sleep, toldAt: (id) => w.lr.info().told[id] || 0, early: (a) => w.sampler.early(a),
       deliverTo: (id, body) => (body === RESUME_TEXT ? go('resume')(id) : deliver(id, body, 'pause')) })
     w.lr = createLimitResume({ dataDir, agents: agentsNow, blocked, canRequest, now, sleep, readingAt: () => w.sampler.reading()?.at || 0, changedAt: () => account.lastChangeAt(), online: ask(() => !w.offline),
       holding: () => w.pause.holding() || account.isBusy(), over: (a, told) => w.sampler.over(a, told), early: (a) => w.sampler.early(a), onLimit: (id, info) => { if (alive()) w.notices.push({ type: 'limit', id, ...info, at: t }) },
@@ -394,6 +396,8 @@ export function createWorld({ accounts, active = 'A', pool = 'none', poolBackIn 
 
   // ---- what the scenes ask ----
   /** The sampler says that the pool is out. */
+  /** More than half of the jobs are stopped on the limit of their model, on the login in use. */
+  w.shortOfModel = () => w.agents.filter((a) => a.limitStopAt && a.refusedModel && a.refusedOn === w.active).length * 2 > w.agents.length
   w.poolOut = () => { const r = w.sampler.reading(); return Boolean(r?.pool && r.out) }
   w.state = () => w.pause.info().state
   /** The login the account log names, as `active`. */
@@ -424,7 +428,7 @@ export function createWorld({ accounts, active = 'A', pool = 'none', poolBackIn 
   const maybeLate = (a) => Boolean(a.refusedModel) && w.moves.at(-1) !== w.changedAt && a.refusals.at(-1) - w.changedAt <= 10 * MIN && a.replyAt <= w.changedAt
     && a.refusals.filter((x) => x > w.changedAt).length === 1 && !w.sent.some((m) => m.id === a.id && m.text === RESUME_TEXT && m.at > w.changedAt)
   /** Another job got a reply on the login that refused agent `a` since then (from that model, when only one is out): its limit is over. */
-  const answered = (a) => w.agents.some((x) => loginOf(x) === a.refusedOn && x.replyAt > a.refusals.at(-1) && (!a.refusedModel || x.replyModel === a.refusedModel))
+  const lifted = (a) => w.agents.some((x) => loginOf(x) === a.refusedOn && x.replyAt > a.refusals.at(-1) && (!a.refusedModel || x.replyModel === a.refusedModel))
   /** How many "continue" agent `a` got in the last 5 hours without a reply, a switch or its refusal's reset since (the message limit). */
   w.tries = (a) => {
     const cleared = Math.max(a.clearedAt, w.changedAt, resetClears(a))

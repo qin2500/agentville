@@ -5,13 +5,13 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { POOL_DOWN_NOTICE } from '../server/autoswitch.mjs'
 import { RESUME_TEXT } from '../server/usage-pause.mjs'
-import { acct, createWorld, NOW, PENDING, MIN, H } from './pause-world.mjs'
+import { acct, createWorld, NOW, MIN, H } from './pause-world.mjs'
 
 const JOBS = ['j1', 'j2', 'j3', 'j4']
 const OUT = { A: acct({ week: 100 }), B: acct({ week: 100 }) } // out for days
 const LITTLE = { A: acct({ week: 100 }), B: acct({ five: 80, fiveIn: 3 * H }) } // B has 20 % left: too little to leave a pool that works
 /** Four jobs at work on a pool that works, each at its own second of the minute. */
-const scene = (name, { todo, ...options }, body) => test(name, { todo }, async (t) => {
+const scene = (name, options, body) => test(name, async (t) => {
   t.mock.method(console, 'warn', () => {})
   const w = createWorld({ agents: JOBS, active: 'pool', pool: 'up', stopped: [], burn: 0.1, jitter: (a) => JOBS.indexOf(a.name) * 10_000 + 5000, ...options })
   try {
@@ -93,7 +93,7 @@ scene('every job is refused: the fleet leaves for an account with little room an
   assert.deepEqual([w.tooMany(), w.tooEarly()], [[], []])
 })
 
-scene('the pool works again after 20 min, and by then no account has room: the fleet is back there an hour after it was refused', { accounts: { A: acct({ week: 100 }), B: acct({ five: 87, fiveIn: 4 * H }) }, todo: PENDING }, async (w) => {
+scene('the pool works again after 20 min, and by then no account has room: the fleet is back there an hour after it was refused', { accounts: { A: acct({ week: 100 }), B: acct({ five: 87, fiveIn: 4 * H }) } }, async (w) => {
   await refuseAll(w)
   const at = w.poolAdminAt
   await until(w, 10 * MIN, () => w.active === 'B', 'off the pool')

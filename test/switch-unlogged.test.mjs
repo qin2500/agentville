@@ -3,11 +3,11 @@
 // wrong one: putting the old login back or adding the line are both fine. See pause-world.mjs.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { acct, createWorld, PENDING, MIN, H, WEEKLY } from './pause-world.mjs'
+import { acct, createWorld, MIN, H, WEEKLY } from './pause-world.mjs'
 
 const JOBS = ['j1', 'j2', 'j3', 'j4']
 const OUT = acct({ week: 100 }), ROOM = acct({ five: 0, week: 40 })
-const scene = (name, { todo, ...options }, body) => test(name, { todo }, async (t) => {
+const scene = (name, options, body) => test(name, async (t) => {
   t.mock.method(console, 'warn', () => {})
   const w = createWorld({ agents: JOBS, burn: 0.02, jitter: (a) => JOBS.indexOf(a.name) * 10_000 + 5000, ...options })
   try { await body(w) } finally { w.done() }
@@ -30,7 +30,7 @@ const settled = (w) => {
 
 const OFF_POOL = { accounts: { A: OUT, B: ROOM }, active: 'pool', pool: 'up', stopped: [] }
 
-scene('off the pool: after the restart settings and log agree, and every job runs there, restarted once', { todo: PENDING, ...OFF_POOL }, async (w) => {
+scene('off the pool: after the restart settings and log agree, and every job runs there, restarted once', { ...OFF_POOL }, async (w) => {
   await dieInSwitch(w, 'B')
   await w.run(5 * MIN)
   w.start()
@@ -42,14 +42,14 @@ scene('off the pool: after the restart settings and log agree, and every job run
   assert.equal(w.restarts.length, n)
 })
 
-scene('off the pool, two jobs in a long turn: they too move, each at its end', { todo: PENDING, ...OFF_POOL, turn: (a) => (['j1', 'j2'].includes(a.name) ? 40 * MIN : 0) }, async (w) => {
+scene('off the pool, two jobs in a long turn: they too move, each at its end', { ...OFF_POOL, turn: (a) => (['j1', 'j2'].includes(a.name) ? 40 * MIN : 0) }, async (w) => {
   await dieInSwitch(w, 'B')
   w.start()
   await w.run(90 * MIN)
   settled(w)
 })
 
-scene('off the pool, and the user restarts a job before Agentville runs again: that one is not restarted a second time', { todo: PENDING, ...OFF_POOL }, async (w) => {
+scene('off the pool, and the user restarts a job before Agentville runs again: that one is not restarted a second time', { ...OFF_POOL }, async (w) => {
   await dieInSwitch(w, 'B')
   await w.run(5 * MIN)
   Object.assign(w.agents[0], { liveSince: w.t, env: 'personal' })
@@ -60,7 +60,7 @@ scene('off the pool, and the user restarts a job before Agentville runs again: t
   if (w.active === 'B') assert.deepEqual(w.restarts.map((r) => r.name).sort(), ['j2', 'j3', 'j4'])
 })
 
-scene('to the pool: after the restart settings and log agree, and every job runs there, restarted once', { todo: PENDING, accounts: { A: OUT, B: OUT }, pool: 'up', text: WEEKLY }, async (w) => {
+scene('to the pool: after the restart settings and log agree, and every job runs there, restarted once', { accounts: { A: OUT, B: OUT }, pool: 'up', text: WEEKLY }, async (w) => {
   await dieInSwitch(w, 'pool')
   await w.run(5 * MIN)
   w.start()
@@ -72,7 +72,7 @@ scene('to the pool: after the restart settings and log agree, and every job runs
   assert.ok(JOBS.every((name) => w.continues(name).length === 1), 'nor later')
 })
 
-scene('to the pool while the jobs still work: the same', { todo: PENDING, accounts: { A: acct({ five: 99.5, limitAt: 110, week: 20 }), B: OUT }, pool: 'up', stopped: [] }, async (w) => {
+scene('to the pool while the jobs still work: the same', { accounts: { A: acct({ five: 99.5, limitAt: 110, week: 20 }), B: OUT }, pool: 'up', stopped: [] }, async (w) => {
   await dieInSwitch(w, 'pool')
   w.start()
   await w.run(20 * MIN)
@@ -80,7 +80,7 @@ scene('to the pool while the jobs still work: the same', { todo: PENDING, accoun
 })
 
 for (const [what, at] of [['everything but the line', 'log'], ['only the stored login', 'login']]) {
-  scene(`from one account to another, ${what} written: after the restart the log names the new one, and no job is restarted for it`, { todo: PENDING, accounts: { A: OUT, B: ROOM }, text: WEEKLY }, async (w) => {
+  scene(`from one account to another, ${what} written: after the restart the log names the new one, and no job is restarted for it`, { accounts: { A: OUT, B: ROOM }, text: WEEKLY }, async (w) => {
     await dieInSwitch(w, 'B', at)
     await w.run(5 * MIN)
     w.start()
