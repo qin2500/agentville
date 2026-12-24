@@ -54,8 +54,8 @@ test('after an administrator stop the pool is tried again 45 minutes later, also
 })
 
 // KNOWN GAP: a pool that refused without naming a reset isn't tried again for 5 hours, although it works from minute 90, and by then nobody
-// is left to go on. So they stand until the user opens one. What this keeps: the user is told, by name, and then it goes on. Rare: none of 112
-// refusals of a real pool in 60 days came without a reset. Once the pool is tried sooner, `null` here becomes a minute.
+// is left to go on. So they stand until the user opens one. What this keeps: the user is told, by name, and then it goes on. Rare: no real
+// pool has been seen to refuse without a reset. Once the pool is tried sooner, `null` here becomes a minute.
 test('after a quota without a reset nobody goes on by itself (known gap), but the user hears of every job and can go on', async () => {
   const { w, to, reply, left, stopped } = await strandedOnB({ pool: 'out', poolBackAt: null })
   assert.equal(await reply(60, 300), null)
