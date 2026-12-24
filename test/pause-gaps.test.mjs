@@ -907,3 +907,22 @@ for (const hours of [11, 23, 30, 60]) {
     } finally { w.done() }
   })
 }
+
+test('"Agents stopped" isn\'t raised on a hidden agent, where nobody sees it: on the next ones, and with all hidden not at all until one is shown', async () => {
+  const w = createWorld({ accounts: { A: acct({ five: 10, week: 100, weekIn: 40 * H }) }, agents: ['b1', 'b2', 'j1'] })
+  const on = () => w.notices.map((n) => [(n.at - START) / H, n.ids.map((id) => id.split(':')[1])])
+  try {
+    for (const a of w.agents.slice(0, 2)) Object.assign(a, { role: 'boss', hidden: true })
+    await w.run(30 * MIN)
+    assert.deepEqual(on().map((x) => x[1]), [['j1']])
+    w.agents[0].hidden = false
+    await w.run(12 * H)
+    assert.deepEqual(on().map((x) => x[1]), [['j1'], ['b1']], 'the second one on the boss that is shown')
+    for (const a of w.agents) a.hidden = true
+    await w.run(14 * H)
+    assert.equal(on().length, 2, 'due after 12 hours, but nobody would see it')
+    w.agents[2].hidden = false
+    await w.run(5 * MIN)
+    assert.deepEqual(on().map((x) => x[1]), [['j1'], ['b1'], ['j1']], 'it didn\'t count as told')
+  } finally { w.done() }
+})

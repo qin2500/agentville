@@ -1646,7 +1646,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
   /**
    * The agent notice after leaving a dead login: on the jobs it stopped and the session Agentville runs in (`self`);
    * with neither, on the live agents of the top tier there is (bosses, else leads, else solo agents), so it is seen
-   * without landing on every row. -> the ids that got it.
+   * without landing on every row. A hidden agent is no use: nobody would see it, and it would count as told. -> the ids that got it.
    */
   async function raiseNotice(text, stoppedIds, scan) {
     const live = (scan || []).filter((a) => a && a.live)
@@ -1654,7 +1654,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     const there = present(live)
     for (const role of ['boss', 'lead', 'solo']) {
       if (ids.length) break
-      ids = there.filter((a) => a.role === role).map((a) => a.id)
+      ids = there.filter((a) => a.role === role && !a.hidden).map((a) => a.id)
     }
     if (!ids.length) return []
     try { return (await notice(ids, text)) || [] } catch { return [] }
