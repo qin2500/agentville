@@ -58,7 +58,7 @@ function world(t, { pool = true, jobs = [J1, J2], flagged = [], respawnMs = 5000
     load: async () => ['A', 'B'].map((id) => ({ id, label: id, orgKind: 'personal' })),
     readLive: async () => w.live, identify: async (x) => (w.identify ? w.identify(x) : x), syncSlot: async () => {}, activate: async (id) => { await w.onActivate?.(); w.live = id },
     checkActive: async () => { w.t += CHECK_MS; return w.check?.() ?? { ok: true } }, restoreLive: async (x) => { await w.onRestore?.(); w.live = x },
-    readOauthAccount: async () => ({}), writeOauthAccount: async () => {},
+    readOauthAccount: async () => ({}), writeOauthAccount: async () => { await w.onOauth?.() },
   }
   /** `w.onWrite(file)` runs before each file under the fake home is written: a name like 'settings.json' or 'aaaa0001/state.json'. */
   const write = fsp.writeFile
@@ -73,7 +73,8 @@ function world(t, { pool = true, jobs = [J1, J2], flagged = [], respawnMs = 5000
   w.settings = () => JSON.parse(fs.readFileSync(path.join(home, 'settings.json'), 'utf8')).env
   /** Writes `text` (default: no JSON). -> what was there. */
   w.breakSettings = (text = '{') => { const file = path.join(home, 'settings.json'), was = fs.readFileSync(file, 'utf8'); fs.writeFileSync(file, text); return was }
-  w.job = (short) => JSON.parse(fs.readFileSync(path.join(home, 'jobs', short, 'state.json'), 'utf8'))
+  w.jobFile = (short) => path.join(home, 'jobs', short, 'state.json')
+  w.job = (short) => JSON.parse(fs.readFileSync(w.jobFile(short), 'utf8'))
   let naps = [], parked = () => {}
   /** A server over the same folder: the first one, or a new one after the last died (nothing of that one runs on). */
   w.start = (options = {}) => {
@@ -125,7 +126,7 @@ function world(t, { pool = true, jobs = [J1, J2], flagged = [], respawnMs = 5000
       at(() => { dead(); return never() })
       w.switchTo(to, meta).then(() => failed(new Error('the switch finished')), failed)
     })
-    w.onCheck = w.onWrite = w.onLine = w.onActivate = w.check = null; w.respawnOf = () => 'ok'
+    w.onCheck = w.onWrite = w.onLine = w.onActivate = w.onOauth = w.check = null; w.respawnOf = () => 'ok'
     w.start()
   }
   w.restarted = () => w.respawns.map((r) => r.short)
@@ -588,7 +589,6 @@ test('died before the switch line, off the pool: the next start writes it with t
   w.t = S + 5 * MIN
   w.jobs[J1].liveSince = w.t // the user restarted it
   w.t += 5 * MIN
-  w.identify = () => { throw new Error('offline') } // the settings tell enough
   w.start({ onLoginChanged: (x) => { notes.push(x); return { seq: 7 } }, onSwitched: async (x) => { sent.push(x) } })
   assert.deepEqual(await Promise.all([w.account.lastChangeAt(), w.account.lastChangeAt()]), [S, S])
   assert.deepEqual(w.log(), [{ at: S, action: 'switch', from: 'pool', to: 'personal', account: 'B', auto: true, restored: false, cutShort: true, restart: { jobs: [J1, J2], profile: true } }], 'once')
@@ -659,7 +659,7 @@ test('died before anything changed, or with only the stored login changed: still
     assert.deepEqual(await w.minutes(20), [])
     assert.deepEqual([w.restarted(), await w.account.lastChangeAt(), w.settings().ANTHROPIC_AUTH_TOKEN], [[], NOW - 500, 'tok'])
     const last = w.log().at(-1)
-    assert.deepEqual([last.action, last.restored, last.reason, last.restart], ['switch', true, 'Agentville stopped before the login had changed', undefined])
+    assert.deepEqual([last.action, last.restored, last.reason, last.restart], ['switch', true, 'Agentville stopped in the middle of the switch', undefined])
     w.live = 'A'
     await w.switchTo('B')
     assert.deepEqual([switchLine(w).to, switchLine(w).restored, w.restarted()], ['personal', false, [J1, J2]], 'the next switch is a normal one')
@@ -796,6 +796,102 @@ test('a file that can\'t be finished doesn\'t hold back the line: the login has 
   w.onWrite = null
   await w.minutes(20)
   assert.deepEqual(w.restarted(), [J1, J2])
+})
+
+// ---- the server dies while a switch is being put back ----
+
+/** Dies in the rollback of a switch whose login check failed: `at(stop)` sets up where, once the rollback is about to begin. */
+const inRollback = (w, at) => (stop) => { w.check = () => { at(stop); return { ok: false, reason: 'signed in to a different account' } } }
+const stashed = (w) => fs.existsSync(path.join(w.dataDir, 'pool-profile.json'))
+const BACK = [['pool', 'pool'], 'tok', false] // models, token, stash: as before a switch off the pool
+
+test('died while a switch off the pool was put back: the next start puts back the rest, and nothing is restarted', async (t) => {
+  for (const to of ['B', 'personal']) { // 'personal': the login stays A
+    const points = { oauth: (w) => (stop) => { w.onOauth = stop }, settings: (w) => atFile(w, 'settings.json'), J1: (w) => atFile(w, `${J1}/state.json`), J2: (w) => atFile(w, `${J2}/state.json`) }
+    if (to === 'personal') delete points.oauth // the login is not written
+    for (const [name, at] of Object.entries(points)) {
+      const w = world(t, { flagged: [J1, J2] })
+      w.write({ ...NEW, at: NOW - 500, from: 'personal', to: 'pool' }, { at: NOW - 400, action: 'restart', results: [] })
+      for (const j of Object.values(w.jobs)) j.liveSince = NOW - 300
+      await w.dieDuring(to, inRollback(w, at(w)))
+      assert.notDeepEqual([models(w), w.settings().ANTHROPIC_AUTH_TOKEN, stashed(w)], BACK, `${to}, ${name}: half put back`)
+      w.t += 10 * MIN
+      assert.deepEqual(await w.minutes(20), [])
+      assert.deepEqual([models(w), w.settings().ANTHROPIC_AUTH_TOKEN, stashed(w)], BACK, `${to}, ${name}`)
+      assert.deepEqual([w.live, w.restarted(), await w.account.lastChangeAt(), w.account.isBusy()], ['A', [], NOW - 500, false])
+      assert.deepEqual([switchLine(w).restored, switchLine(w).restart, w.log().length], [true, undefined, 3])
+      await w.switchTo('B')
+      assert.deepEqual([switchLine(w).restored, w.restarted()], [false, [J1, J2]], 'the next switch is a normal one')
+    }
+  }
+})
+
+test('died while a switch to the pool was put back: the same', async (t) => {
+  const w = world(t, { flagged: [J1, J2] })
+  await w.switchTo('personal')
+  await w.pass(H)
+  w.respawns.length = 0
+  await w.dieDuring('pool', (stop) => {
+    w.onWrite = (name) => {
+      if (name !== `${J2}/state.json`) return
+      w.onWrite = (x) => (x === `${J1}/state.json` ? stop() : 0)
+      throw new Error('disk full')
+    }
+  })
+  assert.deepEqual([models(w), w.settings().ANTHROPIC_AUTH_TOKEN], [['pool', 'own'], ''])
+  assert.deepEqual(await w.minutes(20), [])
+  assert.deepEqual([models(w), w.settings().ANTHROPIC_AUTH_TOKEN, stashed(w), w.restarted(), await w.account.lastChangeAt()], [['own', 'own'], '', true, [], NOW + CHECK_MS])
+  await w.switchTo('pool')
+  assert.deepEqual([switchLine(w).restored, models(w)], [false, ['pool', 'pool']])
+})
+
+test('off the pool too, the stored login has to be the one asked for; until that is known nothing is decided', async (t) => {
+  for (const unsure of [() => { throw new Error('offline') }, () => null]) {
+    const w = world(t)
+    await w.dieDuring('B', atLine(w))
+    w.identify = unsure
+    assert.deepEqual([await w.account.lastChangeAt(), (await w.account.resumeRestarts(w.scan())).queued, w.log()], [0, [], []])
+    w.identify = null
+    w.t += 30_000
+    assert.deepEqual([await w.account.lastChangeAt(), switchLine(w).restored], [NOW, false])
+  }
+  const w = world(t)
+  await w.dieDuring('B', atLine(w))
+  w.live = 'C' // signed in by hand since
+  assert.equal(await w.account.lastChangeAt(), 0)
+  assert.deepEqual([w.live, w.settings().ANTHROPIC_AUTH_TOKEN, switchLine(w).restored], ['C', 'tok', true], 'that login stays')
+})
+
+test('the settings had not changed yet, or were back: what the user changed there since stays, and a missing set is no failure', async (t) => {
+  for (const at of [(w) => atFile(w, 'settings.json'), (w) => inRollback(w, atFile(w, `${J1}/state.json`))]) for (const gone of [false, true]) {
+    const w = world(t, { flagged: [J1, J2] })
+    await w.dieDuring('B', at(w))
+    const now = JSON.parse(w.breakSettings()), mine = JSON.stringify({ ...now, mine: 1 })
+    w.breakSettings(mine)
+    if (gone) fs.rmSync(path.join(w.dataDir, 'account-backups'), { recursive: true })
+    assert.equal(await w.account.lastChangeAt(), 0)
+    assert.deepEqual([w.breakSettings(mine), switchLine(w).restored], [mine, true])
+  }
+})
+
+test('died while a switch from one account to another was put back: that is as before too', async (t) => {
+  const w = world(t, { pool: false, flagged: [J2] })
+  await w.dieDuring('B', inRollback(w, atFile(w, `${J2}/state.json`)))
+  assert.deepEqual([w.live, models(w)], ['A', ['', 'own']])
+  assert.equal(await w.account.lastChangeAt(), 0)
+  assert.deepEqual([w.live, models(w), switchLine(w).restored, w.restarted()], ['A', ['', 'pool'], true, []])
+})
+
+test('without the stash the jobs keep their pool settings, also when nothing can be put back', async (t) => {
+  const w = world(t, { flagged: [J1, J2] })
+  await w.dieDuring('B', inRollback(w, atFile(w, 'settings.json')))
+  const set = path.join(w.dataDir, 'account-backups', fs.readdirSync(path.join(w.dataDir, 'account-backups'))[0], 'jobs')
+  for (const j of [J1, J2]) fs.copyFileSync(path.join(set, `${j}.json`), w.jobFile(j)) // files that were not changed yet
+  fs.rmSync(path.join(w.dataDir, 'account-backups'), { recursive: true })
+  await w.account.lastChangeAt()
+  assert.deepEqual([models(w), w.settings().ANTHROPIC_AUTH_TOKEN, switchLine(w).restored, w.account.isBusy()], [['pool', 'pool'], '', false, false])
+  assert.match(switchLine(w).restoreFailed, /ENOENT/)
+  assert.deepEqual(await w.minutes(20), [])
 })
 
 // ---- two servers at once ----

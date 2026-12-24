@@ -20,9 +20,9 @@
  * The switch line in account-log.jsonl is written the moment the new login is in place, before any restart, and names the
  * jobs to restart; the results follow in a 'restart' line. So the restarts left over by a crash, and the ones that
  * failed, are finished later (resumeRestarts). Before anything is changed a 'switching' line says what is about to happen: if
- * Agentville stops between the two, the next one finds out whether the login had changed, finishes the files and writes the
- * switch line with the time of the switch (lastChange). The line names the process that wrote it: while that one runs, the
- * switch is still its own. An Undo has no such line.
+ * Agentville stops between the two, the next one finds out whether the login had changed, finishes the files (or puts back
+ * the rest) and writes the switch line with the time of the switch (lastChange). The line names the process that wrote it:
+ * while that one runs, the switch is still its own. An Undo has no such line.
  *
  * Every edit is preceded by a backup set (including Claude's credential; newest 10 kept). A
  * rollback or Undo puts back only what that switch changed, and for job files only the
@@ -636,7 +636,8 @@ export function createAccount({
   /**
    * The switch that `cut` announced has no line of its own: Agentville stopped before it was written. Did the login change?
    * Then finish the files that were still to be written and add the line, with the time of the switch: a job restarted since
-   * is on the new login already. `before`: the change before it. -> the last change.
+   * is on the new login already. If not, or if it was being put back, put back the rest. `before`: the change before it.
+   * -> the last change.
    */
   async function settle(cut, before) {
     const { line, late = [], terminal = [] } = cut, { from, to, account: id } = line, moved = from !== to
@@ -648,18 +649,24 @@ export function createAccount({
       if (cut.pid !== process.pid && await holderLive(cut)) { unsureAt = clock(); return before }
       const latest = await readLog() // it may have written its line just before it ended
       if (latest.cut?.backup !== cut.backup) return latest.found
-      let there = profileOf(await readSettings()) === to // the stored login alone may have changed: not in use on the pool
-      if (there && !moved && id) {
+      const profile = profileOf(await readSettings())
+      let there = profile === to // the stored login alone may have changed: not in use on the pool
+      // Off the pool the stash is written before the settings, and a rollback removes it before it puts them back.
+      if (moved && to === 'personal' && !fs.existsSync(stashFile)) there = false
+      if (there && id) {
         const live = await accounts.readLive().then((text) => (text ? accounts.identify(text, { network: true }) : '')).catch(() => null)
         if (live === null) { unsureAt = clock(); return before }
         there = live === id
       }
+      const dir = path.join(backupRoot, path.basename(String(cut.backup)))
       if (!there) {
         change = before
-        await audit({ ...line, restart: undefined, restored: true, reason: 'Agentville stopped before the login had changed', results: [] }).catch(unlogged)
+        // Not the login: a rollback puts it back first, and the user may have signed in since.
+        const skip = ['credential.json', 'oauth-account.json', ...(profile === from ? ['settings.json'] : [])]
+        const back = await safeRestore(dir, { skip })
+        await audit({ ...line, restart: undefined, restored: back.ok || profile === from, ...back.extra, reason: 'Agentville stopped in the middle of the switch', results: [] }).catch(unlogged)
         return change
       }
-      const dir = path.join(backupRoot, path.basename(String(cut.backup)))
       const meta = await fsp.readFile(path.join(dir, 'meta.json'), 'utf8').then(JSON.parse).catch(() => ({ changed: [] }))
       const at = meta.touchedAt || cut.at, record = toucher(dir, meta, () => at)
       const touch = (...names) => record(...names).catch(() => {}) // the set may be gone: only an Undo needs it
