@@ -80,7 +80,7 @@ const agent = (id, extra = {}) => ({ id: `claude-code:${id}`, name: `n-${id}`, h
 
 /** The module with room on the login and a reading a moment old at each tick. `w.tick(ms)`: one tick that much later -> who was told. */
 function resume(agents, extra = {}) {
-  const w = { t: T0, agents, room: true, holding: false, sent: [] }, dataDir = temp('resume')
+  const dataDir = temp('resume'), w = { t: T0, agents, room: true, holding: false, sent: [], file: path.join(dataDir, 'limit-resume.json') }
   /** The server starts (again): only what is on disk is left. */
   w.start = () => { w.lr = createLimitResume({ dataDir, agents: async () => w.agents.map((a) => ({ ...a })), canRequest: async () => w.room, readingAt: () => w.t, holding: () => w.holding,
     deliverTo: async (id) => { w.sent.push(id.slice(12)); return true }, now: () => w.t, sleep: async (ms) => { w.t += ms }, ...extra }) }
@@ -1051,6 +1051,58 @@ test('nor on the session Agentville runs in, while that one is hidden: it used t
     await w.run(12 * H)
     assert.deepEqual(on(), [['j1'], ['me']])
   } finally { w.done() }
+})
+
+test('a job without a process that could not be named for days is named all the same, also over restarts; one whose time was over before the first start is not', async () => {
+  const limited = () => limitJob('a', T0, T0 + 6 * H), cutOff = () => agent('a', { netStopAt: T0, replyAt: T0 - H, lastActivityAt: T0, lifecycle: 'idle' }), between = (from, to) => (h) => h >= from && h < to
+  for (const [name, job, { holding = () => false, room = () => true, online = () => true, blind = () => false, restart = 0 }, after] of [ // hours; `after`: when it is named
+    ['a second pause until long after its reset', limited(), { holding: between(5, 40) }, 40],
+    ['its login cannot be read for as long', limited(), { room: (h) => !between(5, 40)(h) }, 40],
+    ['the same, and a scan finds no agents in between', limited(), { room: (h) => !between(5, 40)(h), blind: between(35, 36) }, 40],
+    ['the same with restarts', limited(), { room: (h) => !between(5, 40)(h), restart: 7 }, 40],
+    ['the network, then a long pause', cutOff(), { online: (h) => h >= 30, holding: between(2, 60) }, 60],
+    ['the API host never answers, and Agentville restarts every 90 minutes', cutOff(), { online: () => false, restart: 1.5 }, 3],
+  ]) {
+    let h = 0, last = 0, named = null
+    const w = resumeAged([job], { online: async () => online(h), canRequest: async () => room(h) }), scan = w.agents
+    for (; h < 70; h = (w.t - T0) / H) {
+      if (h >= 1) Object.assign(job, { live: false, ended: true })
+      w.agents = blind(h) ? [] : scan
+      w.holding = holding(h)
+      if (restart && h - last >= restart) { last = h; w.start() }
+      await w.tick(10 * MIN)
+      if (w.left.length && named === null) named = (w.t - T0) / H
+    }
+    assert.ok(named >= after && named <= after + 0.75, `${name}: ${named}`)
+    assert.equal(w.left.length, 1, `${name}: once`)
+  }
+  for (const job of [limitJob('a', T0 - 40 * H, T0 - 25 * H, { live: false, ended: true }), agent('a', { netStopAt: T0 - 49 * H, replyAt: 0, lastActivityAt: T0 - 49 * H, lifecycle: 'idle', live: false, ended: true })]) {
+    const w = resumeAged([job], { online: async () => true })
+    for (let i = 0; i < 40; i++) await w.tick(10 * MIN)
+    assert.deepEqual(w.left, [])
+  }
+})
+
+test('since when a job has no process is saved once, and a damaged or older file loads', async () => {
+  const gone = limitJob('a', T0 - H, T0 + 6 * H, { live: false, ended: true }), w = resumeAged([gone]), id = 'claude-code:a'
+  await w.tick()
+  const first = fs.readFileSync(w.file, 'utf8'), { ino } = fs.statSync(w.file)
+  assert.deepEqual(JSON.parse(first).gone, { [id]: { at: w.t, stop: T0 - H } })
+  for (let i = 0; i < 30; i++) await w.tick()
+  assert.deepEqual([fs.readFileSync(w.file, 'utf8'), fs.statSync(w.file).ino], [first, ino], 'not written again while nothing changes')
+  for (const bad of [undefined, null, 5, 'x', [], [1], { [id]: null }, { [id]: 7 }, { [id]: { at: 'x', stop: 'y' } }, { [id]: { at: 1 } }, { [id]: { stop: T0 - H } }]) {
+    const { gone: _, ...rest } = JSON.parse(first)
+    fs.writeFileSync(w.file, JSON.stringify({ ...rest, ...(bad !== undefined && { gone: bad }) }))
+    w.start()
+    await w.tick()
+    assert.deepEqual(JSON.parse(fs.readFileSync(w.file, 'utf8')).gone, { [id]: { at: w.t, stop: T0 - H } })
+  }
+  fs.writeFileSync(w.file, '{"gone":')
+  w.start()
+  await w.tick()
+  Object.assign(gone, { live: true, ended: false })
+  await w.tick()
+  assert.deepEqual(JSON.parse(fs.readFileSync(w.file, 'utf8')).gone, {}, 'it runs again')
 })
 
 test('namesLater: only a job that is really named from here after its reset', async () => {

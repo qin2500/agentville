@@ -172,8 +172,9 @@ function refusalOf(r, at) {
 }
 const REFUSALS_KEPT = 20
 
-/** Whose turn it is, plus explicit wait evidence. Never returns transcript text. */
 const MACHINE_ORIGINS = new Set(['peer', 'task-notification'])
+
+/** Whose turn it is, plus explicit wait evidence. Never returns transcript text. */
 async function tailFacts(file, stamp, main = true) {
   const hit = tailCache.get(file)
   if (hit?.stamp === stamp) return hit.facts
@@ -192,8 +193,9 @@ async function tailFacts(file, stamp, main = true) {
     if (text && !(Array.isArray(r.message?.content) && r.message.content.some((b) => b?.type === 'tool_result'))) {
       facts.promptAt = Date.parse(r.timestamp) || facts.promptAt
       facts.promptIsPrep = PREP_MARKER.test(text.slice(0, 400))
-      // By a person, as far as the record shows: not another session's message, a sub-agent's report or the pause message.
-      if (!MACHINE_ORIGINS.has(r.origin?.kind) && !PAUSE_MARKER.test(text.slice(0, 400))) facts.personAt = facts.promptAt
+      // By a person, as far as the record shows: not another session's message, a sub-agent's report, a scheduled wake-up, the
+      // summary after a compaction or the pause message.
+      if (!r.isMeta && !r.isCompactSummary && !MACHINE_ORIGINS.has(r.origin?.kind) && !PAUSE_MARKER.test(text.slice(0, 400))) facts.personAt = facts.promptAt
     }
     // Stop-hook summaries, turn_duration, attachments, sidechains and local slash commands are not
     // new work (waiting-status.md): they must not supersede a scheduler record.

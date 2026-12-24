@@ -80,9 +80,10 @@ export const STAGGER_MS = 2000
  * the pool throttled or a gateway failed (`tempStop`), or that it refused because it can't sign in to its own accounts
  * (`poolDownAt`), or whose last request the network cut off (`netStopAt`): they too stay stopped until someone tells them.
  * `told`: id -> when it last got a "continue". `left`: instead, the ones that stopped on a limit and have been too old for
- * that for less than MAX_AGE_MS: nobody tells them any more. `ended`: instead, the ones without a process, from the start and up to that age, as nothing will wake them.
+ * that for less than MAX_AGE_MS: nobody tells them any more. `ended`: instead, the ones without a process, from the start and up to that age, as nothing will wake them;
+ * `known`: id -> `{ stop }`, seen like that in time with that stop, so at any age up to KEEP_MS.
  */
-export function stoppedAgents(agents, { told = {}, now = Date.now(), selfId = null, left = false, ended = false } = {}) {
+export function stoppedAgents(agents, { told = {}, now = Date.now(), selfId = null, left = false, ended = false, known = {} } = {}) {
   const seen = new Set()
   const out = []
   for (const a of agents || []) {
@@ -91,7 +92,8 @@ export function stoppedAgents(agents, { told = {}, now = Date.now(), selfId = nu
     // One that is left may rest by now, as it has been quiet for long.
     if (!(stopAt > 0) || seen.has(a.id) || (left && !limit) || (ended ? !isEnded(a, { selfId, since: stopAt }) : problem(left && a.reason === REASONS.quiet ? { ...a, bucket: '' } : a, selfId))) continue
     const age = now - (limit && stopReset(a) || stopAt), max = stopAt === a.netStopAt ? NET_MAX_AGE_MS : MAX_AGE_MS // it can't go on before its reset
-    if ((left ? age <= max || age > 2 * max : age > (ended ? 2 * max : max)) || stopAt <= (told[a.id] || 0)) continue
+    const late = age > (ended ? 2 * max : max) && !(ended && known[a.id]?.stop === stopAt && now - stopAt <= KEEP_MS)
+    if ((left ? age <= max || age > 2 * max : late) || stopAt <= (told[a.id] || 0)) continue
     seen.add(a.id)
     out.push({ id: a.id, name: typeof a.name === 'string' ? a.name : '', stopAt })
   }
@@ -119,7 +121,6 @@ export function createLimitResume({ dataDir, agents, canRequest, readingAt = () 
   const file = path.join(dataDir, 'limit-resume.json')
   let state = loadSync()
   let running = null
-  const gone = new Map() // agent id -> since when it has no process
   let reached = false // `online()` said yes in the last tick, asked for a job without a process
   let netWorked = 0 // when the last tick found that it works, 0 if it didn't
   let saving = Promise.resolve()
@@ -127,7 +128,7 @@ export function createLimitResume({ dataDir, agents, canRequest, readingAt = () 
   function loadSync() {
     let s = null
     try { s = JSON.parse(fs.readFileSync(file, 'utf8')) } catch { s = null }
-    const out = { enabled: true, told: {}, tries: {}, asked: {}, limited: {}, net: {}, left: {} }
+    const out = { enabled: true, told: {}, tries: {}, asked: {}, limited: {}, net: {}, left: {}, gone: {} } // `gone`: id -> since when it has no process, and its stop then
     if (!s || typeof s !== 'object' || Array.isArray(s)) return out
     if (typeof s.enabled === 'boolean') out.enabled = s.enabled
     const map = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : {})
@@ -135,6 +136,7 @@ export function createLimitResume({ dataDir, agents, canRequest, readingAt = () 
     for (const key of ['limited', 'left']) for (const [id, at] of Object.entries(map(s[key]))) if (Number(at) > 0) out[key][id] = Number(at)
     for (const key of ['asked', 'net']) for (const [id, l] of Object.entries(map(s[key]))) if (Array.isArray(l)) out[key][id] = l.map(Number).filter((at) => at > 0)
     for (const [id, x] of Object.entries(map(s.tries))) if (Number(x?.stop) > 0) out.tries[id] = { stop: Number(x.stop), n: Number(x.n) || 0 }
+    for (const [id, x] of Object.entries(map(s.gone))) if (Number(x?.at) > 0 && Number(x.stop) > 0) out.gone[id] = { at: Number(x.at), stop: Number(x.stop) }
     return out
   }
   /** Saves are chained, so `noteSent` during a tick never shares the temp file and the last state always lands. */
@@ -180,7 +182,7 @@ export function createLimitResume({ dataDir, agents, canRequest, readingAt = () 
 
   /** Will `a`, a job without a process, be named from here (`onLeft`) after the reset that its refusal names, which is still ahead? */
   const namesLater = (a) => state.enabled && stopReset(a) > now()
-    && stoppedAgents([a], { told: state.told, now: now(), selfId, ended: true }).some((x) => !(state.left[x.id] >= x.stopAt) && ownerOf(x.id, x.stopAt) === 'pause')
+    && stoppedAgents([a], { told: state.told, now: now(), selfId, ended: true, known: state.gone }).some((x) => !(state.left[x.id] >= x.stopAt) && ownerOf(x.id, x.stopAt) === 'pause')
 
   /** Of these agents, the ones that may get an automatic "continue" now (see the top of this file). Never throws. */
   async function gate(ids) {
@@ -256,10 +258,14 @@ export function createLimitResume({ dataDir, agents, canRequest, readingAt = () 
       if (heard.length) await save()
     }
     await leave(unnamed({ left: true }))
-    const without = unnamed({ ended: true }).filter((a) => !waits(a.id)), dead = new Set(without.map((a) => a.id))
-    for (const id of gone.keys()) if (!dead.has(id)) gone.delete(id)
-    for (const id of dead) if (!gone.has(id)) gone.set(id, t)
-    const lost = without.filter((a) => t - gone.get(a.id) >= ANSWER_MS) // else maybe in the middle of a restart
+    // Those without a process, saved: one that can't be named yet, as during another pause, is named after it, however long that takes.
+    const without = stoppedAgents(all, { ...opts(), ended: true, known: state.gone }).filter((a) => !(state.left[a.id] >= a.stopAt)), stops = new Map(without.map((a) => [a.id, a.stopAt]))
+    let changed = false
+    if (all.length) for (const id of Object.keys(state.gone)) if (stops.get(id) !== state.gone[id].stop) { delete state.gone[id]; changed = true } // no agents at all: a scan that failed
+    for (const [id, stop] of stops) if (!state.gone[id]) { state.gone[id] = { at: t, stop }; changed = true }
+    if (changed) await save().catch(() => {})
+    const lost = without.filter((a) => t - state.gone[a.id].at >= ANSWER_MS // else maybe in the middle of a restart
+      && !waits(a.id) && ownerOf(a.id, a.stopAt) === 'pause')
     if (!first.length && !lost.length) return []
     // Usage must really be back: auto-switch not blocked, room on the active account, the credential cache past the last change.
     if (shouldPause({ blocked: await safe(blocked, null), now: t })) return []
@@ -278,7 +284,7 @@ export function createLimitResume({ dataDir, agents, canRequest, readingAt = () 
     const reachable = async () => (answer ??= Boolean(await safe(online, false)))
     // Named only when it could go on. After the network cut it off that must work: a reply since shows it, or `online()` in two ticks
     // in a row, as there may be no agent left to reply. After NET_LEFT_MS it is named in any case.
-    const heard = (a) => all.some((x) => x.replyAt > a.stopAt), late = (a) => a.net && t - gone.get(a.id) >= NET_LEFT_MS
+    const heard = (a) => all.some((x) => x.replyAt > a.stopAt), late = (a) => a.net && t - state.gone[a.id].at >= NET_LEFT_MS
     const named = ended.filter((a) => late(a) || (a.net ? free(a) : room && due(a)))
     if (named.some((a) => a.net && !late(a) && !heard(a))) reached = await reachable()
     await leave(named.filter((a) => !a.net || late(a) || heard(a) || (before && reached)))

@@ -685,9 +685,9 @@ test('15 jobs wait in a pause and Claude Code ends three of them: twelve go on, 
   assert.deepEqual(w.respawned(), [], 'nothing is started')
 })
 
-test('not named: a job somebody stopped since, one that came back in time (it is told), and one a person continued; an answer to a report or another session\'s message is no such thing', async (t) => {
-  const { w, all, lift, minutes } = await pausedWorld(t, 10), [, , stopped, back, before, after, gone, again, report, peer] = all
-  const person = (short, kind, content = 'go on') => fs.appendFileSync(path.join(w.home.home, 'projects', '-w', `${sid(short)}.jsonl`), JSON.stringify({ type: 'user', timestamp: new Date(w.now).toISOString(), message: { role: 'user', content }, ...(kind && { origin: { kind } }) }) + '\n')
+test('not named: a job somebody stopped since, one that came back in time (it is told), and one a person continued; an answer to a report, another session\'s message, a summary or a wake-up is no such thing', async (t) => {
+  const { w, all, lift, minutes } = await pausedWorld(t, 12), [, , stopped, back, before, after, gone, again, report, peer, compacted, woken] = all
+  const person = (short, extra, content = 'go on') => fs.appendFileSync(path.join(w.home.home, 'projects', '-w', `${sid(short)}.jsonl`), JSON.stringify({ type: 'user', timestamp: new Date(w.now).toISOString(), message: { role: 'user', content }, ...extra }) + '\n')
   const continued = (short, ...what) => { person(short, ...what); w.pass(1000); w.waits(short, true); w.ends(short) }
   w.ends(stopped, 'stopped')
   const file = w.home.files[again], old = JSON.parse(fs.readFileSync(file, 'utf8'))
@@ -696,15 +696,17 @@ test('not named: a job somebody stopped since, one that came back in time (it is
   w.pass(MIN)
   continued(before)
   continued(gone, undefined, PAUSE_TEXT) // its answer to the pause message
-  continued(report, 'task-notification')
-  continued(peer, 'peer')
+  continued(report, { origin: { kind: 'task-notification' } })
+  continued(peer, { origin: { kind: 'peer' } })
+  continued(compacted, { isCompactSummary: true })
+  continued(woken, { isMeta: true })
   await lift()
   await minutes(2)
   w.waits(back)
   continued(after)
   await minutes(ANSWER_MS / MIN + 2)
   assert.deepEqual(w.got[back], [PAUSE_TEXT, RESUME_TEXT])
-  assert.deepEqual((await w.notice(LEFT_TITLE)).map(([short, message]) => ([gone, again, report, peer].includes(short) ? message : message.split('. ')[0])).sort(), [`4 agents waited for usage and were not told to continue: ${gone}, ${again}, ${report} and ${peer}`, OWN, OWN, OWN, OWN])
+  assert.deepEqual((await w.notice(LEFT_TITLE)).map(([short, message]) => ([gone, again, report, peer, compacted, woken].includes(short) ? message : message.split('. ')[0])).sort(), [`6 agents waited for usage and were not told to continue: ${gone}, ${again}, ${report}, ${peer}, ${compacted} and 1 more`, OWN, OWN, OWN, OWN, OWN, OWN])
 })
 
 test('every job of a pause has ended: it goes on until the reset, then the user hears that nobody is left to ask; one that is opened ends it, and the others are named', async (t) => {
