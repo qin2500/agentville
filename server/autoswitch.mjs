@@ -1087,7 +1087,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
       // With every account out also the resets that the refusals on this login name: no reading may say so yet.
       const since = (await account.lastChangeAt()) || 0, named = state.stuck ? [...stops, ...lostOf(await scanned())].filter((a) => a.limitStopAt > since && !refusedFor(a)).map(stopReset) : []
       const until = Math.min(...[stuck.until, latest?.pool && state.poolOut?.until, ...named].filter((x) => x > at))
-      const ids = await raiseNotice(stuckNotice(until, { live: live.length, dead: lostOf(await scanned()).length }), [], await scanned())
+      const ids = await raiseNotice(stuckNotice(until, { live: live.length, dead: (live.length ? lostOf : endedOf)(await scanned()).length }), [], await scanned())
       if (ids.length) { // only one that reached somebody counts
         state.stuckNotice = { at, to: at, why: stuck.why, ids: (state.stuck ? live : stops).map((a) => a.id), ...(until < Infinity && { until }) }
         console.warn('auto-switch: every account is out or signed out; nowhere to move the agents')
@@ -1277,6 +1277,10 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     const answered = (a) => lastReplyOn(up, login, refusedFor(a)) > refusedAt(a)
     view = { since, resetAt, answered }
     const limited = refused.filter((a) => !resetAt(a) && !answered(a)) // the rest is history: while it counted, one such job kept the whole fleet paused after the reset (2026-12-23)
+    // Nobody runs: then what this account refused the ended ones for their models counts, else they would wait for its reset while the
+    // pool or another account could be used.
+    const need = needOf(up, scan)
+    const ended = need === up ? [] : endedOf(scan, true).filter((a) => refusedFor(a) && stateOn(a, login) === 'stopped' && !resetAt(a))
     // Unreadable, and nothing known keeps it out: only a reply since shows that it works. Asked for (askOne) when nobody works who could give one.
     const mark = Math.max(0, ...passed.map(([, t]) => t), ...refused.filter((a) => !refusedFor(a)).map(refusedAt), ...up.map((a) => a.netStopAt || 0)) || state.stuck?.at || at
     const open = Boolean(u.error) && online && !seat.company && !loginExpired && !stillOut && !limited.some((a) => !refusedFor(a))
@@ -1324,20 +1328,22 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
       if ((staleStops.length || staleAuth.length) && at - since >= CRED_CACHE_MS) await staleLogin([...staleStops, ...staleAuth], since, at, u.id)
       limitAgents = limitAgents.filter((a) => refusedFor(a))
     }
+    const byReading = blind || loginExpired || Boolean(hardOut(reserveFor(eff, u.id, lowOf(list), company, reservesOf(list), seat.company), false, tuning))
+    if (!limitAgents.length) limitAgents = ended
     // A model-specific limit ("hit your Opus limit") is not the account running out: hop at most once an hour for it, unless most agents need it.
     const models = [...new Set(limitAgents.map(refusedFor))].sort()
     const model = models.length && models.every(Boolean) ? models.join(', ') : ''
     // `most`: more than half of the agents can't go on here, so this account is out (not on refusals that may be the login before's).
-    const byReading = blind || loginExpired || Boolean(hardOut(reserveFor(eff, u.id, lowOf(list), company, reservesOf(list), seat.company), false, tuning))
     const unsure = (a) => at - since <= STALE_LOGIN_MS && maybeBefore(a, login) && !(state.stale?.for === since && a.id in state.stale.nudged)
-    const most = Boolean(model) && !byReading && mostOut(u.id, u, up, at, models.filter((m) => limitAgents.filter((a) => refusedFor(a) === m).every(unsure)))
+    const most = Boolean(model) && !byReading && mostOut(u.id, u, need, at, models.filter((m) => limitAgents.filter((a) => refusedFor(a) === m).every(unsure)))
     const forModel = Boolean(model) && !byReading && !most && !seat.company // only a model's limit, and most agents can go on here
+    const forEnded = Boolean(model) && need !== up // no company seat and no free reset for these
     if (model && !most && hopped(at)) limitAgents = []
     const limitIds = limitAgents.filter((a) => a.live).map((a) => a.id) // to be told to go on after a switch
-    const base = { enabled: state.enabled, active: u.id, saved: forModel ? saved.filter((id) => !company.has(id)) : saved, activeUsage: eff, limitHit: limitAgents.length > 0 || blind, loginExpired, busy: account.isBusy(), lastAutoAt: state.lastAutoAt, poolAvailable: online && !blind && !forModel && await poolOk(at), now: at,
+    const base = { enabled: state.enabled, active: u.id, saved: forModel || forEnded ? saved.filter((id) => !company.has(id)) : saved, activeUsage: eff, limitHit: limitAgents.length > 0 || blind, loginExpired, busy: account.isBusy(), lastAutoAt: state.lastAutoAt, poolAvailable: online && !blind && !forModel && await poolOk(at), now: at,
       onWork: net.work, quarantine: new Set(list.filter((a) => a.quarantine).map((a) => a.id)), lowPriority: lowOf(list), reserves: reservesOf(list), company, activeCompany: seat.company, extraRose: rose, projectedMs, manual, retryAt: state.retryAt || 0 }
     const info = { active: { id: u.id, fiveHour: eff?.fiveHour?.used ?? null, weekly: eff?.weekly?.used ?? null, ageMs }, limitHit: limitIds, authHit, model }
-    const targets = (rows) => targetsOf(usageMap(rows, company, at), up, at, forModel ? models : [])
+    const targets = (rows) => targetsOf(usageMap(rows, company, at), need, at, forModel ? models : [])
     // The company rule first (before the toggle, backoff, tooBig and "not a saved account"): a seat that isn't usable
     // is left for a personal account with room, else parked on the one that frees up soonest, then blocked (B1, B3).
     const block = seat.company ? activeCompanyBlock({ activeUsage: eff, now: at, extraRose: rose, limitHit: base.limitHit }) : ''
@@ -1400,7 +1406,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     const nowhere = d.why === NO_TARGET_WHY && (loginExpired || hardOut(reserveFor(eff, u.id, base.lowPriority, company, base.reserves, seat.company), base.limitHit, tuning))
     // Every account is out: spend a free reset (on this account or another) before the shared pool.
     // Not while one agent is asked whether this one works again (askOne): it most likely does.
-    if ((nowhere || (d.action === 'switch' && d.to === 'pool')) && !account.isBusy() && !blind) {
+    if ((nowhere || (d.action === 'switch' && d.to === 'pool')) && !account.isBusy() && !blind && !forEnded) {
       const r = await resetFirst({ at, from: u.id, info, all, why: d.action === 'switch' ? d.why : loginExpired ? 'login_expired' : 'limit', skip: resetSkip(company, base), up })
       if (r) return r
     }
@@ -1729,8 +1735,8 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
   async function raiseNotice(text, stoppedIds, scan) {
     const live = (scan || []).filter((a) => a && a.live)
     let ids = [...new Set([...stoppedIds, ...live.filter((a) => a.self && !a.hidden).map((a) => a.id)])]
-    // Nobody runs any more: on the ones that wait for the end of a pause.
-    for (const there of [present(live), lostOf(scan)]) for (const role of ['boss', 'lead', 'solo']) {
+    // Nobody runs any more: on the ones that wait without a process.
+    for (const there of [present(live), endedOf(scan)]) for (const role of ['boss', 'lead', 'solo']) {
       if (ids.length) break
       ids = there.filter((a) => a.role === role && !a.hidden).map((a) => a.id)
     }

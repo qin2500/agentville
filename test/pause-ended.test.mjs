@@ -372,3 +372,75 @@ test('one that runs and has room for its model: the ended ones move nobody, howe
   await works(w, 'j3', 26 * H)
   assert.deepEqual([w.on, w.log.filter(([m]) => m > 60)], ['A', []], JSON.stringify(w.log))
 })
+
+test('all have ended, stopped by their models\' limits, and later the pool can be used: the fleet goes there and stays, and they are named at once', async (t) => {
+  const w = await nobodyRuns(t, { pool: (x) => x >= NOW + 3 * H })
+  await w.until(26 * H)
+  assert.deepEqual([moves(w), named(w).map(([id]) => id)], [[['pool', 3]], ['j1', 'j2']], JSON.stringify(w.log))
+  assert.ok(named(w).every(([, m]) => m > -60 && m <= -45), JSON.stringify(named(w)))
+  await w.until(40 * H) // the models are back on A
+  assert.deepEqual([moves(w), named(w).length], [[['pool', 3], ['A', 28]], 2], JSON.stringify(w.log))
+})
+
+test('all have ended, and nothing else has their models: "Agents stopped" every 12 hours, then they are named', async (t) => {
+  const w = await nobodyRuns(t)
+  await w.until(40 * H)
+  const said = w.notices.filter((n) => n.title === STUCK_NOTICE.title).map((n) => (n.at - NOW) / MIN)
+  assert.deepEqual([said, w.pause.holding(), named(w).map(([id]) => id), moves(w)], [[6, 726, 1446], false, ['j1', 'j2'], []], JSON.stringify(w.log))
+  assert.match(w.notices.filter((n) => n.title === STUCK_NOTICE.title).at(-1).message, /none of the agents that wait is running any more: open one then/)
+})
+
+test('the same with a company seat that could be used, or a free reset to spend: neither is for jobs that have ended', async (t) => {
+  const w = await nobodyRuns(t, { company: { C: (x) => (x < NOW + H + 2 * MIN ? full(x) : seat(x)) }, read: { A: (x) => ({ ...roomy(x), ...(x >= NOW + H + 2 * MIN && grants(1)) }), B: (x) => ({ ...full(x), ...(x >= NOW + H + 2 * MIN && grants(1)) }) }, spend: () => {} })
+  await w.until(20 * H)
+  assert.deepEqual([moves(w), w.log.filter(([, x]) => x.startsWith('free'))], [[], []], JSON.stringify(w.log))
+  // Opened by the user and refused once more: now both are for them, the free reset first.
+  const [a] = w.agents
+  Object.assign(a, stop(LATE, 'opus', w.t), { refusals: [w.t], live: true, ended: false, liveSince: w.t - MIN })
+  await w.until(20 * H + 5 * MIN)
+  assert.ok(w.log.some(([m, x]) => m > 1200 && (x === 'to C' || x.startsWith('free'))), JSON.stringify(w.log))
+})
+
+test('all have ended, and the other account with room has refused their models too: no move there', async (t) => {
+  const w = world([job('j1'), job('j2')], { read: { A: roomy, B: roomy } })
+  t.mock.method(console, 'warn', () => {})
+  const refuse = () => { for (const [i, a] of w.agents.entries()) Object.assign(a, stop(LATE + i * MIN, ['opus', 'sonnet'][i], w.t), { refusals: [w.t - MIN, w.t] }) }
+  await w.until(5 * MIN)
+  w.move('B')
+  await w.until(10 * MIN)
+  refuse() // the fleet goes back to A, where the same happens
+  await w.until(2 * H)
+  if (w.on === 'A') refuse()
+  await w.until(3 * H)
+  w.end('j1', 'j2')
+  const before = moves(w).length
+  await w.until(26 * H)
+  assert.equal(moves(w).length, before, JSON.stringify(w.log))
+})
+
+test('auto-switch off: nobody is moved, and they are named at their own reset', async (t) => {
+  const w = await nobodyRuns(t, { pool: (x) => x >= NOW + 3 * H })
+  await w.sampler.setEnabled(false)
+  await w.until(30 * H)
+  assert.deepEqual([moves(w), named(w).map(([id, m]) => [id, m >= 24 * 60 && m < 24 * 60 + 5])], [[], [['j1', true], ['j2', true]]], JSON.stringify(w.log))
+})
+
+test('two other accounts have room and their models: the fleet goes to one of them and stays there, and they are named', async (t) => {
+  const free = (x) => (x < NOW + 3 * H ? full(x) : roomy(x)), w = await nobodyRuns(t, { read: { B: free, D: free } })
+  await w.until(26 * H)
+  assert.deepEqual([moves(w), named(w).map(([id]) => id)], [[['B', 3]], ['j1', 'j2']], JSON.stringify(w.log))
+})
+
+test('nobody runs, the pool comes and goes, and an account\'s week ends in between: no moving to and fro', async (t) => {
+  const w = await nobodyRuns(t, { pool: (x) => Math.floor((x - NOW) / H) % 4 === 3, read: { B: (x) => (x < NOW + 10 * H ? full(x) : { fiveHour: win(10, x + 3 * H), weekly: win(70, x + 5 * DAY) }) } })
+  await w.until(48 * H)
+  assert.deepEqual(moves(w), [['pool', 3], ['A', 28]], JSON.stringify(w.log))
+})
+
+test('their processes have just ended, which may be a restart: the fleet moves 5 minutes later', async (t) => {
+  const w = await nobodyRuns(t, { pool: (x) => x >= NOW + 62 * MIN })
+  await w.until(H + 4 * MIN)
+  assert.deepEqual(moves(w), [], 'maybe in the middle of a restart')
+  await w.until(H + 8 * MIN)
+  assert.deepEqual(moves(w), [['pool', 1]])
+})
