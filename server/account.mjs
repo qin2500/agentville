@@ -89,6 +89,8 @@ export const RESPAWN_GUARD_MS = 10 * 60_000
 const RETRY_MS = [2, 4, 8, 15].map((min) => min * 60_000)
 /** Whether a switch that was cut short went through can't be told yet: asked again after this. */
 const UNSURE_MS = 30_000
+/** After this long the user hears of it (onOpenSwitch). */
+const OPEN_MS = 10 * 60_000
 const IN_TERMINAL = 'Open in a terminal: restart it there'
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 const fail = (status, message) => Object.assign(new Error(message), { status })
@@ -298,6 +300,8 @@ function plainWhy(why) {
  * `{ seq }`, passed on to `onSwitched`.
  * `onTerminalJobs(shorts)`: told, on a change to or from the pool, which live jobs can't be restarted because they are
  * open in a terminal; each job once per switch.
+ * `onOpenSwitch(shorts)`: told once when a switch that was cut short could not be settled for OPEN_MS, with its jobs. It
+ * returns the agents that got the notice; while that is nobody it is told again.
  */
 export function createAccount({
   dataDir, claudeHome, onReading, network,
@@ -305,7 +309,7 @@ export function createAccount({
   activity, now: clock = Date.now, sleep: nap = sleep, idleMs = idleMaxMs, everyMs = pollMs,
   permBusy = () => false, permBusyJob = () => false, companyBlock = defaultCompanyBlock,
   compactor: injectedCompactor, onProfile = async () => null, stopped, onSwitched = () => {}, t3Plan = () => [],
-  onLoginChanged = () => null, onTerminalJobs = () => {},
+  onLoginChanged = () => null, onTerminalJobs = () => {}, onOpenSwitch = () => [],
 }) {
   const loginChanged = (info) => { try { return onLoginChanged({ at: clock(), ...info }) || null } catch { return null } }
   // Told after a switch or an undo changed the login (t3-bridge.mjs: account.switched). Never throws; resolves the
@@ -596,8 +600,9 @@ export function createAccount({
   // The last change of Claude's account here (a switch that wasn't rolled back, or an Undo); after a start, from the log.
   // `restart`: the switch line's `{ jobs, profile?, defer? }`, null for an Undo and for a line from before it was written.
   // `done`: jobs restarted since, or given up on. `tries`: short -> { n, next } of failed restarts. `told`: onTerminalJobs.
-  // `settling`: a switch cut short that is being looked into (settle), `unsureAt`: when that last had no answer.
-  let change = null, settling = null, unsureAt = -Infinity
+  // `settling`: a switch cut short that is being looked into (settle), `unsureAt`: when that last had no answer, `left`: that
+  // switch (leaveOpen).
+  let change = null, settling = null, unsureAt = -Infinity, left = null
   const changeOf = (e, told = new Set()) => (e?.action === 'undo' || (e?.action === 'switch' && !e.restored)
     ? { at: e.at, restart: Array.isArray(e.restart?.jobs) ? e.restart : null, done: new Set(), tries: new Map(), told } : null)
   /**
@@ -612,7 +617,7 @@ export function createAccount({
     if ((busy && !locked) || permBusy() || isBlocked() || clock() - unsureAt < UNSURE_MS) return found
     settling = settle(cut, found).catch((e) => {
       console.warn(`[account] a switch that was cut short is not settled: ${stderrLine(e?.message)}`)
-      unsureAt = clock()
+      leaveOpen(cut, 'its files could not be read or written')
       return found
     }).finally(() => { settling = null })
     return settling
@@ -622,7 +627,7 @@ export function createAccount({
    * without a line of their own, newest first. A switch that was put back ends only its own: what was before it stands again.
    */
   async function readLog() {
-    const told = new Set()
+    const told = new Set(), noticed = new Set()
     let found = null, ended = false
     const cuts = []
     const log = await fsp.readFile(path.join(dataDir, 'account-log.jsonl'), 'utf8').catch(() => '')
@@ -630,14 +635,30 @@ export function createAccount({
       let e
       try { e = JSON.parse(line) } catch { continue }
       if (e?.action === 'switching') {
-        if (!ended && Array.isArray(e.line?.restart?.jobs)) cuts.push(e)
+        if (!ended && Array.isArray(e.line?.restart?.jobs)) cuts.push({ ...e, noticed: noticed.has(e.backup) })
         ended = false
       }
       if (e?.action === 'switch') ended = true
+      if (e?.action === 'switch-open') noticed.add(e.backup)
       if ((found = changeOf(e, told))) break
       if (e?.action === 'restart' && Array.isArray(e.results)) for (const r of e.results) if (r?.detail === IN_TERMINAL) told.add(r.id)
     }
     return { found: found || changeOf({ action: 'undo', at: 0 }), cuts }
+  }
+
+  /**
+   * `cut` can't be settled yet: asked again after UNSURE_MS. Once this server has found it so for OPEN_MS (not since the crash:
+   * the network may just need a moment after a start) the user hears of it, and a 'switch-open' line says that they did.
+   */
+  async function leaveOpen(cut, why) {
+    unsureAt = clock()
+    if (left?.backup !== cut.backup) left = { backup: cut.backup, since: unsureAt, said: false, noticed: cut.noticed }
+    const it = left
+    if (it.noticed || unsureAt - it.since < OPEN_MS) return
+    if (!it.said) console.warn(`[account] a switch that was cut short is still open after ${OPEN_MS / 60_000} min: ${why}`)
+    it.said = it.noticed = true
+    try { it.noticed = (await onOpenSwitch([...cut.line.restart.jobs, ...(cut.terminal || [])]))?.length > 0 } catch { it.noticed = false }
+    if (it.noticed) await audit({ at: clock(), action: 'switch-open', backup: cut.backup }).catch(() => {})
   }
 
   /**
@@ -653,7 +674,7 @@ export function createAccount({
     try {
       // Another server may be in the middle of it. Its own switches a server knows by `busy`, so its own process id is a dead
       // one's that was given out again. One that can't be told from the writer counts as the writer (holderLive).
-      if (cut.pid !== process.pid && await holderLive(cut)) { unsureAt = clock(); return before }
+      if (cut.pid !== process.pid && await holderLive(cut)) { leaveOpen(cut, 'the process that began it still runs, or its id is in use again'); return before }
       const latest = await readLog() // it may have written its line just before it ended
       if (latest.cuts[0]?.backup !== cut.backup) return latest.found
       const profile = profileOf(await readSettings())
@@ -662,7 +683,7 @@ export function createAccount({
       if (moved && to === 'personal' && !fs.existsSync(stashFile)) there = false
       if (there && id) {
         const live = await accounts.readLive().then((text) => (text ? accounts.identify(text, { network: true }) : '')).catch(() => null)
-        if (live === null) { unsureAt = clock(); return before }
+        if (live === null) { leaveOpen(cut, "the stored login can't be told"); return before }
         there = live === id
       }
       const dir = path.join(backupRoot, path.basename(String(cut.backup)))

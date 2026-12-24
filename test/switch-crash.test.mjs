@@ -1078,3 +1078,90 @@ test('an Undo after an open switch needs no restarts: the jobs still run on what
     assert.deepEqual([await w.minutes(20), w.restarted()], [[], []])
   }
 })
+
+/** `n` minutes, one look each. */
+const looks = async (w, n) => { for (let i = 0; i < n; i++) { await w.account.lastChangeAt(); await new Promise(setImmediate); w.t += MIN } }
+
+test('a switch that stays open for 10 minutes: one notice for its jobs, once it reached somebody, also across a restart of the server', async (t) => {
+  const w = world(t, { jobs: [J1, J2, J3], flagged: [J1, J2] })
+  const lines = () => console.warn.mock.calls.map((c) => c.arguments[0]).filter((x) => /still open/.test(x))
+  w.openTerminal(J3)
+  await w.dieDuring('B', atLine(w))
+  w.t += 3 * H // the server was down
+  w.identify = () => { throw new Error('offline') }
+  const calls = []
+  let answer = async () => { throw new Error('x') }
+  const listen = { onOpenSwitch: (shorts) => { calls.push(shorts); return answer() } }
+  w.start(listen)
+  await looks(w, 10) // the last one after 9 minutes
+  assert.deepEqual([calls, lines()], [[], []])
+  await looks(w, 1)
+  assert.deepEqual(calls, [[J1, J2, J3]])
+  answer = async () => [] // nobody there
+  await looks(w, 1)
+  answer = async () => ['someone']
+  await looks(w, 1)
+  assert.equal(calls.length, 3)
+  assert.equal(lines().length, 1)
+  assert.match(lines()[0], /10 min.*login/)
+  await looks(w, 30)
+  w.start(listen)
+  await looks(w, 30)
+  assert.deepEqual([calls.length, w.log().map((e) => e.action)], [3, ['switch-open']])
+
+  w.identify = null
+  await w.switchTo('A') // the notice changes nothing about what follows
+  assert.deepEqual(switchLine(w).restart, { jobs: [J1, J2], profile: true })
+  await w.pass(H)
+  await w.dieDuring('pool', atLine(w))
+  w.write(...w.lines().map((e, i, all) => (i === all.length - 1 ? { ...e, pid: process.ppid, startedAt: processStart(process.ppid) ?? Date.now() } : e)))
+  w.start(listen)
+  await looks(w, 30)
+  assert.equal(calls.length, 4, 'the next one has its own')
+  assert.match(lines()[1], /process/)
+})
+
+test('no notice for an open switch that is settled in time, nor while nobody asks for one', async (t) => {
+  const w = world(t), calls = []
+  await w.dieDuring('B', atLine(w))
+  w.start({ onOpenSwitch: (shorts) => { calls.push(shorts); return ['someone'] } })
+  w.identify = () => { throw new Error('offline') }
+  await looks(w, 9)
+  w.identify = null
+  await looks(w, 30)
+  assert.deepEqual([calls, switchLine(w).cutShort], [[], true])
+
+  const quiet = world(t)
+  await quiet.dieDuring('B', atLine(quiet)) // a server without the listener
+  quiet.identify = () => { throw new Error('offline') }
+  await looks(quiet, 30)
+  assert.equal(quiet.log().length, 0)
+})
+
+test('two open switches: each has its own 10 minutes and its own notice', async (t) => {
+  const w = world(t), calls = []
+  await w.dieDuring('B', atLine(w))
+  w.identify = () => { throw new Error('offline') }
+  w.start({ onOpenSwitch: () => { calls.push(w.lines().filter((e) => e.action === 'switching').at(-1).backup); return ['someone'] } })
+  await looks(w, 8)
+  const [first] = w.lines(), second = { ...first, backup: 'later', at: w.t }
+  w.write(first, second)
+  await looks(w, 10)
+  assert.deepEqual(calls, [])
+  await looks(w, 5)
+  assert.deepEqual(calls, ['later'])
+  w.write(...w.lines(), { ...second.line, at: w.t, restored: true }) // put back: the first one is open again
+  await looks(w, 10)
+  assert.equal(calls.length, 1)
+  await looks(w, 5)
+  assert.deepEqual([calls.length, w.log().filter((e) => e.action === 'switch-open').map((e) => e.backup)], [2, ['later', first.backup]])
+})
+
+test('settings that can\'t be read keep a switch open too: a notice after 10 minutes', async (t) => {
+  const w = world(t), calls = []
+  await w.dieDuring('B', atLine(w))
+  w.breakSettings()
+  w.start({ onOpenSwitch: (shorts) => { calls.push(shorts); return ['someone'] } })
+  await looks(w, 15)
+  assert.deepEqual(calls, [[J1, J2]])
+})

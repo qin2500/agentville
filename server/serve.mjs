@@ -488,6 +488,15 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
     t3Plan: () => t3.switchPlan(),
     // Jobs a change to or from the pool can't restart: the user has them open in a terminal.
     onTerminalJobs: async (shorts) => raiseNotice(lastAgents.filter((a) => a.jobId && shorts.includes(a.jobId)).map((a) => a.id), { title: 'Restart it in its terminal', message: 'Open in a terminal, so it could not be moved to the new login. Close it there and open it again.' }),
+    // A switch that was cut short and can't be settled for long: one notice, on a lead among its jobs if there is one.
+    onOpenSwitch: async (shorts) => {
+      const rank = (a) => ['solo', 'lead', 'boss'].indexOf(a.role)
+      for (const a of lastAgents.filter((x) => x.live && x.jobId && shorts.includes(x.jobId)).sort((x, y) => rank(y) - rank(x))) {
+        const ids = await raiseNotice([a.id], { title: 'An account switch is unfinished', message: 'Agentville stopped in the middle of an account switch and could not finish it since. Some agents may still run on the login from before. Switching to another account restarts them.' })
+        if (ids.length) return ids
+      }
+      return []
+    },
     // Switches refuse while a permission-mode switch runs; permSwitch is built just below, so ask it lazily.
     permBusy: () => typeof permSwitch?.isBusy === 'function' && permSwitch.isBusy(),
     permBusyJob: (short) => typeof permSwitch?.busyJob === 'function' && permSwitch.busyJob() === short,
