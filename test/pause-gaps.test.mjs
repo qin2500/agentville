@@ -588,6 +588,42 @@ test('onLeft: a job whose process is gone, once it could go on again, and for 5 
   }
 })
 
+test('onLeft: the network cut them off and their processes are gone: named after a reply of another one, or, if none is to come, once the API host answered in two ticks in a row', async () => {
+  const cut = (id, x = {}) => agent(id, { netStopAt: T0 - H, replyAt: T0 - 2 * H, lastActivityAt: T0 - H, lifecycle: 'idle', live: false, ended: true, ...x }), DONE = { live: true, ended: false, netStopAt: 0, replyAt: T0 - 2 * H, lastActivityAt: T0, lifecycle: 'done' }, BUSY = { ...DONE, lifecycle: 'running' }
+  const yes = (from, not = []) => (min) => min >= from && !not.includes(min)
+  for (const [name, others, up, after, asked, extra] of [ // `up(min)`: the API host answers; `after`: the minute they are named in; `asked`: how often it was asked by then
+    ['nobody runs', [], yes(0), 6, 2],
+    ['nobody runs, away for 20 min', [], yes(20), 21, 17],
+    ['it comes and goes', [], yes(0, [6, 8, 10]), 12, 8],
+    ['one runs, but is finished', [agent('x', DONE)], yes(0), 6, 2],
+    ['one is at work: its reply is waited for', [agent('x', BUSY)], yes(0), null, 0],
+    ['no usage', [], yes(0), null, 0, { room: false }],
+    ['auto-switch is off', [], yes(0), null, 0, { auto: () => false }],
+  ]) {
+    let min = 0, asks = 0, named = null
+    const w = resumeAged([cut('a'), cut('b'), ...others], { online: async () => { asks++; return up(min) }, ...(extra?.auto && { auto: extra.auto }) })
+    w.room = extra?.room ?? true
+    for (; min < 29; min++) { const n = asks; await w.tick(); assert.ok(asks - n <= 1, `${name}: asked once in a tick at most`); if (w.left.length && named === null) { named = min; assert.equal(asks, asked, name) } }
+    assert.equal(named, after, name)
+    assert.equal(w.left.length, after === null ? 0 : 1, `${name}: once`)
+    assert.equal(asks, asked, `${name}: not asked any more`)
+  }
+  // One is still to be told itself: that comes first, and its reply shows whether it works.
+  const x = cut('x', { live: true, ended: false }), v = resumeAged([cut('a'), x], { online: async () => v.t >= T0 + 10 * MIN, deliverTo: async () => { v.toldAt = v.t; Object.assign(x, { lifecycle: 'running', lastActivityAt: v.t }); return true } })
+  for (let i = 0; i < 20; i++) await v.tick()
+  assert.ok(v.toldAt >= T0 + 10 * MIN)
+  assert.deepEqual(v.left, [])
+  x.replyAt = v.t
+  await v.tick()
+  assert.equal(v.left.length, 1)
+  const w = resumeAged([cut('a'), agent('x', BUSY)], { online: async () => false })
+  for (let i = 0; i < 9; i++) await w.tick()
+  assert.equal(w.left.length, 0)
+  w.agents[1].replyAt = w.t
+  await w.tick()
+  assert.deepEqual(w.left, [[{ id: 'claude-code:a', name: 'n-a' }]], 'as before: a reply shows it')
+})
+
 test('onLeft: only those that got the notice are done; the others are tried again. And one that three messages did not reach', async () => {
   const gone = (id) => limitJob(id, T0 - H, null, { live: false, ended: true }), w = resumeAged([gone('a'), gone('b')], { onLeft: async (list) => { w.left.push(list.map((a) => a.id.slice(12))); return ['claude-code:a'] } })
   for (let i = 0; i < 8; i++) await w.tick()

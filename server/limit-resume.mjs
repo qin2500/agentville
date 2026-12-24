@@ -118,6 +118,7 @@ export function createLimitResume({ dataDir, agents, canRequest, readingAt = () 
   let state = loadSync()
   let running = null
   const gone = new Map() // agent id -> since when it has no process
+  let reached = false // the last tick had only `online()` to go by, and it said yes
   let netWorked = 0 // when the last tick found that it works, 0 if it didn't
   let saving = Promise.resolve()
 
@@ -221,8 +222,9 @@ export function createLimitResume({ dataDir, agents, canRequest, readingAt = () 
   }
 
   async function tickOnce() {
-    const worked = netWorked
+    const worked = netWorked, before = reached
     netWorked = 0
+    reached = false
     if (!state.enabled || isHolding()) return []
     const t = now()
     const opts = () => ({ told: state.told, now: t, selfId })
@@ -264,9 +266,12 @@ export function createLimitResume({ dataDir, agents, canRequest, readingAt = () 
       && !(state.told[a.id] > change && t - state.told[a.id] < repeatMs && !(a.net && a.replyAt > state.told[a.id] && lately(a.id).length < NET_MAX)) // stopped again soon after a "continue": once per outage
       && !(a.resetsAt > t && !a.over)
       && ownerOf(a.id, a.stopAt) === 'pause' // a handoff owns it otherwise: only the hand-back resumes it
-    // Named only when it could go on: also the network must work, as a reply since shows.
-    const net = lost.some((a) => a.net) && await safe(auto, false)
-    await leave((await refusals(lost)).filter((a) => due(a) && (!a.net || (net && all.some((x) => x.replyAt > a.stopAt)))))
+    // Named only when it could go on. After the network cut it off that must work too: a reply since shows it. If none is to come, as
+    // no agent is working or still to be told after such a cut, `online()` has to do, in two ticks in a row.
+    const named = (await refusals(lost)).filter(due), cut = named.some((a) => a.net) && await safe(auto, false)
+    const heard = (a) => all.some((x) => x.replyAt > a.stopAt)
+    if (cut && named.some((a) => a.net && !heard(a)) && !first.some((a) => a.net) && !all.some((a) => a.live && a.bucket === 'building')) reached = Boolean(await safe(online, false))
+    await leave(named.filter((a) => !a.net || (cut && (heard(a) || (before && reached)))))
     const waiting = first.filter(due)
     if (!waiting.length) return []
     let far = false, ask = false // `ask`: nobody can say whether the pool can be reached, so one agent finds out
