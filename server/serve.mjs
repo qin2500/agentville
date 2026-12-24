@@ -1041,8 +1041,10 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
     res.writeHead(200, {
       'content-type': ARTIFACT_TYPES[path.extname(file).toLowerCase()] || 'application/octet-stream',
       'cache-control': 'no-store',
-      'referrer-policy': 'no-referrer', // the address has the key: other sites the page loads or opens never see it
+      'referrer-policy': 'no-referrer',
       ...(keyed ? { 'access-control-allow-origin': 'null' } : {}),
+      // Without allow-same-origin the page has no origin, and so no referrer either, whatever policy it sets itself: that
+      // is what keeps the key in its address from the sites it loads or opens.
       'content-security-policy': 'sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox allow-forms allow-modals allow-downloads',
     })
     if (req.method === 'HEAD') return res.end()

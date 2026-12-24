@@ -28,7 +28,7 @@ test.beforeAll(async () => {
     'pic.svg': svg('red'), 'bg.svg': svg('blue'), 'app.js': 'window.classic = true', 'mod.js': 'window.modular = true', 'data.json': '{"ok":true}',
   }
   for (const [name, text] of Object.entries(files)) fs.writeFileSync(path.join(src, name), text)
-  fs.writeFileSync(path.join(src, 'index.html'), `<!doctype html><link rel="stylesheet" href="style.css"><script src="app.js"></script><script type="module" src="mod.js"></script>
+  fs.writeFileSync(path.join(src, 'index.html'), `<!doctype html><meta name="referrer" content="unsafe-url"><link rel="stylesheet" href="style.css"><script src="app.js"></script><script type="module" src="mod.js"></script>
     <h1 id="h">With files</h1><img id="pic" src="pic.svg" alt=""><img src="${site}/pic.svg" alt=""><div id="bg"></div>
     <a href="${site}/link" target="_blank">Link</a> <button onclick="window.open('${site}/popup')">Popup</button>
     <form action="${site}/form" method="post" target="_blank"><button>Send</button></form>
