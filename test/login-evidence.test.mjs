@@ -169,21 +169,21 @@ test("limit-resume: a job the pool's own login refused waits for a sign that it 
 
 test('pause: a stopped agent is recorded without a message and told to go on; one that got a reply since is left alone', async () => {
   const A = (id, extra = {}) => ({ id, name: id, role: 'lead', hidden: false, bucket: 'stalled', live: true, ...extra })
-  const s = { t: S, blocked: { why: 'all accounts low', until: S + H }, sent: [], told: {}, dir: tmp(), agents: [A('works', { bucket: 'building' }), A('stopped', { limitStopAt: S - MIN }), A('refused', { authStopAt: S - MIN }), A('pool', { poolDownAt: S - MIN }), A('asked'), A('back', { limitStopAt: S - MIN })] }
+  const s = { t: S, blocked: { why: 'all accounts low', until: S + H }, sent: [], told: {}, dir: tmp(), agents: [A('works', { bucket: 'building' }), A('stopped', { limitStopAt: S - MIN }), A('refused', { authStopAt: S - MIN }), A('pool', { poolDownAt: S - MIN }), A('throttled', { tempStop: { at: S - MIN, retryAt: S + MIN } }), A('net', { netStopAt: S - MIN }), A('asked'), A('back', { limitStopAt: S - MIN })] }
   const make = () => createUsagePause({ dataDir: s.dir, agents: () => s.agents, blocked: () => s.blocked, canRequest: () => true, toldAt: (id) => s.told[id] || 0,
     deliverTo: async (id, text) => { s.sent.push([id, text === RESUME_TEXT ? 'continue' : 'pause']); return true }, now: () => s.t, sleep: async (ms) => { s.t += ms } })
   await make().tick()
   assert.deepEqual(s.sent, [['works', 'pause'], ['asked', 'pause']])
   const up = make() // the server restarts during the pause, and one more agent starts work
-  s.agents.splice(5, 0, A('late', { bucket: 'building' })); s.t += MIN; await up.tick()
+  s.agents.splice(7, 0, A('late', { bucket: 'building' })); s.t += MIN; await up.tick()
   const saved = JSON.parse(fs.readFileSync(path.join(s.dir, 'usage-pause.json'), 'utf8'))
-  assert.deepEqual(saved.agents.map((a) => a.id), ['works', 'stopped', 'refused', 'pool', 'asked', 'back', 'late'])
+  assert.deepEqual(saved.agents.map((a) => a.id), ['works', 'stopped', 'refused', 'pool', 'throttled', 'net', 'asked', 'back', 'late'])
   assert.deepEqual(actedStops({ usagePause: saved, now: s.t }).map((e) => e.agentId).sort(), ['asked', 'late', 'works'], 'a stop nobody acted on is not reported as handled')
   s.t += 10 * MIN; s.told.back = s.told.asked = s.t; s.t += MIN
   Object.assign(s.agents.at(-1), { limitStopAt: 0, replyAt: s.t, bucket: 'building' }) // the one that was asked
   s.sent = []; s.blocked = null
   for (let i = 0; i < 4; i++) { s.t += MIN; await up.tick() }
-  assert.deepEqual(s.sent.map(([id, what]) => `${id} ${what}`).sort(), ['asked continue', 'late continue', 'pool continue', 'refused continue', 'stopped continue', 'works continue'], 'asked got no reply yet')
+  assert.deepEqual(s.sent.map(([id, what]) => `${id} ${what}`).sort(), ['asked continue', 'late continue', 'net continue', 'pool continue', 'refused continue', 'stopped continue', 'throttled continue', 'works continue'], 'asked got no reply yet')
 })
 
 test('sub-agents killed while a switch was under way are resumed: they died on the login before', () => {
