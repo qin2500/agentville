@@ -24,7 +24,7 @@ import { createObservers, observerPrompt, observerMessage, recentContext, search
 import { createGateway, TOOL as GATEWAY_TOOL } from './gateway.mjs'
 import { createGatewayKeeper, CHECK_MS as GATEWAY_KEEP_MS } from './gateway-keeper.mjs'
 import { approvalNote, APPROVAL_NOTE_ERROR } from './approval-note.mjs'
-import { autoSendSeconds as autoSendOf, autoAt, createPauses, dueNow, MAX_SECONDS as AUTO_SEND_MAX } from './auto-send.mjs'
+import { autoSendSeconds as autoSendOf, autoAt, createPauses, createWakeCheck, dueNow, MAX_SECONDS as AUTO_SEND_MAX } from './auto-send.mjs'
 import { createMailbox } from './gateway-mail.mjs'
 import { callTool } from './gateway-send.mjs'
 import { createRouter, decide } from './gateway-route.mjs'
@@ -235,8 +235,9 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
   const routeSettings = () => { try { return JSON.parse(fs.readFileSync(routeSettingsFile, 'utf8')) || {} } catch { return {} } }
   /** Seconds an outgoing message waits for the owner before it sends by itself (auto-send.mjs); 0 = always wait. */
   const autoSendSeconds = () => autoSendOf(routeSettings())
-  // For outgoing and for incoming messages, the server's start or the last change of the setting. A waiting message has its
-  // full time again from there: one that came due while the server was off, or while the setting was 0, must not go at once.
+  // For outgoing and for incoming messages, the server's start, the last change of the setting or the computer's last wake.
+  // A waiting message has its full time again from there: one that came due while the server was off, while the setting was 0
+  // or while the computer slept must not go at once.
   let sendSince = Date.now(), routeSince = Date.now()
   /** When the judge's call on an incoming message is carried out (ms), or null: the owner decides. */
   const deadlineOf = (st) => { const ms = autoMs(); return st?.deadline && ms ? Math.max(st.deadline, routeSince + ms) : null }
@@ -2199,13 +2200,17 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
     aEvery.unref()
     server.on('close', () => clearInterval(aEvery))
   }
-  Object.assign(server, { autoSendOutbox, routeGatewayMail }) // for tests; the timers below call them every 2 s and 10 s
+  const checkWake = createWakeCheck((now) => { sendSince = routeSince = now; pauses.restart(now) })
+  // Both timers check: after a sleep either one can be the first to run.
+  const sendTick = () => { checkWake(); return autoSendOutbox() }
+  const routeTick = () => { checkWake(); return routeGatewayMail() }
+  Object.assign(server, { autoSendOutbox, routeGatewayMail, sendTick, routeTick }) // for tests; the timers below call the ticks every 2 s and 10 s
   // Gateway routing: new messages are synced and routed every 10 s (never under test unless a sampler interval is set).
   if (sampleMs) {
-    const gFirst = setTimeout(() => routeGatewayMail(), 8000)
-    const gEvery = setInterval(() => routeGatewayMail(), 10_000)
+    const gFirst = setTimeout(routeTick, 8000)
+    const gEvery = setInterval(routeTick, 10_000)
     // Outgoing requests nobody answered send by themselves after autoSendSeconds(); checked every 2 s.
-    const oEvery = setInterval(() => autoSendOutbox(), 2000)
+    const oEvery = setInterval(sendTick, 2000)
     gFirst.unref(); gEvery.unref(); oEvery.unref()
     server.on('close', () => { clearTimeout(gFirst); clearInterval(gEvery); clearInterval(oEvery) })
     // The gateway's session stays running while Agentville runs (gateway-keeper.mjs): checked once a minute.
