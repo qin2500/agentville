@@ -108,8 +108,8 @@ export function resumeTargets(record, agents, selfId = null, provider = 'claude'
   return out
 }
 
-/** Stopped on the limit, or because its login was refused (the private facts serve.mjs passes on). */
-const isStopped = (a) => a.limitStopAt > 0 || a.authStopAt > 0
+/** Stopped on the limit, or because its login (or the pool's own) was refused (the private facts serve.mjs passes on). */
+const isStopped = (a) => a.limitStopAt > 0 || a.authStopAt > 0 || a.poolDownAt > 0
 
 const fresh = () => ({ state: 'running', since: null, until: null, reason: null, agents: [], resumed: [], deferred: [] })
 
@@ -247,8 +247,9 @@ export function createUsagePause({ dataDir, provider = 'claude', file: fileName 
       if (d.asked) {
         current ??= await list()
         const a = current.find((x) => x.id === d.id)
-        // It answered, or was refused again (limit-resume.mjs tells it after that refusal's reset).
-        const answered = a && (a.replyAt > d.asked || Math.max(a.limitStopAt || 0, a.authStopAt || 0) > d.asked)
+        // It answered, somebody told it again, or it stopped on something that limit-resume.mjs waits out before it tells it
+        // again. Not a refused login: that is no answer, and nobody else tells it to go on when the login works after all.
+        const answered = toldAt(d.id) > d.asked || (a && Math.max(a.replyAt || 0, a.limitStopAt || 0, a.tempStop?.at || 0, a.poolDownAt || 0) > d.asked)
         if (!answered && t - d.asked < ANSWER_MS) continue
         if (answered) { state.deferred = state.deferred.filter((x) => x !== d); await save(); results.push({ id: d.id, status: 'working' }); continue }
       }

@@ -17,7 +17,8 @@
  * - usage is back: not holding (usage-pause paused or resuming, or fleet sending off), auto-switch not blocked,
  *   `canRequest()` true, a usage reading taken AFTER the stop, and Claude's credential cache past the last
  *   account change (SETTLE_MS); and not before the reset its own refusal named, unless that refusal is history
- *   (`over(agent)`: it was on the login before, or its limit was reset early);
+ *   (`over(agent)`: it was on the login before, or its limit was reset early). A pool that couldn't sign in to its own
+ *   accounts names none: only once somebody gets a reply there, or the agent is on another login;
  * - no handoff owns it (`owner(id, stopAt)` is 'pause': a non-terminal or done handoff, or a hand-back that
  *   already resumed it, means the handoff flow resumes it, never this module);
  * - it did not get a "continue" in the last REPEAT_MS: an agent that stops again right after one is left to the
@@ -52,14 +53,15 @@ export const STAGGER_MS = 2000
 
 /**
  * The agents stopped on the limit that this module may resume, ignoring usage: `[{ id, name, stopAt }]`. Pure. Also those
- * the pool throttled or a gateway failed (`tempStop`): nothing is out, but they stay stopped until someone tells them.
+ * the pool throttled or a gateway failed (`tempStop`), or that it refused because it can't sign in to its own accounts
+ * (`poolDownAt`): they too stay stopped until someone tells them.
  * `told`: id -> when it last got a "continue".
  */
 export function stoppedAgents(agents, { told = {}, now = Date.now(), selfId = null, maxAgeMs = MAX_AGE_MS } = {}) {
   const seen = new Set()
   const out = []
   for (const a of agents || []) {
-    const stopAt = Number(a?.limitStopAt) || Number(a?.tempStop?.at) || 0
+    const stopAt = Number(a?.poolDownAt) || Number(a?.limitStopAt) || Number(a?.tempStop?.at) || 0
     if (!(stopAt > 0) || seen.has(a.id) || problem(a, selfId)) continue
     if (now - stopAt > maxAgeMs || stopAt <= (told[a.id] || 0)) continue
     seen.add(a.id)
@@ -184,7 +186,9 @@ export function createLimitResume({ dataDir, agents, canRequest, readingAt = () 
       const all = await list(fresh), byId = new Map(all.map((a) => [a.id, a]))
       return Promise.all(stoppedAgents(all, opts()).map(async (s) => {
         const a = byId.get(s.id)
-        return a.limitStopAt > 0 ? { ...s, resetsAt: a.refusedReset || 0, over: await safe(() => over(a, state.told[a.id] || 0), 0) } : { ...s, resetsAt: a.tempStop.retryAt, over: 0 }
+        if (!(a.poolDownAt > 0 || a.limitStopAt > 0)) return { ...s, resetsAt: a.tempStop.retryAt, over: 0 }
+        // The pool's own login names no reset: only a reply there, or another login, ends that one.
+        return { ...s, resetsAt: a.poolDownAt > 0 ? Infinity : a.refusedReset || 0, over: await safe(() => over(a, state.told[a.id] || 0), 0) }
       }))
     }
     const first = await stopped(false)

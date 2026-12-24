@@ -3,6 +3,7 @@
 // reset, or more than 3 times in 5 hours without an answer. See pause-world.mjs.
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { POOL_DOWN_NOTICE } from '../server/autoswitch.mjs'
 import { PAUSE_TEXT, RESUME_TEXT } from '../server/usage-pause.mjs'
 import { acct, createWorld, NOW, MIN, H, DAY, OPUS, SONNET } from './pause-world.mjs'
 
@@ -171,22 +172,22 @@ scene('one job is throttled again and again: 3 "continue" in 5 hours, one notice
   assert.equal(working(w), 3)
 })
 
-scene('the pool needs its administrator: one notice, nobody is told anything and nobody waits; another one only after it worked again', { accounts: OUT, active: 'pool', pool: 'up', stopped: [], burn: 0.1 }, async (w) => {
+scene('the pool needs its administrator: one notice for as long as it lasts, another only after it worked again', { accounts: OUT, active: 'pool', pool: 'up', stopped: [], burn: 0.1 }, async (w) => {
+  const admin = () => w.notices.filter((n) => n.title === POOL_DOWN_NOTICE.title)
   w.poolAdmin = true
-  await stays(w, 'running', 6 * H)
+  await until(w, 5 * MIN, () => w.state() === 'paused')
   assert.ok(w.agents.every((a) => a.poolDownAt && !a.limitStopAt && !a.refusals.length))
-  assert.deepEqual(w.sent, [])
-  assert.equal(w.notices.length, 1)
-  assert.ok(w.notices[0].type === 'agents' && w.notices[0].ids.length > 0 && w.notices[0].title && w.notices[0].message)
+  await stays(w, 'paused', 6 * H)
+  assert.deepEqual(w.by('pause'), [], 'nobody is told to wait')
+  assert.equal(admin().length, 1)
+  assert.ok(admin()[0].type === 'agents' && admin()[0].ids.length > 0 && admin()[0].message)
   w.poolAdmin = false
-  for (const a of w.agents) w.message(a) // the user goes on once it is connected again
+  await until(w, H, () => working(w) === 4)
   await stays(w, 'running', 30 * MIN)
-  assert.equal(working(w), 4)
-  assert.equal(w.notices.length, 1)
+  assert.equal(admin().length, 1)
   w.poolAdmin = true
-  await stays(w, 'running', H)
-  assert.equal(w.notices.length, 2)
-  assert.deepEqual(w.sent, [])
+  await until(w, 5 * MIN, () => w.state() === 'paused')
+  assert.equal(admin().length, 2)
 })
 
 // ---- the account can't be read ----

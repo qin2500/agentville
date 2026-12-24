@@ -153,7 +153,7 @@ test('the pool: only a used-up quota is a refusal, with its model and its own re
     const f = await factsOf(talk([reply(ago(29)), user(ago(21)), failed(ago(20), text)]))
     assert.deepEqual([f.replyAt, f.refusals, f.refusedModel, f.refusedReset], [ago(29), [], '', null], `neither a refusal nor a reply: ${text}`)
     const after = await factsOf(talk([reply(ago(29)), failed(ago(25), OUT), failed(ago(20), text)]))
-    assert.deepEqual([after.refusals, after.refusedModel, after.refusedReset], [[ago(25)], 'opus', ago(25) + OUT_MS], `the refusal before it stands: ${text}`)
+    assert.deepEqual([after.refusals, after.refusedModel, after.refusedReset], [[ago(25)], ...(text === ADMIN ? ['', null] : ['opus', ago(25) + OUT_MS])], `the refusal before it stands, but the pool's own login is about no model: ${text}`)
   }
 })
 

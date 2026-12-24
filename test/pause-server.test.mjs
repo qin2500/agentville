@@ -327,17 +327,44 @@ test('with auto-switch off a throttled job is still told to continue: that is no
   assert.deepEqual([w.got, w.probes()], [{ [J1]: [RESUME_TEXT], [J2]: [], [J3]: [] }, []])
 })
 
-test('the pool needs its administrator: one notice, no message to any job, no pause', async (t) => {
+test('the pool cannot sign in to its own accounts: one notice, and nobody is told to wait; after 45 min one job is asked, and its answer starts the others', async (t) => {
   const w = await world(t)
   w.pass(MIN)
   for (const short of [J1, J2, J3]) w.fails(short, ADMIN)
-  for (let i = 0; i < 12; i++) { await w.tick(); w.pass(10 * MIN) }
+  const from = w.now
+  await w.tick()
+  assert.deepEqual([w.server.usagePause.info().state, w.server.sampler.reading().out], ['paused', true])
+  while (w.now < from + PROBE_EVERY_MS - 5 * MIN) { w.pass(5 * MIN); await w.tick() }
   assert.deepEqual(w.got, { [J1]: [], [J2]: [], [J3]: [] })
-  assert.deepEqual([w.server.usagePause.info().state, (await w.server.sampler.info()).blocked], ['running', null])
-  const notices = await w.notices()
-  assert.ok(notices.length, 'somebody is told')
-  assert.ok(notices.every(([, title, count]) => title === POOL_DOWN_NOTICE.title && count === 1), JSON.stringify(notices))
+  const admin = async () => (await w.notices()).filter(([, title]) => title === POOL_DOWN_NOTICE.title)
+  assert.ok((await admin()).length, 'somebody is told')
+  assert.ok((await admin()).every(([, , count]) => count === 1))
   assert.deepEqual(shown(await w.agents()), [])
+  w.pass(5 * MIN)
+  await w.tick()
+  const asked = [J1, J2, J3].filter((short) => w.got[short].length), others = [J1, J2, J3].filter((short) => !asked.includes(short))
+  assert.deepEqual([asked.length, w.got[asked[0]]], [1, ['continue']])
+  w.pass(MIN)
+  w.reply(asked[0])
+  await w.tick()
+  assert.equal(w.server.usagePause.info().state, 'running')
+  for (let i = 0; i < 6; i++) { await w.tick(); w.pass(5 * MIN) }
+  assert.deepEqual(w.got, { [asked[0]]: ['continue'], [others[0]]: [RESUME_TEXT], [others[1]]: [RESUME_TEXT] })
+})
+
+test('the pool cannot sign in to one of its accounts: the job it refused is told to continue once another got a reply', async (t) => {
+  const w = await world(t)
+  w.pass(MIN)
+  w.fails(J1, ADMIN)
+  await w.tick()
+  w.pass(4 * MIN)
+  await w.tick()
+  assert.deepEqual(w.got[J1], [], 'nobody has')
+  w.reply(J2)
+  w.pass(MIN)
+  for (let i = 0; i < 5; i++) { await w.tick(); w.pass(5 * MIN) }
+  assert.deepEqual(w.got, { [J1]: [RESUME_TEXT], [J2]: [], [J3]: [] })
+  assert.equal(w.server.usagePause.info().state, 'running')
 })
 
 test('a job from before the change to the pool whose restart is still to come is not told to continue; the sampler\'s tick restarts it', async (t) => {

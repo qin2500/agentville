@@ -744,7 +744,8 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
     owner: (id, since) => (handoffs?.inFlight(id) ? 'pending' : handoffs?.resumeOwner ? handoffs.resumeOwner(id, since) : 'pause'),
     deliverTo: async (id, text) => {
       if (usagePause.holding() || sendingBlocked() || dryRun()) return false
-      if (!limitStops.get(id) && !privateFacts.get(id)?.evidence?.tempStop) return false // resumed since: its stop is gone from the fresh scan
+      const { tempStop, poolDownAt } = privateFacts.get(id)?.evidence || {}
+      if (!limitStops.get(id) && !tempStop && !poolDownAt) return false // resumed since: its stop is gone from the fresh scan
       return deliverText(id, text, 'limit-resume')
     },
     log: (entry) => logFleet(entry) })

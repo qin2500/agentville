@@ -6,7 +6,8 @@
  *
  * Automatic use: when every account is out, a reset is spent before the shared pool (autoswitch.mjs). The grant
  * that ends soonest goes first (so none expires unused), on an account it actually refills (a weekly-out account
- * needs one that clears `seven_day`), preferring the account whose own limit is furthest from resetting by itself.
+ * needs one that clears `seven_day`; one where every model the agents use is out needs one that names their windows),
+ * preferring the account whose own limit is furthest from resetting by itself.
  */
 
 /** The window keys a grant must clear for an account that is out on that window. */
@@ -33,25 +34,28 @@ export function outWindows(reading) {
 
 /** Does grant `g` refill every window in `out`? A grant that names nothing it clears is taken as a full reset. */
 export const refills = (g, out) => !g.clears?.length || out.every((k) => g.clears.includes(CLEARS[k]))
+/** Does it lift the limits these models have of their own? Only one that names their windows. */
+const MODEL_WINDOW = { fable: 'seven_day_overage_included' }
+const lifts = (g, models) => models.every((m) => g.clears?.includes(MODEL_WINDOW[m] || `seven_day_${m}`))
 
 /**
  * The account and grant to spend a reset on, or null. `accounts`: the usage list (`[{ id, fiveHour, weekly, resets,
- * error? }]`); `skip`: ids never to use (company seats, quarantine on the work Wi-Fi, ...); `tried`: Map id -> time of
- * the last attempt that used nothing (skipped for RESET_RETRY_MS). An account that is not out is not a candidate: the
- * switch logic would simply move to it.
+ * error?, modelsOut? }]`, `modelsOut`: the models the agents use, when each of them is out there); `skip`: ids never to use
+ * (company seats, quarantine on the work Wi-Fi, ...); `tried`: Map id -> time of the last attempt that used nothing (skipped
+ * for RESET_RETRY_MS). An account that is not out is not a candidate: the switch logic would simply move to it.
  */
 export function pickReset({ accounts = [], skip = new Set(), tried = new Map(), now = Date.now() } = {}) {
   const out = []
   for (const a of accounts) {
     if (!a?.id || a.error || skip.has(a.id) || now - (tried.get(a.id) || 0) < RESET_RETRY_MS) continue
-    const blocking = outWindows(a)
-    if (!blocking.length) continue
-    // When it would free up on its own: the latest reset among its out windows (unknown: far away).
-    const back = Math.max(...blocking.map((k) => a[k]?.resetsAt || Infinity))
-    for (const g of liveGrants(a, now)) if (refills(g, blocking)) out.push({ id: a.id, grant: g, back })
+    const blocking = outWindows(a), models = a.modelsOut || []
+    if (!blocking.length && !models.length) continue
+    // When it would free up on its own: the latest reset among its out windows (unknown, or a model's: far away).
+    const back = models.length ? Infinity : Math.max(...blocking.map((k) => a[k]?.resetsAt || Infinity))
+    for (const g of liveGrants(a, now)) if (refills(g, blocking) && lifts(g, models)) out.push({ id: a.id, grant: g, back, models })
   }
   out.sort((x, y) => (x.grant.endsAt || Infinity) - (y.grant.endsAt || Infinity) || y.back - x.back)
-  return out[0] ? { id: out[0].id, grant: out[0].grant } : null
+  return out[0] ? { id: out[0].id, grant: out[0].grant, ...(out[0].models.length && { models: out[0].models }) } : null
 }
 
 /**

@@ -51,6 +51,14 @@ test('stopped, works, unknown', () => {
   assert.equal(at({ refusals: [S + 40e3] }, account), 'stopped')
 })
 
+test('a pool that cannot sign in to its own accounts refuses too, after every refusal before it, until a reply', () => {
+  assert.deepEqual(refusalsOf({ poolDownAt: S }), [S])
+  assert.deepEqual(refusalsOf({ refusals: [S - MIN], limitStopAt: S - MIN, poolDownAt: S }), [S - MIN, S])
+  assert.deepEqual(refusalsOf({ poolDownAt: S, replyAt: S + 1 }), [])
+  assert.equal(stateOn({ liveSince: S + MIN, replyAt: 0, refusals: [], poolDownAt: S + 2 * MIN }, pool), 'stopped')
+  assert.equal(stateOn({ liveSince: S + 3 * MIN, replyAt: 0, refusals: [], poolDownAt: S + 2 * MIN }, pool), 'unknown', 'restarted since')
+})
+
 test('without a transcript the recorded stop counts, unless a reply came after it', () => {
   assert.deepEqual(refusalsOf({ limitStopAt: S }), [S])
   assert.equal(refusedAt({ limitStopAt: S, replyAt: S + 1 }), 0)
@@ -146,23 +154,36 @@ test("limit-resume sends nothing before the refusal's own reset, unless that ref
   assert.equal(w.sent.length, 1, 'refused on the login before: its reset is not this one\'s')
 })
 
+test("limit-resume: a job the pool's own login refused waits for a sign that it is over, then gets one \"continue\", at most three without a reply", async () => {
+  const w = { t: S, over: 0, sent: [], notices: [] }
+  const a = { id: 'claude-code:a', name: 'a', harness: 'claude-code', provider: 'claude', kind: 'job', live: true, bucket: 'stalled', limitStopAt: 0, replyAt: S - H, refusals: [], poolDownAt: S - MIN }
+  const lr = createLimitResume({ dataDir: tmp(), agents: async () => [{ ...a }], canRequest: () => true, readingAt: () => w.t, over: () => w.over, onLimit: (id, x) => w.notices.push(x),
+    deliverTo: async () => { w.sent.push((w.t - S) / MIN); a.poolDownAt = w.t + 1000; return true }, now: () => w.t, sleep: async () => {} })
+  for (; w.t < S + 6 * H; w.t += MIN) await lr.tick()
+  assert.deepEqual(w.sent, [], 'nobody got a reply there')
+  w.over = true
+  for (; w.t < S + 10 * H; w.t += MIN) await lr.tick()
+  assert.deepEqual(w.sent, [360, 390, 420], 'refused each time: every REPEAT_MS, then no more')
+  assert.equal(w.notices.length, 1)
+})
+
 test('pause: a stopped agent is recorded without a message and told to go on; one that got a reply since is left alone', async () => {
   const A = (id, extra = {}) => ({ id, name: id, role: 'lead', hidden: false, bucket: 'stalled', live: true, ...extra })
-  const s = { t: S, blocked: { why: 'all accounts low', until: S + H }, sent: [], told: {}, dir: tmp(), agents: [A('works', { bucket: 'building' }), A('stopped', { limitStopAt: S - MIN }), A('refused', { authStopAt: S - MIN }), A('asked'), A('back', { limitStopAt: S - MIN })] }
+  const s = { t: S, blocked: { why: 'all accounts low', until: S + H }, sent: [], told: {}, dir: tmp(), agents: [A('works', { bucket: 'building' }), A('stopped', { limitStopAt: S - MIN }), A('refused', { authStopAt: S - MIN }), A('pool', { poolDownAt: S - MIN }), A('asked'), A('back', { limitStopAt: S - MIN })] }
   const make = () => createUsagePause({ dataDir: s.dir, agents: () => s.agents, blocked: () => s.blocked, canRequest: () => true, toldAt: (id) => s.told[id] || 0,
     deliverTo: async (id, text) => { s.sent.push([id, text === RESUME_TEXT ? 'continue' : 'pause']); return true }, now: () => s.t, sleep: async (ms) => { s.t += ms } })
   await make().tick()
   assert.deepEqual(s.sent, [['works', 'pause'], ['asked', 'pause']])
   const up = make() // the server restarts during the pause, and one more agent starts work
-  s.agents.splice(4, 0, A('late', { bucket: 'building' })); s.t += MIN; await up.tick()
+  s.agents.splice(5, 0, A('late', { bucket: 'building' })); s.t += MIN; await up.tick()
   const saved = JSON.parse(fs.readFileSync(path.join(s.dir, 'usage-pause.json'), 'utf8'))
-  assert.deepEqual(saved.agents.map((a) => a.id), ['works', 'stopped', 'refused', 'asked', 'back', 'late'])
+  assert.deepEqual(saved.agents.map((a) => a.id), ['works', 'stopped', 'refused', 'pool', 'asked', 'back', 'late'])
   assert.deepEqual(actedStops({ usagePause: saved, now: s.t }).map((e) => e.agentId).sort(), ['asked', 'late', 'works'], 'a stop nobody acted on is not reported as handled')
   s.t += 10 * MIN; s.told.back = s.told.asked = s.t; s.t += MIN
   Object.assign(s.agents.at(-1), { limitStopAt: 0, replyAt: s.t, bucket: 'building' }) // the one that was asked
   s.sent = []; s.blocked = null
   for (let i = 0; i < 4; i++) { s.t += MIN; await up.tick() }
-  assert.deepEqual(s.sent.map(([id, what]) => `${id} ${what}`).sort(), ['asked continue', 'late continue', 'refused continue', 'stopped continue', 'works continue'], 'asked got no reply yet')
+  assert.deepEqual(s.sent.map(([id, what]) => `${id} ${what}`).sort(), ['asked continue', 'late continue', 'pool continue', 'refused continue', 'stopped continue', 'works continue'], 'asked got no reply yet')
 })
 
 test('sub-agents killed while a switch was under way are resumed: they died on the login before', () => {
@@ -191,6 +212,10 @@ test('pause: an agent told to go on just before it lifts is not told twice: only
   for (const [name, then, want] of [
     ['it answers', (a, t) => { a.replyAt = t; a.limitStopAt = 0 }, []],
     ['it is refused again', (a, t) => { a.limitStopAt = t }, []],
+    ['it is throttled for long', (a, t) => { a.tempStop = { at: t, retryAt: t + H } }, []],
+    ["it is refused by the pool's own login", (a, t) => { a.poolDownAt = t }, []],
+    ['it was throttled, and told again since', (a, t, told) => { told.asked = t }, []],
+    ['its login is refused, which works after all', (a, t) => { a.authStopAt = t }, ['asked']],
     ['no answer', () => {}, ['asked']],
   ]) {
     const A = (id, extra = {}) => ({ id, name: id, role: 'lead', hidden: false, bucket: 'stalled', live: true, limitStopAt: S - MIN, replyAt: S - H, ...extra })
@@ -204,7 +229,7 @@ test('pause: an agent told to go on just before it lifts is not told twice: only
     for (let i = 0; i < 3; i++) await up.tick()
     assert.deepEqual(s.sent, ['other'], name)
     assert.equal(up.info().state, 'running')
-    then(s.agents[0], s.t)
+    then(s.agents[0], s.t, s.told)
     const later = make() // the server restarts
     s.sent = []
     s.t = S + 15 * MIN - 1; await later.tick()

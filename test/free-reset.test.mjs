@@ -54,6 +54,19 @@ test('pickReset: a 5-hour-only reset is no use to a weekly-out account', () => {
   assert.equal(pickReset({ accounts: [acct('f', 100, 40, [five])], now: NOW }).id, 'f')
 })
 
+test('pickReset: where every model in use is out, only a grant that names their windows, and every other one that is out', () => {
+  const g = (...clears) => [grant({ clears })], pick = (a) => pickReset({ accounts: [a], now: NOW })?.id
+  const opus = { modelsOut: ['opus'] }
+  assert.equal(pick(acct('a', 10, 40, g('five_hour', 'seven_day', 'seven_day_opus'), opus)), 'a')
+  assert.equal(pick(acct('a', 10, 40, g('seven_day_opus'), opus)), 'a')
+  assert.equal(pick(acct('a', 10, 40, g('five_hour', 'seven_day'), opus)), undefined)
+  assert.equal(pick(acct('a', 10, 40, g(), opus)), undefined, 'it says nothing')
+  assert.equal(pick(acct('a', 10, 99, g('seven_day_opus'), opus)), undefined, 'the week is out too')
+  assert.equal(pick(acct('a', 10, 99, g('five_hour', 'seven_day'), opus)), undefined, 'the week alone lets nobody work')
+  assert.equal(pick(acct('a', 10, 40, g('seven_day_opus'), { modelsOut: ['opus', 'sonnet'] })), undefined)
+  assert.equal(pick(acct('a', 10, 40, g('seven_day_overage_included'), { modelsOut: ['fable'] })), 'a')
+})
+
 test('pickReset: same deadline, the account furthest from freeing up by itself goes first', () => {
   const a = acct('five-out', 100, 50), b = acct('week-out', 10, 99)
   assert.equal(pickReset({ accounts: [a, b], now: NOW }).id, 'week-out')

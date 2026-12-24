@@ -246,11 +246,12 @@ const loginFacts = (f) => ({ replyAt: f ? f.replyAt : null, replyModel: f?.reply
 const TEMP_RETRY_MS = 2 * 60_000
 /**
  * Server-private (not in the API): the pool error (no refusal) a `parked` agent's transcript ends on. `tempStop`: one that
- * passes, `{ at, retryAt }` or null; `poolDownAt`: when it was one only the pool's administrator can fix, else 0.
+ * passes, `{ at, retryAt }` or null; `poolDownAt`: when it was one only the pool's administrator can fix, else 0. That one is
+ * about no model and names no reset, whatever a limit before it did (loginFacts).
  */
 function poolStop(f, parked) {
   const at = (parked && f?.poolError && f.apiErrorAt) || 0, kind = at ? f.poolError.kind : ''
-  return { tempStop: kind === 'wait' ? { at, retryAt: at + Math.max(f.poolError.resetMs || 0, TEMP_RETRY_MS) } : null, poolDownAt: kind === 'admin' ? at : 0 }
+  return { tempStop: kind === 'wait' ? { at, retryAt: at + Math.max(f.poolError.resetMs || 0, TEMP_RETRY_MS) } : null, poolDownAt: kind === 'admin' ? at : 0, ...(kind === 'admin' && { refusedModel: '', refusedReset: null }) }
 }
 
 /** Scheduler PR children plus the PRs the CLI linked in the transcript, each URL once. */

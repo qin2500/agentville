@@ -173,7 +173,7 @@ function rig({ active, profile = 'personal', reading, usage, list, poolAvailable
     restartDue,
     async switchTo(body, agents, meta) {
       calls.push({ body, meta })
-      if (env.switchFails) throw new Error('boom')
+      if (env.switchFails) throw Object.assign(new Error('boom'), typeof env.switchFails === 'string' && { code: env.switchFails })
       env.active = body.to; env.profile = body.to === 'pool' ? 'pool' : 'personal'; env.changeAt = env.at
       return { restored: false, results: [] }
     },
@@ -401,17 +401,39 @@ test('a pool that is out is not entered again before the reset it named, or with
   }
 })
 
-test('the pool cannot sign in to its own accounts: one notice until a reply, no pause, nobody asked', async () => {
-  const r = onThePool([job('j1', { bucket: 'stalled', replyAt: NOW - H, poolDownAt: NOW - MIN }), job('j2', { bucket: 'stalled', replyAt: NOW - H })])
+test('the pool cannot sign in to its own accounts: out like one that refuses every model, and one notice until a reply', async () => {
+  const r = onThePool([job('j2', { bucket: 'stalled', replyAt: NOW - H }), job('j1', { bucket: 'stalled', replyAt: NOW - H, poolDownAt: NOW - MIN })])
   try {
-    for (let i = 0; i < 90; i++) assert.deepEqual(await r.tick(MIN), [false, false])
-    assert.deepEqual(r.notices.map((n) => n.title), ['Pool needs its administrator'])
+    const [j2, j1] = r.env.agents
+    for (let i = 0; i < 4; i++) assert.deepEqual(await r.tick(i && MIN), [false, false], 'the other may get a reply')
+    assert.equal(await r.sampler.over(j1), 0)
+    assert.deepEqual(await r.tick(MIN), [true, true], 'nobody did')
+    for (let i = 0; i < 39; i++) await r.tick(MIN)
     assert.deepEqual(r.probed, [])
-    r.env.agents[1].replyAt = r.env.at
     await r.tick(MIN)
-    r.env.agents[0].poolDownAt = r.env.at
+    assert.deepEqual(r.probed, ['j1'], 'the refused one, 45 min after it')
+    j2.replyAt = r.env.at
+    assert.deepEqual(await r.tick(MIN), [false, false])
+    assert.equal(await r.sampler.over(j1), true, 'it may go on')
+    assert.deepEqual(r.notices.map((n) => n.title), ['Pool needs its administrator'], 'and none over it that says less')
+    j1.poolDownAt = r.env.at
     await r.tick(MIN)
     assert.equal(r.notices.length, 2, 'it worked in between: a new one')
+  } finally { r.done() }
+})
+
+test('every agent refused, some by the pool\'s own login and some for a quota: out at once, left for little room, and not entered again soon', async () => {
+  const r = onThePool([job('j1', { bucket: 'stalled', replyAt: NOW - H, poolDownAt: NOW - MIN }), refused('j2', NOW - 2 * MIN, NOW + 20 * MIN)])
+  try {
+    assert.deepEqual(await r.tick(), [true, true])
+    r.env.usage = new Map([...ALL_OUT, ['B', FALLBACK]])
+    await r.tick(MIN)
+    assert.deepEqual(r.calls.map((c) => c.body.to), ['B'])
+    Object.assign(r.env, { reading: OUT, usage: ALL_OUT, agents: [job('j1')] })
+    await r.tick(POOL_STOP_MS - 3 * MIN)
+    assert.equal(r.calls.length, 1)
+    await r.tick(MIN)
+    assert.deepEqual(r.calls.map((c) => c.body.to), ['B', 'pool'])
   } finally { r.done() }
 })
 
@@ -489,16 +511,144 @@ test('a reply after a refusal answers it: from anyone for a plain one, from that
   }
 })
 
-test('off the pool: not to an account without a model the agents use while the pool works; when it is out, to one with any of them', async () => {
-  const both = [job('o1'), job('s1', { replyModel: 'sonnet' })]
-  const r = onAccount([opusOut('o1', NOW - MIN)], [['A', ROOMY], ['B', OUT], ['L', LOW_OUT]], { poolAvailable: true })
+/** Models known to be out on an account: { model: until }, noted an hour ago with half its week used. */
+const known = (o) => Object.fromEntries(Object.entries(o).map(([m, until]) => [m, { at: NOW - H, until, week: 50, ends: NOW + 5 * DAY }]))
+const LIST_CO = [...LIST, { id: 'C', label: 'c', orgKind: 'team' }]
+/** On account A, where the agents were refused; B, the low-priority L and the company seat C have room, but no opus for days (`out`). */
+const opusOutEverywhere = (agents, { out = { B: known({ opus: NOW + DAY }), L: known({ opus: NOW + 3 * DAY }), C: known({ opus: NOW + 3 * DAY }) }, ...extra } = {}) => {
+  const r = onAccount(agents, [['A', ROOMY], ['B', ROOMY], ['L', ROOMY], ['C', cu(w(0, 4 * H), w(50, 5 * DAY))]], { list: LIST_CO, poolAvailable: true, ...extra })
+  fs.writeFileSync(path.join(r.dataDir, 'autoswitch.json'), JSON.stringify({ enabled: true, modelOut: out }))
+  return r
+}
+const sonnet = (id, extra = {}) => job(id, { replyModel: 'sonnet', ...extra })
+
+test('every agent on opus and no account with opus left: into the pool, until one has opus again and room for it', async () => {
+  const r = opusOutEverywhere([opusOut('j1', NOW - MIN), job('j2')])
   try {
-    assert.equal(await r.tick(), 'pool', 'B is out')
-    r.env.agents = both.map((a) => ({ ...a, liveSince: NOW + MIN, replyAt: NOW + 2 * MIN }))
-    assert.equal(await r.tick(5 * MIN), '', 'A has room, but no opus')
-    r.env.agents = [refused('o1', NOW + 6 * MIN, NOW + 9 * H, { liveSince: NOW + MIN }), refused('s1', NOW + 6 * MIN, NOW + 9 * H, { liveSince: NOW + MIN, replyModel: 'sonnet' })]
-    assert.equal(await r.tick(2 * MIN), 'A', 'sonnet runs there')
+    assert.equal(await r.tick(), 'pool', 'they have room, but none can run any of the agents')
+    r.env.agents = [job('j1', { liveSince: NOW + MIN, replyAt: NOW + 2 * MIN }), job('j2', { liveSince: NOW + MIN, replyAt: NOW + 2 * MIN })]
+    for (let i = 0; i < 23; i++) assert.equal(await r.tick(H), '', `${i + 1} h`)
+    const B = (used) => { r.env.usage = new Map([...r.env.usage, ['B', u(w(0, 30 * H), w(used, 6 * DAY))]]) }
+    B(61)
+    assert.equal(await r.tick(2 * H), '', 'opus is back on B, with 39 % left')
+    B(60)
+    assert.equal(await r.tick(MIN), 'B')
   } finally { r.done() }
+})
+
+test('opus and sonnet agents, and only opus out everywhere: the fleet stays, and the opus agents go on when it is reset', async () => {
+  const j1 = opusOut('j1', NOW - MIN), spent = []
+  const r = opusOutEverywhere([j1, sonnet('s1')], { out: Object.fromEntries(['B', 'L', 'C'].map((id) => [id, known({ opus: NOW + 3 * DAY })])), sampler: { freeReset: { spend: async (id) => { spent.push(id); return { outcome: 'used' } } } } })
+  r.env.usage.set('B', { ...ROOMY, resets: { grants: [{ id: 'g', left: 1, usableNow: true, clears: ['five_hour', 'seven_day', 'seven_day_opus'] }] } })
+  try {
+    for (let i = 0; i < 47; i++) assert.equal(await r.tick(i && H), '', `${i} h`)
+    assert.equal((await r.sampler.info()).blocked, null, 'no pause either')
+    assert.equal(await r.sampler.over(j1), 0)
+    await r.tick(2 * H)
+    assert.equal(await r.sampler.over(j1), NOW + 2 * DAY)
+    assert.deepEqual(spent, [])
+  } finally { r.done() }
+})
+
+test('a limit on one model does not keep the fleet on the pool, nor lead it to a company seat', async () => {
+  const on = (agents) => {
+    const r = onThePool(agents, { usage: new Map([['A', ROOMY], ['B', OUT], ['L', LOW_OUT]]) })
+    fs.writeFileSync(path.join(r.dataDir, 'autoswitch.json'), JSON.stringify({ enabled: true, modelOut: { A: known({ opus: NOW + DAY }) } }))
+    return r
+  }
+  for (const [name, agents, to] of [['sonnet works on A', [job('j1'), sonnet('s1')], ['A']], ['only opus', [job('j1')], []],
+    ['the pool is out, sonnet works on A', [refused('j1', NOW - MIN, NOW + H), refused('s1', NOW - MIN, NOW + H, { replyModel: 'sonnet' })], ['A']], ['the pool is out, only opus', [refused('j1', NOW - MIN, NOW + H)], []]]) {
+    const r = on(agents)
+    try { await r.tick(); assert.deepEqual(r.calls.map((c) => c.body.to), to, name) } finally { r.done() }
+  }
+  const out = { B: known({ opus: NOW + DAY }), L: known({ opus: NOW + DAY }) } // the seat has opus
+  for (const [name, agents, to] of [['sonnet works on A', [opusOut('j1', NOW - MIN), sonnet('s1')], ''], ['only opus', [opusOut('j1', NOW - MIN)], 'C']]) {
+    const r = opusOutEverywhere(agents, { out })
+    try { assert.equal(await r.tick(), to, name) } finally { r.done() }
+  }
+})
+
+test('every agent on opus and opus out everywhere: a free reset is spent only if it says that it lifts that limit', async () => {
+  for (const [name, clears, spends, to] of [['5 hours and the week', ['five_hour', 'seven_day'], [], 'pool'], ['says nothing', [], [], 'pool'], ['opus too', ['five_hour', 'seven_day', 'seven_day_opus'], ['A'], '']]) {
+    const spent = [], j1 = opusOut('j1', NOW - MIN)
+    const r = opusOutEverywhere([j1], { sampler: { freeReset: { spend: async (id) => { spent.push(id); return { outcome: 'used' } } } } })
+    r.env.usage.set('A', { ...ROOMY, resets: { grants: [{ id: 'g', left: 1, usableNow: true, clears }] } })
+    try {
+      assert.equal(await r.tick(), to, name)
+      assert.deepEqual(spent, spends, name)
+      if (!spends.length) continue
+      assert.equal(await r.tick(MIN), '', 'opus works on A again')
+      assert.equal(await r.sampler.over(j1), NOW, 'and the refused agent may go on')
+      assert.deepEqual(spent, spends)
+      assert.equal(JSON.parse(fs.readFileSync(path.join(r.dataDir, 'autoswitch.json'), 'utf8')).modelOut.A, undefined)
+    } finally { r.done() }
+  }
+})
+
+test('a refusal that may be the login before\'s does not lead into the pool: the agent has its one try first', async () => {
+  const S = NOW - 3 * MIN, late = (extra = {}) => opusOut('j1', S + MIN, { replyAt: S - MIN, ...extra })
+  const at = (agent, state = {}) => {
+    const r = opusOutEverywhere([agent], { line: { at: S, from: 'B', restart: { jobs: [] } } })
+    r.env.changeAt = S
+    fs.writeFileSync(path.join(r.dataDir, 'autoswitch.json'), JSON.stringify({ ...JSON.parse(fs.readFileSync(path.join(r.dataDir, 'autoswitch.json'), 'utf8')), ...state }))
+    return r
+  }
+  const r = at(late())
+  try {
+    assert.equal(await r.tick(), '')
+    assert.equal(await r.tick(6 * MIN), '')
+    assert.equal(await r.tick(2 * MIN), 'pool', '10 min after the switch it stands')
+  } finally { r.done() }
+  for (const [name, agent, state] of [['refused again', late({ refusals: [S + MIN, S + 2 * MIN] })], ['it had a reply here', late({ replyAt: S + 40e3 })],
+    ['told to go on here', late(), { stale: { for: S, nudged: { 'claude-code:j1': S + 35e3 }, respawned: [] } }]]) {
+    const q = at(agent, state)
+    try { assert.equal(await q.tick(), 'pool', name) } finally { q.done() }
+  }
+})
+
+test('a model\'s limit never pauses the fleet, also when the switch for it fails', async () => {
+  for (const [name, agents, extra, to] of [['into the pool', [opusOut('j1', NOW - MIN)], {}, 'pool'], ['to the account that has opus', [opusOut('j1', NOW - MIN), sonnet('s1')], { out: { L: known({ opus: NOW + DAY }) } }, 'B'],
+    ['to one whose login turns out to be dead', [opusOut('j1', NOW - MIN), sonnet('s1')], { out: { L: known({ opus: NOW + DAY }) }, switchFails: 'login_expired' }, 'B']]) {
+    const r = opusOutEverywhere(agents, { switchFails: true, ...extra })
+    try {
+      for (let i = 0; i < 8; i++) { await r.tick(i && 10 * MIN); assert.equal((await r.sampler.info()).blocked, null, `${name}, ${i}`) }
+      assert.equal(r.calls[0].body.to, to)
+    } finally { r.done() }
+  }
+})
+
+test('an account where a model the agents use is out comes after one the user\'s settings treat alike; not after a low-priority one', () => {
+  const first = u(w(5, 3 * H), w(40, DAY)), lacks = { ...first, lacks: true }, other = u(w(5, 3 * H), w(60, 5 * DAY)), ends = { ...other, signInBy: NOW + 2 * H }
+  const saved = ['A', 'B', 'D', 'L'], to = (entries, extra = {}) => decide(withUsage(entries, { saved, ...extra })).to
+  assert.equal(to([['B', first], ['D', other]]), 'B', 'its week ends first')
+  assert.equal(to([['B', lacks], ['D', other]]), 'D')
+  assert.equal(to([['B', lacks], ['D', { ...other, lacks: true }]]), 'B')
+  assert.equal(to([['B', lacks]]), 'B')
+  assert.equal(to([['B', lacks], ['L', other]]), 'B', 'low priority')
+  assert.equal(to([['B', lacks], ['D', other]], { quarantine: new Set(['B']) }), 'B', 'quarantine first')
+  assert.equal(to([['B', lacks], ['D', ends]]), 'D', 'better a sign-in that ends soon than no model')
+  assert.equal(to([['B', { ...first, signInBy: NOW + 2 * H }], ['D', { ...other, lacks: true }]]), 'D', 'the sign-in that lasts comes first')
+  assert.equal(decide(withUsage([['B', { ...first, signInBy: NOW + 2 * H, lacks: true }], ['D', { ...other, lacks: true }], ['E', ends]], { saved: ['A', 'B', 'D', 'E'] })).to, 'D', 'also when both go')
+  assert.equal(to([['B', { ...FALLBACK, lacks: true }], ['D', FALLBACK]]), 'D', 'the last resort: as much room')
+  assert.equal(to([['B', { ...FALLBACK, lacks: true }], ['D', u(w(50, 3 * H), w(96, 5 * DAY))]]), 'B', 'more room')
+})
+
+test('off a company seat: not for an account where every model in use is out, unless the seat may not be used', async () => {
+  const full = cu(w(95, 3 * H), w(95, 3 * DAY))
+  for (const [name, seat, agents, to, poolAvailable = false] of [['only opus', CO_ROOMY, [job('j1')], ''], ['sonnet too', CO_ROOMY, [job('j1'), sonnet('s1')], 'B'], ['the seat is out', full, [job('j1')], 'B'], ['the pool works', full, [job('j1')], 'pool', true]]) {
+    const r = onAccount(agents, [['A', OUT], ['B', ROOMY], ['L', LOW_OUT], ['C', seat]], { active: 'C', reading: seat, list: LIST_CO, poolAvailable })
+    fs.writeFileSync(path.join(r.dataDir, 'autoswitch.json'), JSON.stringify({ enabled: true, modelOut: { B: known({ opus: NOW + DAY }) } }))
+    try { assert.equal(await r.tick(), to, name) } finally { r.done() }
+  }
+})
+
+test('by choice to a quarantine account off the work Wi-Fi: not to one where every model in use is out', async () => {
+  const list = [LIST[0], { ...LIST[1], quarantine: true }], network = { status: async () => ({ work: ['office'], current: { id: 'home', work: false } }) }
+  for (const [name, agents, to] of [['only opus', [job('j1')], []], ['sonnet too', [job('j1'), sonnet('s1')], ['B']]]) {
+    const r = onAccount(agents, [['A', ROOMY], ['B', ROOMY]], { list, sampler: { network } })
+    fs.writeFileSync(path.join(r.dataDir, 'autoswitch.json'), JSON.stringify({ enabled: true, modelOut: { B: known({ opus: NOW + DAY }) } }))
+    try { await r.sampler.enforce(); assert.deepEqual(r.calls.map((c) => c.body.to), to, name) } finally { r.done() }
+  }
 })
 
 test('a reply from a model on an account clears what was remembered about it there', async () => {
@@ -607,7 +757,7 @@ test('an account that cannot be read past its reset: the probe asks no agent who
 
 test('no optional move to an account without a model the agents use', async () => {
   const mine = u(w(10, 3 * H), w(40, 6 * DAY)), soonest = u(w(0, 4 * H), w(40, DAY)) // B's week ends first: use it up before
-  for (const [name, agents, to] of [['opus in use', [job('j1')], ''], ['only sonnet', [job('j1', { replyModel: 'sonnet' })], 'B']]) {
+  for (const [name, agents, to] of [['opus in use', [job('j1')], ''], ['sonnet too', [job('j1'), job('s1', { replyModel: 'sonnet' })], ''], ['only sonnet', [job('j1', { replyModel: 'sonnet' })], 'B']]) {
     const r = onAccount(agents, [['A', mine], ['B', soonest], ['L', LOW_OUT]], { reading: mine })
     fs.writeFileSync(path.join(r.dataDir, 'autoswitch.json'), JSON.stringify({ enabled: true, modelOut: { B: { opus: { at: NOW - H, until: NOW + DAY, week: 40 } } } }))
     try { assert.equal(await r.tick(), to, name) } finally { r.done() }
@@ -690,4 +840,7 @@ test("one model refused as a job's first answer after an account change may be t
     assert.equal(await over(j1(S + 3 * MIN, { replyAt: S + 2 * MIN })), 0, 'it had an answer here')
     assert.equal(await over(j1(S + 11 * MIN)), 0, 'too late for a request from before')
   } finally { r.done() }
+  const off = onAccount([job('j2', { replyModel: 'sonnet' })], undefined, { line: { at: S, from: 'pool', restart: { jobs: ['j1'], profile: true } } })
+  off.env.changeAt = S
+  try { await off.tick(); assert.equal(await off.sampler.over(j1(S + MIN, { liveSince: S + 10e3 })), 0, 'off the pool a restart ends every request of before') } finally { off.done() }
 })

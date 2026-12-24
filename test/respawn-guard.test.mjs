@@ -102,7 +102,7 @@ test('the guard lets a job through at once when it has stopped (failed or on a l
     t.clock.t += MIN
     stopAt = t.clock.t - 10e3 // it stopped on the limit after the restart
     // The next background pass restarts it, while aaaa0002 still waits out the guard.
-    for (let i = 0; i < 20 && ids(t.calls).length < 3; i++) await new Promise(setImmediate)
+    for (let i = 0; i < 500 && ids(t.calls).length < 3; i++) await new Promise((r) => setTimeout(r, 2)) // it writes files in between
     assert.deepEqual(ids(t.calls), ['aaaa0001', 'aaaa0002', 'aaaa0001'])
     assert.ok(t.calls[2].at - restartedAt < RESPAWN_GUARD_MS)
     await t.account.settled()

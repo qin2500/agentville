@@ -30,10 +30,13 @@ export function onLoginFrom(a, { since = 0, viaPool = false, late = false, moves
   return missed.length % 2 ? Infinity : since + CRED_CACHE_MS
 }
 
-/** When agent `a` was refused since its last reply, oldest first. Without a transcript: the stop the scheduler recorded. */
+/**
+ * When agent `a` was refused since its last reply, oldest first. Without a transcript: the stop the scheduler recorded. The
+ * pool that can't sign in to its own accounts (`poolDownAt`) refuses too, every model and without a word of when it ends.
+ */
 export function refusalsOf(a) {
-  if (a?.refusals?.length) return a.refusals
-  return a?.limitStopAt > 0 && !(a.replyAt > a.limitStopAt) ? [a.limitStopAt] : []
+  const limits = a?.refusals?.length ? a.refusals : a?.limitStopAt > 0 && !(a.replyAt > a.limitStopAt) ? [a.limitStopAt] : []
+  return a?.poolDownAt > 0 && !(a.replyAt > a.poolDownAt) ? [...limits, a.poolDownAt] : limits
 }
 /** Its last refusal, 0 for none. */
 export const refusedAt = (a) => refusalsOf(a).at(-1) || 0
