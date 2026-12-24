@@ -12,7 +12,7 @@ import net from 'node:net'
 import path from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { createServer } from '../server/serve.mjs'
-import { CUT_NOTICE, POOL_DOWN_NOTICE, POOL_DOUBT_MS, PROBE_EVERY_MS, PROBE_GAP_MS, PROBE_HOLD_MS } from '../server/autoswitch.mjs'
+import { CUT_NOTICE, POOL_DOWN_NOTICE, POOL_DOUBT_MS, PROBE_EVERY_MS, PROBE_GAP_MS, PROBE_HOLD_MS, STUCK_NOTICE } from '../server/autoswitch.mjs'
 import { REPEAT_MS, TRIES_MAX } from '../server/limit-resume.mjs'
 import { PAUSE_TEXT, RESUME_TEXT } from '../server/usage-pause.mjs'
 import { PERSONAL_ROUTING_ENV } from '../server/account.mjs'
@@ -29,15 +29,15 @@ const OUT = 'API Error: Request rejected (429) · [example/cc/claude-opus-0-0] Q
 const THROTTLED = 'API Error: Request rejected (429) · [example/cc/claude-opus-0-0] Rate limit exceeded (reset after 1m 7s)'
 const ADMIN = 'API Error: 503 Gateway upstream account authentication failed. A pool administrator must reconnect the account.'
 /** What the server knows of a job's login (claude-code.mjs): for its own modules, never for the page. */
-const PRIVATE = ['liveSince', 'replyAt', 'replyModel', 'refusals', 'refusedModel', 'refusedReset', 'limitStopAt', 'limitText', 'limitDetail', 'authStopAt', 'tempStop', 'poolDownAt', 'netStopAt', 'evidence', 'transcriptFile', 'inbox']
+const PRIVATE = ['mayWait', 'liveSince', 'replyAt', 'replyModel', 'refusals', 'refusedModel', 'refusedReset', 'limitStopAt', 'limitText', 'limitDetail', 'authStopAt', 'tempStop', 'poolDownAt', 'netStopAt', 'evidence', 'transcriptFile', 'inbox']
 
 /**
  * A server on the pool since `w.since`, `ago` ms back. `jobs`: short -> when its process started, in ms after that change
  * (negative: before it). `restart`: the jobs the switch line names. `unanswered`: jobs told to continue three
  * times since their last answer (an hour ago for all). `timer`: the server ticks by itself, this often in real ms; without
- * it only `w.tick` does. `people`: the saved accounts (fake-anthropic.mjs). The fourth job of the fake home isn't running.
+ * it only `w.tick` does. `before(w)`: just before the server starts. `people`: the saved accounts (fake-anthropic.mjs). The fourth job of the fake home isn't running.
  */
-async function world(t, { ago = 3 * H, jobs = { [J1]: MIN, [J2]: MIN, [J3]: MIN }, restart = [], unanswered = [], timer, people = { A: { email: 'a@example.com', five: 100, week: 100 } } } = {}) {
+async function world(t, { ago = 3 * H, jobs = { [J1]: MIN, [J2]: MIN, [J3]: MIN }, restart = [], unanswered = [], timer, before = () => {}, people = { A: { email: 'a@example.com', five: 100, week: 100 } } } = {}) {
   t.mock.method(console, 'warn', () => {})
   const root = shortTmp('vps-') // short: unix socket paths are limited to ~104 bytes
   const home = makeAccountHome(root), sockRoot = path.join(root, 's'), dataDir = path.join(root, 'data')
@@ -103,6 +103,7 @@ async function world(t, { ago = 3 * H, jobs = { [J1]: MIN, [J2]: MIN, [J3]: MIN 
   for (const short of Object.keys(jobs)) w.reply(short, w.now - H)
   const asked = [30, 25, 20].map((min) => w.now - min * MIN)
   fs.writeFileSync(path.join(dataDir, 'limit-resume.json'), JSON.stringify({ enabled: true, told: Object.fromEntries(unanswered.map((short) => [id(short), asked.at(-1)])), asked: Object.fromEntries(unanswered.map((short) => [id(short), asked])) }))
+  before(w)
   const server = w.server = createServer({ dataDir })
   await new Promise((r) => server.listen(0, '127.0.0.1', r))
   t.after(async () => {
@@ -458,6 +459,24 @@ test('a job from before the change to the pool whose restart is still to come is
   await w.tick()
   assert.deepEqual(w.got, { [J1]: [RESUME_TEXT], [J2]: [RESUME_TEXT] }, 'now it is')
   assert.deepEqual(w.respawned(), [J1, J1])
+})
+
+test('a pause on an account goes on for more than a day, and it can\'t be read by then: the user hears of it, and one job is asked, although all of them count as resting', async (t) => {
+  const since = 25 * H
+  const w = await world(t, { ago: 30 * H, jobs: { [J1]: MIN, [J2]: MIN }, people: { A: { email: 'a@example.com', five: 20, week: 100 } }, before: (w) => {
+    fs.writeFileSync(w.home.files.settings, JSON.stringify({ ...SETTINGS, env: { KEEP_ME: 'yes', ...PERSONAL_ROUTING_ENV } }))
+    fs.appendFileSync(path.join(w.dataDir, 'account-log.jsonl'), JSON.stringify({ at: w.since + 1, action: 'switch', from: 'pool', to: 'personal', account: UUID.A, auto: true, verified: true, restored: false, restart: { jobs: [], profile: true } }) + '\n')
+    for (const short of [J1, J2]) w.fails(short, 'You\'ve hit your weekly limit')
+    fs.writeFileSync(path.join(w.dataDir, 'usage-pause.json'), JSON.stringify({ enabled: true, state: 'paused', since: w.now, until: null, reason: 'all accounts low', agents: [J1, J2].map((short) => ({ id: id(short), name: short, at: w.now })), resumed: [], deferred: [] }))
+  } })
+  w.pass(since) // nobody was there meanwhile: no reading of the account while its jobs were stopped, and its token has run out
+  const seen = (await w.agents()).filter((a) => [J1, J2].includes(a.jobId))
+  assert.deepEqual(seen.map((a) => [a.live, a.bucket]), [[true, 'resting'], [true, 'resting']])
+  assert.deepEqual(shown(seen), [], 'nothing private in the answer')
+  for (let i = 0; i < 5; i++) { await w.tick(); w.pass(MIN) }
+  assert.deepEqual((await w.notices()).map((n) => n[1]), [STUCK_NOTICE.title, STUCK_NOTICE.title])
+  assert.equal(w.probes().flat().length, 1)
+  assert.deepEqual(Object.values(w.got).flat(), ['continue'])
 })
 
 // ---- a switch off the pool that was cut short and can't be settled: the ways out for its jobs (the notice of onOpenSwitch) ----
