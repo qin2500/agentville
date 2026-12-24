@@ -42,7 +42,8 @@ import crypto from 'node:crypto'
 import { createProjectStore } from './projects.mjs'
 import { createAccount, claudeBin } from './account.mjs'
 import { spendReset } from './free-reset.mjs'
-import { createResetWeb, NOTICE_ID } from './free-reset-web.mjs'
+import { createResetWeb } from './free-reset-web.mjs'
+import { createSignInNotices, accountNotice } from './login-ends.mjs'
 import { useLimitReset } from './limit-reset.mjs'
 import { createPermSwitch } from './permmode.mjs'
 import { createRestore, restoreBlocked, MESSAGE as RESTORE_MESSAGE } from './restore.mjs'
@@ -514,6 +515,8 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
   }
   // Resets used on claude.ai (watched after the page opens it) and the notice before one ends (free-reset-web.mjs).
   const resetWeb = createResetWeb({ dataDir, accounts: account.accounts, notifications, onNotice: () => { cached = null } })
+  // The notices before a saved account's sign-in ends (login-ends.mjs).
+  const signInNotices = createSignInNotices({ dataDir, accounts: account.accounts, notifications, onNotice: () => { cached = null } })
   const sampler = createSampler({ dataDir, account, network, freeReset: { spend: spendFreeReset },
     // The scan's agents plus, privately, when each job's scheduler record last said the harness limit (claude-code.mjs).
     agents: async () => agentsOf('claude'),
@@ -859,7 +862,7 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
       const m = instructionSizes.get(a.cwd)
       if (m?.over) instructions[a.project] = m
     }
-    return { serverTime: now, build: await pageBuild(), counts, agents, sources, warnings, fleet, open, projects, instructions, dock: dockState, loops: await loops.load(), helper: { enabled: (await helper.status()).enabled }, gateway: gatewaySummary(agents), browsers: publicBrowsers(await browsersForSnapshot()), browserOpen: browserOpen.list(), accountNotice: Object.hasOwn(notices, NOTICE_ID) ? notices[NOTICE_ID] : null }
+    return { serverTime: now, build: await pageBuild(), counts, agents, sources, warnings, fleet, open, projects, instructions, dock: dockState, loops: await loops.load(), helper: { enabled: (await helper.status()).enabled }, gateway: gatewaySummary(agents), browsers: publicBrowsers(await browsersForSnapshot()), browserOpen: browserOpen.list(), accountNotice: accountNotice(notices) }
   }
 
   function messageProblem(a) {
@@ -2174,8 +2177,8 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
     const kEvery = setInterval(() => { gatewayKeeper.tick().catch(logSafely) }, GATEWAY_KEEP_MS)
     kFirst.unref(); kEvery.unref()
     server.on('close', () => { clearTimeout(kFirst); clearInterval(kEvery) })
-    // A free reset about to end unused (free-reset-web.mjs): checked every 10 minutes.
-    const expiryTick = () => { if (!accountsBlocked()) resetWeb.checkExpiry().catch(logSafely) }
+    // A free reset about to end unused (free-reset-web.mjs), a sign-in about to end (login-ends.mjs): checked every 10 minutes.
+    const expiryTick = () => { if (!accountsBlocked()) { resetWeb.checkExpiry().catch(logSafely); signInNotices.check().catch(logSafely) } }
     const xFirst = setTimeout(expiryTick, 20_000)
     const xEvery = setInterval(expiryTick, 10 * 60_000)
     xFirst.unref(); xEvery.unref()

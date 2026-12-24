@@ -314,7 +314,7 @@ app.clearNotice = id => {  // eslint: ui.js clearNotice(id) is the POST
 };
 
 // ---------- account notice ----------
-// A free reset about to end (server/free-reset-web.mjs): the Account button is marked until its menu is opened.
+// A free reset or a sign-in about to end (server/free-reset-web.mjs, login-ends.mjs): the Account button is marked until its menu is opened.
 let accountNotice = null, accountNoticeAt = 0;
 function showAccountNotice(n) {
   accountNotice = n && n.at > accountNoticeAt ? n : null;
@@ -329,7 +329,7 @@ app.takeAccountNotice = () => {
   if (!n) return null;
   accountNoticeAt = n.at; accountNotice = null;
   $('btn-account').classList.remove('has-notice');
-  clearNotice('agentville:free-reset');
+  for (const id of n.ids) clearNotice(id);
   return n;
 };
 

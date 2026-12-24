@@ -7,6 +7,7 @@
 import { icon, esc } from './ui.js';
 import { pauseToggleHTML } from './usage-pause.js';
 import { createAccountMenu } from './acctmenu.js';
+import { signInText } from './sign-in-view.js';
 import { patchAccount, LOW_PRIORITY_TIP, RESERVE_TIP, needsSignIn } from './acct-items.js';
 import { CLAUDE_USAGE_URL, WATCH_TEXT, kindLabel, remainingGrants, resetRoute, resetSummary } from './free-reset-view.js';
 import { resetGlow } from './reset-glow.js';
@@ -130,12 +131,16 @@ export function createAccount(app, { open: openAgent, termName }) {
       return [one(name, g.window || g)];
     }).filter(Boolean).join('\n');
   }
+  /** The inline "Sign in again" of a saved account's row (one per row: a login that expired, or one about to end). */
+  function againHTML(id) {
+    const a = accountOf(id);
+    return a ? `<button class="linkbtn" type="button" ${k('relogin', id)} ${A.working || A.view === 'busy' || anyAdding() ? 'disabled' : ''} aria-label="Sign in again as ${esc(a.email || a.label)}">Sign in again</button>` : '';
+  }
   function usageHTML(id) {
     const u = A.usage.get(id);
     if (!u) return `<span class="acct-note">${A.usageBusy ? 'Checking usage…' : 'Usage not checked'}</span>`;
     if (u.error) {
-      const a = accountOf(id);
-      const again = needsSignIn(u) && a ? `<button class="linkbtn" type="button" ${k('relogin', id)} ${A.working || A.view === 'busy' || anyAdding() ? 'disabled' : ''} aria-label="Sign in again as ${esc(a.email || a.label)}">Sign in again</button>` : '';
+      const again = needsSignIn(u) ? againHTML(id) : '';
       const msg = String(u.error), short = msg.length > 60 ? `${msg.slice(0, 57)}…` : msg;
       return `<span class="acct-err" title="${esc(msg)}">${esc(short)}</span>${again}`;
     }
@@ -159,7 +164,7 @@ export function createAccount(app, { open: openAgent, termName }) {
   }
   const glowText = g => g.reserved ? `10% kept for you · ${g.resetsAt ? `back in ${until(g.resetsAt)}` : 'back time unknown'}` : `${g.state === 'week' ? 'week' : '5-hour'} ${g.low ? 'almost out' : 'out'} · ${g.resetsAt ? `${g.low ? 'resets' : 'back'} in ${until(g.resetsAt)}` : g.low ? 'reset time unknown' : 'back time unknown'}`;
   const glowTip = g => g.low ? `${g.state === 'week' ? 'Weekly' : '5-hour'} limit almost reached; ${glowText(g)}. The tint fills as the window nears its reset.` : g.reserved ? `${glowText(g)}. Agentville stops using a low-priority account here so you always have some left.` : g.state === 'week' ? `Weekly limit reached; ${glowText(g)}. The tint fills as the week window nears its reset.` : `5-hour limit reached; ${glowText(g)}. The tint fills as the window nears its reset.`;
-  function rowHTML({ id, name, tip, plan, active, switchBtn, actions, usage, edit, quarantine, lowPriority, weeklyReserve, company, menu, sub }) {
+  function rowHTML({ id, name, tip, plan, active, switchBtn, actions, usage, edit, quarantine, lowPriority, weeklyReserve, company, menu, sub, signIn }) {
     const reset = resetSummary(A.usage.get(id)?.resets);
     const resetPill = reset ? `<span class="acct-pill reset${reset.urgent ? ' urgent' : ''}" title="${esc(reset.tip)}">${esc(reset.pill)}</span>` : '';
     const pills = `${plan ? `<span class="acct-pill">${esc(plan)}</span>` : ''}${company ? `<span class="acct-pill work" title="${esc(PILL_WORK)}">work</span>` : ''}${lowPriority ? `<span class="acct-pill lp" title="${esc(LOW_PRIORITY_TIP)}">Low priority</span>` : ''}${weeklyReserve > 0 ? `<span class="acct-pill rsv" title="${esc(RESERVE_TIP)}">Keeps ${weeklyReserve}%</span>` : ''}${quarantine ? `<span class="acct-pill q" title="${PILL_Q}">Quarantine</span>` : ''}`;
@@ -168,6 +173,8 @@ export function createAccount(app, { open: openAgent, termName }) {
     const u = usage ? A.usage.get(id) : null;
     const watched = WATCH_TEXT[A.list?.resetWatch?.[id]?.state];
     const watchLine = watched ? `<div class="acct-l2"><span class="acct-note" role="status">${esc(watched)}</span></div>` : '';
+    const ends = needsSignIn(u) ? null : signInText(signIn); // a dead login already says so
+    const endsLine = ends ? `<div class="acct-l2"><span class="acct-note acct-ends${ends.soon ? ' soon' : ''}" title="${esc(ends.tip)}">${esc(ends.text)}</span>${againHTML(id)}</div>` : '';
     const glow = u && !active ? resetGlow(u, undefined, { lowPriority: !!lowPriority && !company }) : null;
     // Whole-row tint: green for the active account, a soft blue for one that has usage to switch to.
     const fill = active ? 'active' : u && !u.error && !glow ? 'ready' : '';
@@ -176,7 +183,7 @@ export function createAccount(app, { open: openAgent, termName }) {
     const label = menu ? ` data-acct-menu tabindex="0" data-key="row:${esc(id)}" aria-label="${esc(name)}${active ? ' (active)' : ''}: press the context menu key or Shift+F10 for actions"` : '';
     return `<li class="acct-row${active ? ' on' : ''}${switchBtn ? ' sw' : ''}" data-row="${esc(id)}"${glowAttr}${glow ? ` title="${esc(glowTip(glow))}"` : ''}${label}>
       <div class="acct-l1"><span class="acct-dot${active ? ' on' : ''}" role="img" aria-label="${active ? 'Active' : 'Not active'}" title="${active ? 'Active' : 'Not active'}"></span><b class="acct-nm" title="${esc(tip || name)}">${esc(name)}</b>${pills}${resetPill}<span class="acct-ctl">${switchBtn || ''}${more}</span></div>
-      ${l2.replace(/<\/div>$/, `${glowHint}</div>`)}${watchLine}${edit || ''}</li>`;
+      ${l2.replace(/<\/div>$/, `${glowHint}</div>`)}${watchLine}${endsLine}${edit || ''}</li>`;
   }
   /** The reserve popup's value check: whole numbers 0..90 only. */
   function reserveState(v) {
@@ -247,7 +254,7 @@ export function createAccount(app, { open: openAgent, termName }) {
         const banned = onWork && a.quarantine;
         const name = a.email || a.label;
         rows += rowHTML({
-          id: a.id, name: a.label, tip: a.email && a.email !== a.label ? `${a.label} (${a.email})` : name, plan, active: cur === a.id, usage: true, edit: editHTML(a), quarantine: a.quarantine, lowPriority: a.lowPriority, weeklyReserve: a.weeklyReserve, company: a.orgKind !== 'personal', menu: true,
+          id: a.id, name: a.label, tip: a.email && a.email !== a.label ? `${a.label} (${a.email})` : name, plan, active: cur === a.id, usage: true, edit: editHTML(a), quarantine: a.quarantine, lowPriority: a.lowPriority, weeklyReserve: a.weeklyReserve, company: a.orgKind !== 'personal', signIn: a.signIn, menu: true,
           switchBtn: cur === a.id || banned ? '' : sw(a.id, a.label),
           sub: banned ? 'Not on the work Wi-Fi' : '',
         });

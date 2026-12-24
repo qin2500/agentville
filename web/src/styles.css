@@ -558,6 +558,7 @@ li:hover > .openbtn, li:focus-within > .openbtn, .tw:hover > .openbtn, .tw:focus
 .acct-more:hover, .acct-more:focus-visible, .acct-more[aria-expanded="true"] { background: var(--surface-3); color: var(--text); }
 .acct-l2 { display: flex; align-items: center; flex-wrap: wrap; gap: 3px 12px; padding-left: 13px; min-width: 0; font-size: 11px; }
 .acct-note { margin: 0; color: var(--text-muted); }
+.acct-ends.soon { color: var(--stalled); }
 .acct-err { color: var(--error); font-size: 11px; }
 .acct-empty { margin: 0; padding: 2px 8px; color: var(--text-muted); }
 .acct-hint { padding: 0 8px; }

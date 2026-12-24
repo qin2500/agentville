@@ -27,6 +27,7 @@ import { usageWindows } from './research.mjs'
 import { renameRetry } from './fsutil.mjs'
 import { createAccountRegistry } from './account-registry.mjs'
 import { windowsActionsOff } from './actions.mjs'
+import { signInOf, renewedEnd } from './login-ends.mjs'
 import { ACCOUNT_ID_RE, seatOf, isSeat, orgKindOf, backfillSeat, uuidOf } from './account-seat.mjs'
 
 export const KEYCHAIN_SERVICE = 'Claude Code-credentials'
@@ -692,9 +693,11 @@ export function createAccounts({ dataDir, claudeHome, exclusive, poolState, onRe
     const liveText = loginText(await live().read())
     const liveId = liveText ? await identify(liveText).catch(() => null) : null
     const accounts = await load()
+    /** When the sign-in ends, when known (login-ends.mjs): the live login's own date, else the saved copy's. */
+    const ends = async (a) => { const signIn = signInOf(oauthOf(a.id === liveId ? liveText : await readSlot(a.id).catch(() => null))); return signIn ? { signIn } : {} }
     return {
       active: pool.active ? 'pool' : liveId && accounts.some((a) => a.id === liveId) ? liveId : 'unknown',
-      accounts: accounts.map((a) => publicOf(a, liveId, pool.active)),
+      accounts: await Promise.all(accounts.map(async (a) => ({ ...publicOf(a, liveId, pool.active), ...await ends(a) }))),
       pool: { available: pool.active || pool.available },
       login: { present: Boolean(liveText), id: liveId },
       adding: fs.existsSync(pendingFile),
@@ -711,6 +714,8 @@ export function createAccounts({ dataDir, claudeHome, exclusive, poolState, onRe
     o.accessToken = r.access_token
     if (typeof r.refresh_token === 'string') o.refreshToken = r.refresh_token
     if (Number(r.expires_in) > 0) o.expiresAt = Date.now() + Number(r.expires_in) * 1000
+    const end = renewedEnd(o.refreshTokenExpiresAt, r.refresh_token_expires_in)
+    if (end !== o.refreshTokenExpiresAt) o.refreshTokenExpiresAt = end
     // The old refresh token is spent now: the rotated login is saved whatever the slot holds.
     await slotLock(() => writeSlot(id, o))
   }
