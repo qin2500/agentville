@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { test, expect } from './fixtures.mjs'
 import AxeBuilder from '@axe-core/playwright'
-import { clearStorage, HOME, IDS, SECRET, SHOTS, prepareHome, prepareBigHome, startServer, tmpDir, nextPort, clearOverrides, row, claudeId, openMenu, menuItem } from './helpers.mjs'
+import { clearStorage, HOME, IDS, SECRET, SHOTS, prepareHome, prepareBigHome, startServer, tmpDir, nextPort, clearOverrides, row, claudeId, openMenu, menuItem, clickActing } from './helpers.mjs'
 
 const isMobile = (testInfo) => testInfo.project.name === 'mobile'
 const tmp = tmpDir
@@ -34,7 +34,7 @@ test('overrides: rename, role and hide/undo from the UI persist across reload', 
   await menuItem(page, 'hide').click()
   await expect(page.locator('#toast')).toContainText('hidden')
   await expect(row(page, id)).toHaveCount(0)
-  await page.locator('#toast button', { hasText: 'Undo' }).click()
+  await clickActing(page.locator('#toast button', { hasText: 'Undo' }))
   await expect(row(page, id)).toHaveCount(1)
   await page.screenshot({ path: `${SHOTS}/${testInfo.project.name}-after-overrides.png` })
 })
@@ -146,6 +146,23 @@ test('offline: killing the server shows the offline state, restarting recovers; 
   await s.stop()
 })
 
+test('however long the server was away, the page is back within 5 s of its start', async ({ page }, testInfo) => {
+  test.skip(isMobile(testInfo), 'server lifecycle runs once')
+  await page.clock.install()
+  await page.goto('/')
+  await expect(page.locator('#conn')).toHaveText(/Live/)
+  let tries = 0
+  await page.route('**/api/agents', (r) => { tries++; return r.abort() })
+  for (let n = 1; n <= 10; n++) {
+    await page.clock.runFor(5_000)
+    await expect.poll(() => tries, { message: `try ${n}, at most 5 s after the one before`, timeout: 3_000 }).toBeGreaterThanOrEqual(n)
+  }
+  await expect(page.locator('#conn')).toHaveText(/Offline/)
+  await page.unroute('**/api/agents')
+  await page.clock.runFor(5_000)
+  await expect(page.locator('#conn')).toHaveText(/Live/)
+})
+
 test('empty homes show a friendly explanation; one harness alone works', async ({ page }, testInfo) => {
   const dir = tmp('empty'), p = port()
   const none = await startServer({ AGENTVILLE_CLAUDE_HOME: path.join(dir, 'no-claude'), AGENTVILLE_CODEX_HOME: path.join(dir, 'no-codex'), AGENTVILLE_DATA_DIR: path.join(dir, 'data') }, p)
@@ -208,8 +225,15 @@ test('150+ agents: renders, scrolls, and idles cheaply', async ({ page }, testIn
   await page.screenshot({ path: `${SHOTS}/desktop-big-full.png` })
   await page.locator('body').press('Escape')
   const cdp = await page.context().newCDPSession(page)
-  await cdp.send('Performance.enable')
+  await cdp.send('Performance.enable', { timeDomain: 'threadTicks' }) // the page's own work, whatever else the machine does
   const metric = async () => Object.fromEntries((await cdp.send('Performance.getMetrics')).metrics.map((m) => [m.name, m.value]))
+  // At first the village draws its houses and people, a second or two of work.
+  await expect.poll(async () => {
+    const from = await metric()
+    await page.waitForTimeout(1000)
+    const to = await metric()
+    return (to.TaskDuration - from.TaskDuration) / (to.Timestamp - from.Timestamp)
+  }, { timeout: 15_000 }).toBeLessThan(0.3)
   // Idle: 10 s of wall clock, nothing touched.
   const a = await metric()
   await page.waitForTimeout(10_000)

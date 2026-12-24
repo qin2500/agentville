@@ -4,7 +4,7 @@ import { test, expect } from './fixtures.mjs'
 import AxeBuilder from '@axe-core/playwright'
 import fs from 'node:fs'
 import path from 'node:path'
-import { SHOTS, nextPort, prepareHome, startServer, tmpDir } from './helpers.mjs'
+import { SHOTS, clickActing, nextPort, prepareHome, startServer, tmpDir } from './helpers.mjs'
 import { makeRepos, fakeGithub } from '../test/fixtures/fake-github.mjs'
 
 test.skip(process.platform === 'win32', 'the fixture uses a POSIX git setup')
@@ -78,7 +78,7 @@ test('Update now fast-forwards the checkout, rebuilds, and (under test) asks for
     const latest = s.r.git(s.r.seed, 'rev-parse', 'HEAD')
     await page.goto(s.url)
     const d = dialog(page)
-    await d.getByRole('button', { name: 'Update now' }).click()
+    await clickActing(d.getByRole('button', { name: 'Update now' }))
     await expect(d.getByRole('heading', { name: 'Updated. Restart Agentville to use it.' })).toBeVisible({ timeout: 20_000 })
     await expect(d.getByRole('heading')).toBeFocused()
     expect(s.r.head()).toBe(latest)
@@ -125,7 +125,7 @@ test('Restarting… then the page reloads once the new server answers', async ({
     await page.goto(s.url)
     const d = dialog(page)
     await page.evaluate(() => { window.__beforeRestart = true })
-    await d.getByRole('button', { name: 'Update now' }).click()
+    await clickActing(d.getByRole('button', { name: 'Update now' }))
     await expect(d.getByRole('heading', { name: 'Restarting…' })).toBeVisible()
     await page.keyboard.press('Escape') // nothing to cancel: it stays up
     await expect(d).toBeVisible()

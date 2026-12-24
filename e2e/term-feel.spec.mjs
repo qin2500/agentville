@@ -269,6 +269,7 @@ test('closing gives the keyboard back exactly where it was; reopening restores t
   await row(page, ID).dblclick()
   await expect(page.locator('#stage')).toBeVisible()
   await expect(page.locator('#stage .termstatus')).toHaveText('Attached')
+  await expect(page.locator('#main')).not.toHaveClass(/tv-anim/) // it gets its size after the opening; a wheel turned before that is lost
   await typeLine(page, 'flood 120')
   await expect(screen(page)).toContainText('line 120 of 120')
   await page.locator('#stage .termhost:not([hidden]) .xterm-screen').hover()

@@ -114,7 +114,16 @@ test('placements are stable across polls and survive growth', async ({ page }) =
   await expect.poll(async () => (await dbg(page)).villages.find((v) => v.name === 'demo-app').growth, { timeout: 8000 }).toBeGreaterThan(growth0 + 20)
   const grown = await dbg(page)
   const now = pos(grown)
-  for (const [id, xy] of pos(first)) if (now.has(id)) expect(now.get(id), `${id} moved`).toEqual(xy)
+  // The project that grew a tier is planned anew round its old plan: all it had moves together, by one shift if at all.
+  // Nothing else moves.
+  const shifts = new Set()
+  for (const it of first.items) {
+    if (!now.has(it.id)) continue
+    const [x, y] = now.get(it.id), shift = `${x - it.x},${y - it.y}`
+    if (it.village === 'demo-app') shifts.add(shift)
+    else expect(shift, `${it.id} moved`).toBe('0,0')
+  }
+  expect([...shifts], 'the old buildings of demo-app keep their places among each other').toHaveLength(1)
   expect(grown.items.filter((it) => it.kind === 'pr' && /#50\d$/.test(it.id))).toHaveLength(3) // PR_DONE_CAP: the newest finished PRs
   // Decor tiers are capped (DECOR_CAP) so a busy neighbourhood never sprawls: growth adds, never removes.
   expect(grown.items.filter((it) => it.kind === 'decor').length).toBeGreaterThanOrEqual(first.items.filter((it) => it.kind === 'decor').length)
@@ -180,7 +189,7 @@ test('one town: no water between neighbourhoods, the active town fits one 1440×
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, reducedMotion: 'reduce' })
   await startDocked(page)
   try {
-    await page.goto(`${s.url}/?debug&night=0`)
+    await page.goto(`${s.url}/?debug&night=0&engine=1`)
     await ready(page)
     const d = await dbg(page)
     expect(d.villages.length).toBeGreaterThan(10)
@@ -206,7 +215,7 @@ test('one town: no water between neighbourhoods, the active town fits one 1440×
     // The default view shows the whole active town without panning.
     const cv = await page.locator('#cv').boundingBox()
     const scale = d.zoom
-    expect([0.5, 1, 2]).toContain(scale)
+    expect([0.125, 0.25, 0.5, 1, 2]).toContain(scale) // Map goes out as far as the town needs
     const left = (vx0 - d.view.vx) * d.view.k * d.view.px, top = (vy0 - d.view.vy) * d.view.k * d.view.px
     const right = (vx1 - d.view.vx) * d.view.k * d.view.px, bottom = (vy1 - d.view.vy) * d.view.k * d.view.px
     expect(left, 'town starts inside the view').toBeGreaterThanOrEqual(-1)

@@ -76,7 +76,7 @@ export function createArtifacts(app) {
     viewer.setAttribute('aria-modal', 'true');
     viewer.setAttribute('aria-label', a.title || 'Artifact');
     viewer.innerHTML = `<div class="art-bar"><span class="art-ic" aria-hidden="true">${esc(a.icon || '◧')}</span><b class="art-vt">${esc(a.title || 'Untitled')}</b><span class="spacer"></span>${link ? `<a class="ghost" href="${esc(link)}" target="_blank" rel="noopener">Open on claude.ai</a>` : ''}<button type="button" class="ghost" data-art-close aria-label="Close viewer">Close</button></div><iframe class="art-frame" title="${esc(a.title || 'Artifact')}" sandbox="${SANDBOX}"></iframe>`;
-    viewer.querySelector('iframe').src = a.viewUrl; // set after sandbox is in place
+    viewer.querySelector('iframe').src = a.frameUrl || a.viewUrl; // set after sandbox is in place; a server from before an update sends no frameUrl
     viewer.addEventListener('click', e => { if (e.target.closest('[data-art-close]') || e.target === viewer) closeViewer(); });
     document.body.append(viewer);
     viewer.querySelector('[data-art-close]').focus();

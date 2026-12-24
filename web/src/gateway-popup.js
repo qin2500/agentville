@@ -5,6 +5,7 @@
 import { esc } from './ui.js';
 import { pickerOptions } from './gateway-picker.js';
 import { pauseItem, sendClock } from './gateway-popup-clock.js';
+import { keepClear } from './card-corners.js';
 
 function installStyle() {
   if (document.getElementById('gw-popup-style')) return;
@@ -12,20 +13,32 @@ function installStyle() {
   style.id = 'gw-popup-style';
   style.textContent = `
     #btn-gateway b, #gw-pill { background: var(--surface-3); color: var(--text); border-radius: var(--radius-pill); padding: 2px 7px; }
-    #gw-popup { position: fixed; z-index: 10000; right: 12px; bottom: 12px; max-height: 80vh;
+    #gw-popup { position: fixed; z-index: 10000; inset: auto 12px 12px auto; margin: 0; padding: 0; max-height: 80vh;
       width: min(380px, 100vw - 24px); overflow: auto; overscroll-behavior: contain;
       background: var(--surface); color: var(--text); border: 1px solid var(--line);
       border-radius: 12px; box-shadow: 0 8px 32px #0006; overflow-wrap: anywhere; }
     #gw-popup:has(> #gw-pill:not([hidden])) { width: auto; border-radius: var(--radius-pill); }
     #gw-pill { padding: 8px 14px; }
     #gw-popup header { position: sticky; top: 0; display: flex; align-items: center; justify-content: space-between;
-      padding: 8px 12px; background: var(--surface-2); }
+      gap: 8px; padding: 8px 12px; border: 0; background: var(--surface-2); }
     #gw-popup article { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; padding: 12px; border-top: 1px solid var(--line); }
     #gw-popup pre, #gw-popup select, #gw-popup textarea { width: 100%; box-sizing: border-box; padding: 8px; margin: 0;
       background: var(--bg); border: 1px solid var(--line); border-radius: var(--radius); color: inherit; font: inherit; }
     #gw-popup pre { max-height: 200px; white-space: pre-wrap; overflow: auto; font-family: var(--mono); font-size: 12px; }
-    #gw-popup textarea { resize: vertical; }
+    #gw-popup textarea { resize: vertical; min-height: 0; }
     #gw-popup small { color: var(--text-muted); font-variant-numeric: tabular-nums; }
+    #gw-popup .gw-hold:disabled { border-color: transparent; background: none; color: var(--text-muted); cursor: default; }
+    #gw-popup[data-left] { right: auto; left: 12px; }
+    #gw-popup[data-top] { bottom: auto; top: calc(var(--top-h, 44px) + 12px); } /* below the top bar */
+    body:has(> .app.nudged) #gw-popup[data-top] { top: calc(var(--top-h, 44px) + 48px); }
+    #gw-popup:not([data-folded]) [data-unfold], #gw-popup[data-folded] :is(.gw-min, .gw-verdict, .gw-to, .gw-choice, article button:not(.gw-hold)) { display: none; }
+    #gw-popup[data-folded]:has(> #gw-pill[hidden]) { width: 192px; }
+    #gw-popup[data-folded] article { gap: 4px; padding: 8px 12px; font-size: 12px; }
+    #gw-popup[data-folded] pre { max-height: 40px; padding: 4px; }
+    /* Folded, its buttons are on the side of the window's edge: something open can reach under the other one. */
+    #gw-popup[data-folded]:not([data-left]) article > :last-child { text-align: right; }
+    #gw-popup[data-folded][data-left] header { flex-direction: row-reverse; }
+    #gw-popup .gw-choice { display: grid; gap: 8px; }
     #gw-popup .gw-to { color: var(--text-muted); }
     #gw-popup [role=alert] { color: var(--error); }
     #gw-popup .gw-verdict { padding: 6px 8px; border-radius: var(--radius); background: var(--surface-2); }
@@ -58,18 +71,18 @@ export function createGatewayPopup({ fetchFn = (...a) => fetch(...a), toast, ope
   btn.hidden = true;
   btn.title = 'Gateway messages and approvals';
   btn.setAttribute('aria-controls', 'gw-popup');
-  btn.innerHTML = '✉ Messages <b>0</b>';
+  btn.innerHTML = '✉<span class="gw-word"> Messages</span> <b>0</b>';
   document.getElementById('btn-settings')?.before(btn);
 
   const stack = document.createElement('section');
   stack.id = 'gw-popup';
   stack.hidden = true;
   stack.innerHTML = `<button type="button" class="ghost" id="gw-pill"></button>
-    <div><header><strong class="gw-name">Messages</strong><button type="button" class="ghost">Minimise</button></header>
+    <div><header><strong class="gw-name">Messages</strong><button type="button" class="ghost" data-unfold>Show</button><button type="button" class="ghost gw-min">Minimise</button></header>
     <div class="incoming"></div><div class="outgoing"></div></div>`;
   document.body.append(stack);
   const pill = stack.firstElementChild, panel = stack.lastElementChild;
-  const cards = new Map(), decided = new Set();
+  const cards = new Map(), decided = new Set(), corners = keepClear(stack);
   let first = true, collapsed = false, requested = false, timer = null;
   let seen = new Set();
   try { seen = new Set(JSON.parse(localStorage.getItem('va.gwSeen') || '[]')); } catch { /* private window */ }
@@ -106,16 +119,19 @@ export function createGatewayPopup({ fetchFn = (...a) => fetch(...a), toast, ope
     btn.setAttribute('aria-expanded', String(!collapsed && !!cards.size));
     if (!cards.size) { clearInterval(timer); timer = null; }
     else if (!timer) timer = setInterval(() => { for (const card of cards.values()) card.tick?.(); }, 1000);
+    corners.update(!!cards.size);
   }
+  /** All of it, also where that covers a panel. */
+  function show() { collapsed = false; sync(); corners.unfold(); minimise.focus(); }
 
   btn.onclick = () => {
     if (!cards.size) return openSettings?.();
     collapsed = !collapsed;
     sync();
   };
-  const minimise = panel.querySelector('button');
-  minimise.onclick = () => { collapsed = true; sync(); pill.focus(); };
-  pill.onclick = () => { collapsed = false; sync(); minimise.focus(); };
+  const minimise = panel.querySelector('.gw-min');
+  minimise.onclick = e => { if (e.detail < 2) { collapsed = true; sync(); pill.focus(); } }; // not the rest of a double click on Show
+  pill.onclick = panel.querySelector('[data-unfold]').onclick = show;
 
   const destination = (item) => (item.kind === 'reply' ? `reply to ${item.key}` : `to ${item.to}`);
 
@@ -136,16 +152,17 @@ export function createGatewayPopup({ fetchFn = (...a) => fetch(...a), toast, ope
   function makeCard(item, incoming, id) {
     const el = document.createElement('article');
     const title = incoming ? `Message from ${item.from}` : `${item.agentName} wants to send ${destination(item)}`;
+    el.dataset.card = id;
     el.setAttribute('role', 'dialog');
     el.setAttribute('aria-label', title);
     el.innerHTML = `<strong>${esc(title)}</strong>${incoming ? `<div class="gw-verdict" data-call="${esc(item.decision || 'keep')}">${esc(verdictText(item))}${item.reason ? `<br><small>${esc(item.reason)}</small>` : ''}</div><span class="gw-to"></span>` : ''}<div>${esc(item.subject || '')}</div>
       <pre tabindex="0">${esc(item.body || '')}</pre>
-      ${incoming ? `<label>Send to <select></select></label>
-        <textarea rows="2" aria-label="Add a note for the agent (optional)" placeholder="Add a note for the agent (optional)"></textarea>
+      ${incoming ? `<div class="gw-choice"><label>Send to <select></select></label>
+        <textarea rows="2" aria-label="Add a note for the agent (optional)" placeholder="Add a note for the agent (optional)"></textarea></div>
         <small class="gw-clock"></small>` : '<small class="gw-clock"></small>'}
       <div role="alert"></div>
       <div><button type="button" class="primary">${incoming ? 'Send to agent' : 'Approve and send'}</button>
-      ${incoming ? '<button type="button" class="ghost gw-keep" title="Keep it in the mailbox without sending it to an agent">Keep</button>' : '<button type="button" class="ghost gw-hold" title="Stop it sending by itself; it waits for you">Hold</button>'}
+      ${incoming ? '<button type="button" class="ghost gw-keep" title="Keep it in the mailbox without sending it to an agent">Keep</button>' : '<button type="button" class="ghost gw-hold" hidden title="Stop it sending by itself; it waits for you">Hold</button>'}
       <button type="button" class="ghost gw-reject">Reject</button></div>`;
     const select = el.querySelector('select'), note = el.querySelector('textarea');
     const send = el.querySelector('.primary'), reject = el.querySelector('.gw-reject'), keep = el.querySelector('.gw-keep');
@@ -154,8 +171,13 @@ export function createGatewayPopup({ fetchFn = (...a) => fetch(...a), toast, ope
     const hold = el.querySelector('.gw-hold');
     if (!incoming) {
       card.item = item;
-      card.tick = () => { clock.textContent = sendClock(card.item); if (hold) hold.hidden = !card.item.autoAt || card.item.held; };
-      if (hold) hold.onclick = async () => {
+      card.tick = () => {
+        clock.textContent = sendClock(card.item);
+        if (!card.item.held) hold.hidden = !card.item.autoAt;
+        // It stays, as a label: without it, Reject would move under the pointer.
+        else if (!hold.hidden) { hold.textContent = 'Held'; hold.disabled = true; }
+      };
+      hold.onclick = async () => {
         hold.disabled = true;
         try {
           const r = await fetchFn('/api/gateway/outbox/hold', { method: 'POST', headers: { 'content-type': 'application/json', 'X-Agentville-UI': '1' }, body: JSON.stringify({ id: item.id }) });
@@ -242,7 +264,8 @@ export function createGatewayPopup({ fetchFn = (...a) => fetch(...a), toast, ope
           const was = oc.item;
           oc.item = { ...item, held: item.held || was?.held, autoAt: item.held || was?.held ? null : item.autoAt };
           if (hovering && oc.item.autoAt) {
-            if (was?.left !== undefined) oc.item = { ...oc.item, paused: true, left: was.left };
+            // The server gives the full time again after a restart, or when the setting changes.
+            if (was?.left !== undefined) oc.item = { ...oc.item, paused: true, left: Math.max(was.left, item.autoAt - Date.now()) };
             else { oc.item = pauseItem({ ...oc.item, paused: false }, true); tellPause(true, [oc]); }
           }
           oc.tick();

@@ -4,7 +4,10 @@
 
 export const DEFAULT_SECONDS = 15
 export const MAX_SECONDS = 3600
-/** A pending message older than this when first seen (e.g. the server was off) waits for the owner. */
+/**
+ * A pending message that was due longer ago than this when first seen (the server was off, or the setting was 0) waits
+ * for the owner: it never goes out by itself.
+ */
 export const STALE_MS = 10 * 60_000
 
 const SECRETS = [
@@ -47,6 +50,8 @@ export function createPauses({ leaseMs = PAUSE_LEASE_MS } = {}) {
       all.set(id, p)
     },
     resume(id, now = Date.now()) { const p = all.get(id); if (p) settle(p, now) },
+    /** Every message has its full time again (`since` below), so earlier pauses no longer add to it. */
+    restart(now = Date.now()) { for (const p of all.values()) { p.total = 0; if (p.from !== null) p.from = now } },
     /** The item with `paused` (right now) and `pausedMs` (how much later it sends). */
     apply(item, now = Date.now()) {
       const p = all.get(item.id)
@@ -59,19 +64,23 @@ export function createPauses({ leaseMs = PAUSE_LEASE_MS } = {}) {
   }
 }
 
-/** When a pending item sends by itself (ms), or null: off, held, or too old when first seen. */
-export function autoAt(item, seconds, now = Date.now()) {
+/**
+ * When a pending item sends by itself (ms), or null: off, held, or too old when first seen. `since` is the server's start
+ * or the last change of the setting, whichever is later. The full time runs from there at the earliest: before, there was
+ * no countdown to see, and nothing to hold.
+ */
+export function autoAt(item, seconds, now = Date.now(), since = 0) {
   if (!seconds || item?.status !== 'pending' || item.held) return null
-  const from = item.createdAt + (item.pausedMs || 0)
-  if (now - from > STALE_MS + seconds * 1000) return null
+  const from = Math.max(item.createdAt, since) + (item.pausedMs || 0), most = STALE_MS + seconds * 1000
+  if (since - item.createdAt > most || now - from > most) return null
   return from + seconds * 1000
 }
 
 /** What to do now with each pending item: [{ item, action: 'send' | 'hold', why? }]. Items not yet due are left out. */
-export function dueNow(items, seconds, now = Date.now()) {
+export function dueNow(items, seconds, now = Date.now(), since = 0) {
   const out = []
   for (const item of items) {
-    const at = autoAt(item, seconds, now)
+    const at = autoAt(item, seconds, now, since)
     if (at === null || now < at || item.paused) continue
     const why = secretIn(`${item.subject || ''}\n${item.body || ''}`)
     out.push(why ? { item, action: 'hold', why } : { item, action: 'send' })

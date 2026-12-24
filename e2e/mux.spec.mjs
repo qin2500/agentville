@@ -2,11 +2,12 @@
 // Ghostty-style drop zones, nested splits, divider resize, focus, close, and the layout coming back.
 // The PTYs run the fake CLI (test/fixtures/bin/claude); nothing real is ever run or opened.
 import { test, expect } from './fixtures.mjs'
-import { clearStorage, claudeId, row, openMenu, clearOverrides } from './helpers.mjs'
+import { clearStorage, claudeId, row, openMenu, clearOverrides, clickActing } from './helpers.mjs'
 
 const DB = claudeId('leadBlocked') // "DB Lead", a background job → `claude attach`
 const CI = claudeId('leadCi') // "CI Lead", also a job
-const ids = [DB, CI]
+const BOSS = claudeId('boss')
+const ids = [DB, CI, BOSS]
 const mux = (page) => page.evaluate(() => window.villageMux())
 const pane = (page, id) => page.locator(`#stage .tpane[data-id="${id}"]`)
 const paneScreen = (page, id) => pane(page, id).locator('.xterm-rows')
@@ -128,7 +129,7 @@ test('drag an agent onto the terminal: Ghostty drop zones, nested splits, resize
   await expect.poll(async () => (await mux(page)).focus).toBe(DB)
 
   // × closes a pane: its sibling takes the whole area, and keeps (or takes) the focus.
-  await pane(page, CI).locator('.tpclose').click()
+  await clickActing(pane(page, CI).locator('.tpclose'))
   await expect(page.locator('#stage .tpane:not([hidden])')).toHaveCount(1)
   m = await mux(page)
   expect(m.layout).toEqual({ id: DB })
@@ -137,6 +138,24 @@ test('drag an agent onto the terminal: Ghostty drop zones, nested splits, resize
   await expect.poll(async () => (await mux(page)).panes[0].pty.cols).toBe(full)
   // The closed pane's session keeps running (as Close keeps it).
   expect((await (await page.request.get('/api/agents')).json()).term.running).toContain(CI)
+})
+
+test('a double click on × closes one pane, although the next pane\'s × takes its place', async ({ page }) => {
+  await enter(page, DB, 'DB Lead')
+  await dragOnto(page, CI, DB, 0.85, 0.5)
+  await expect(paneScreen(page, CI)).toContainText('fake-claude>')
+  await dragOnto(page, BOSS, CI, 0.85, 0.5)
+  await expect(paneScreen(page, BOSS)).toContainText('fake-claude>')
+  const next = pane(page, CI).locator('.tpclose'), b = await pane(page, BOSS).locator('.tpclose').boundingBox()
+  const at = { x: b.x + b.width / 2, y: b.y + b.height / 2 }
+  await page.waitForTimeout(600)
+  await page.mouse.click(at.x, at.y)
+  await expect.poll(async () => { const n = await next.boundingBox(); return n && Math.abs(n.x - b.x) + Math.abs(n.y - b.y) }).toBeLessThan(2)
+  await page.waitForTimeout(250)
+  await page.mouse.down({ clickCount: 2 })
+  await page.mouse.up({ clickCount: 2 })
+  await page.waitForTimeout(300)
+  expect((await mux(page)).layout).toEqual({ dir: 'row', ratio: 0.5, a: { id: DB }, b: { id: CI } })
 })
 
 test('the layout comes back when the terminal is opened again on one of its agents', async ({ page }) => {

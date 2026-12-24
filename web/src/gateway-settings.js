@@ -73,6 +73,10 @@ export async function mountGatewaySettings(el, openPane, fetchFn = (...a) => fet
   el.addEventListener('click', async (ev) => {
     const b = ev.target.closest('[data-gw]');
     if (!b || busy) return;
+    // Read what was typed before the redraw, which puts the saved values back.
+    const field = (name) => el.querySelector(`[data-gw-field="${name}"]`);
+    const about = field('about')?.value.trim() || '', agent = field('agent')?.selectedOptions[0];
+    const minutes = Number(field('auto')?.value), seconds = Number(field('autosend')?.value);
     busy = b.dataset.gw; err = ''; draw();
     try {
       if (b.dataset.gw === 'open') {
@@ -81,25 +85,21 @@ export async function mountGatewaySettings(el, openPane, fetchFn = (...a) => fet
         if (!r.ok) throw new Error(body.error || `Server returned ${r.status}`);
         openPane(body.id, body.name);
       } else if (b.dataset.gw === 'route-add' || b.dataset.gw === 'route-del') {
-        const sel = el.querySelector('[data-gw-field="agent"]'), about = el.querySelector('[data-gw-field="about"]')?.value.trim() || '';
         let next = (routes?.routes || []).map(({ id, agentId, agentName, about }) => ({ id, agentId, agentName, about }));
         if (b.dataset.gw === 'route-del') next = next.filter(r => r.id !== b.dataset.id);
         else {
-          const opt = sel?.selectedOptions?.[0];
-          if (!opt?.value || !about) throw new Error('Choose an agent and say what it handles.');
-          next.push({ agentId: opt.value, agentName: opt.dataset.name, about });
+          if (!agent?.value || !about) throw new Error('Choose an agent and say what it handles.');
+          next.push({ agentId: agent.value, agentName: agent.dataset.name, about });
         }
         const r = await fetchFn('/api/gateway/routes', { method: 'POST', headers: ui, body: JSON.stringify({ routes: next }) });
         const body = await r.json().catch(() => ({}));
         if (!r.ok) throw new Error(body.error || `Server returned ${r.status}`);
       } else if (b.dataset.gw === 'autosend-save') {
-        const n = Number(el.querySelector('[data-gw-field="autosend"]')?.value);
-        const r = await fetchFn('/api/gateway/route/settings', { method: 'POST', headers: ui, body: JSON.stringify({ autoSendSeconds: n }) });
+        const r = await fetchFn('/api/gateway/route/settings', { method: 'POST', headers: ui, body: JSON.stringify({ autoSendSeconds: seconds }) });
         const body = await r.json().catch(() => ({}));
         if (!r.ok) throw new Error(body.error || `Server returned ${r.status}`);
       } else if (b.dataset.gw === 'auto-save') {
-        const n = Number(el.querySelector('[data-gw-field="auto"]')?.value);
-        const r = await fetchFn('/api/gateway/route/settings', { method: 'POST', headers: ui, body: JSON.stringify({ autoMinutes: n }) });
+        const r = await fetchFn('/api/gateway/route/settings', { method: 'POST', headers: ui, body: JSON.stringify({ autoMinutes: minutes }) });
         const body = await r.json().catch(() => ({}));
         if (!r.ok) throw new Error(body.error || `Server returned ${r.status}`);
       } else {

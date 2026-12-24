@@ -6,7 +6,7 @@ import net from 'node:net'
 import path from 'node:path'
 import { test, expect } from './fixtures.mjs'
 import AxeBuilder from '@axe-core/playwright'
-import { SHOTS, IDS, claudeId, prepareHome, startServer, tmpDir, nextPort } from './helpers.mjs'
+import { SHOTS, IDS, claudeId, prepareHome, startServer, tmpDir, nextPort, clickActing } from './helpers.mjs'
 
 const isMobile = (testInfo) => testInfo.project.name === 'mobile'
 let s, env, sockRoot, peers, frames
@@ -82,11 +82,11 @@ test('reboot prep: sends to the selected agents, reports each, and pauses them',
   }
   // House rule: never disabled for bad input; it explains instead.
   for (const box of await sheet.locator('input[data-rcp]:not([disabled])').all()) await box.uncheck()
-  await sheet.locator('[data-fleet-act="mark"]').click()
+  await clickActing(sheet.locator('[data-fleet-act="mark"]'))
   await expect(sheet.locator('#err-none')).toHaveText('Pick at least one agent.')
   await boss.locator('input[data-rcp]').check()
   await expect(sheet.locator('[data-fleet-act="mark"]')).toHaveText('Send to 1 agent')
-  await sheet.locator('[data-fleet-act="mark"]').click()
+  await clickActing(sheet.locator('[data-fleet-act="mark"]'))
   await expect(sheet.locator('h2')).toHaveText('Prep for laptop reboot: sent')
   await expect(boss.locator('.fstat')).toHaveText('Delivered')
   await page.screenshot({ path: `${SHOTS}/${testInfo.project.name}-fleet-reboot.png` })
@@ -108,7 +108,7 @@ test('continue: the menu counts erroring agents; sends exactly "continue" to the
   await expect(sheet.locator('h2')).toHaveText('Continue stuck agents')
   await expect(sheet.locator('#fleet-msg')).toHaveCount(0) // nothing to edit
   await expect(sheet.locator('.fcard')).toHaveCount(1)
-  await sheet.locator('[data-fleet-act="mark"]').click()
+  await clickActing(sheet.locator('[data-fleet-act="mark"]'))
   await expect(sheet.locator(`.fcard[data-target="${claudeId('soloError')}"] .fstat`)).toHaveText('Delivered')
   expect(frames.soloError.map((f) => f.message.content)).toEqual(['<cross-session-message from-name="Agentville">\ncontinue\n</cross-session-message>'])
   expect(frames.boss).toHaveLength(0)
@@ -122,7 +122,7 @@ test('editing the template changes what is sent; reset restores it', async ({ pa
   await sheet.locator(`.fcard[data-target="${claudeId('soloTurn')}"] input[data-rcp]`).check()
   await sheet.locator('#fleet-msg').fill('Hold on, {name}: pause in {project}.')
   await expect(sheet.locator(`.fcard[data-target="${claudeId('soloTurn')}"] pre.msg`)).toHaveText(/^Hold on, Explain the build: pause in demo-app\./, { useInnerText: false })
-  await sheet.locator('[data-fleet-act="mark"]').click()
+  await clickActing(sheet.locator('[data-fleet-act="mark"]'))
   await expect(sheet.locator(`.fcard[data-target="${claudeId('soloTurn')}"] .fstat`)).toHaveText('Delivered')
   expect(frames.soloTurn[0].message.content).toContain('Hold on, Explain the build: pause in demo-app.')
 })
@@ -144,7 +144,7 @@ test('after a prep, Resume is first in the Fleet menu and sends the resume messa
   const sheet = page.locator('#sheet')
   for (const box of await sheet.locator('input[data-rcp]:not([disabled])').all()) await box.uncheck()
   await sheet.locator(`.fcard[data-target="${claudeId('soloTurn')}"] input[data-rcp]`).check()
-  await sheet.locator('[data-fleet-act="mark"]').click()
+  await clickActing(sheet.locator('[data-fleet-act="mark"]'))
   await expect(sheet.locator(`.fcard[data-target="${claudeId('soloTurn')}"] .fstat`)).toHaveText('Delivered')
   await sheet.locator('[data-fleet-act="close"]').click()
   await page.locator('#btn-fleet').click()
@@ -153,7 +153,7 @@ test('after a prep, Resume is first in the Fleet menu and sends the resume messa
   await expect(first).toContainText('from your internet-loss prep')
   await first.click()
   await expect(sheet.locator('h2')).toHaveText('Resume')
-  await sheet.locator('[data-fleet-act="mark"]').click()
+  await clickActing(sheet.locator('[data-fleet-act="mark"]'))
   await expect(sheet.locator(`.fcard[data-target="${claudeId('soloTurn')}"] .fstat`)).toHaveText('Delivered')
   expect(frames.soloTurn.at(-1).message.content).toContain('[Agentville · resume]')
   await sheet.locator('[data-fleet-act="close"]').click()

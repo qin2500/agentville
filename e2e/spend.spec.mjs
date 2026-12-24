@@ -3,7 +3,7 @@
 import { test, expect } from './fixtures.mjs'
 import fs from 'node:fs'
 import path from 'node:path'
-import { SHOTS, nextPort, startServer, tmpDir } from './helpers.mjs'
+import { SHOTS, nextPort, startServer, tmpDir, clickActing } from './helpers.mjs'
 import { makeAccountHome } from '../test/fixtures/account-home.mjs'
 import { fakeAnthropic, UUID, TOKEN_MARK } from '../test/fixtures/fake-anthropic.mjs'
 
@@ -96,8 +96,11 @@ test('an account that runs out is switched automatically, with a banner and Undo
     await page.goto(s.url)
     await expect(page.locator('#btn-account')).toHaveText(/Pool/)
     // The user moves to A, which is already out: the sampler moves everyone to C (soonest reset).
-    const r = await s.call('POST', '/api/account/switch', { to: UUID.A, confirm: (await s.call('GET', '/api/account')).confirm })
-    expect(r.restored).toBe(false)
+    // It looks every second here, and refuses another switch while its own runs.
+    await expect(async () => {
+      const r = await s.call('POST', '/api/account/switch', { to: UUID.A, confirm: (await s.call('GET', '/api/account')).confirm })
+      expect(r.restored, r.error).toBe(false)
+    }).toPass()
     const toast = page.locator('#toast')
     await expect(toast).toContainText('Switched automatically to c@example.com', { timeout: 20000 })
     await expect(toast).toContainText('5-hour limit reached')
@@ -106,8 +109,12 @@ test('an account that runs out is switched automatically, with a banner and Undo
     await page.locator('#btn-spend').click()
     await expect(page.locator('#pop-spend')).toContainText('a@example.com → c@example.com')
     await expect(page.locator('#pop-spend input[data-sp-auto]')).toBeChecked()
+    // Who wants to stay on an account that is out turns this off first: else the next look moves on again.
+    const off = page.waitForResponse('**/api/autoswitch')
+    await page.locator('#pop-spend input[data-sp-auto]').uncheck()
+    expect((await off).ok()).toBe(true)
     await page.keyboard.press('Escape')
-    await toast.getByRole('button', { name: 'Undo' }).click()
+    await clickActing(toast.getByRole('button', { name: 'Undo' }))
     await expect(toast).toContainText('Account settings restored')
     await expect(page.locator('#btn-account')).toHaveText(/a@example\.com/, { timeout: 10000 })
     expect(fs.readFileSync(s.credFile, 'utf8')).toBe(creds.A)

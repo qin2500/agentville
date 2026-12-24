@@ -4,6 +4,7 @@
  * page (and its supporting files) under <dataDir>/artifacts/<id>/, and lets the server show it locally.
  * Everything comes from the arguments: no home directory is touched here.
  */
+import crypto from 'node:crypto'
 import fsp from 'node:fs/promises'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -271,5 +272,15 @@ export function createArtifacts({ claudeHome, dataDir, now = () => Date.now(), l
     return file
   }
 
-  return { scan, list, resolveFile }
+  /**
+   * The viewer's frame gives the page an opaque origin, so the browser asks for the page's own files as if another
+   * site did. A key in their address says who asks: only a page that may read the list knows it, it opens this one
+   * artifact, and every start makes new ones. In the path, because relative links drop a query.
+   */
+  const secret = crypto.randomBytes(32)
+  const keyOf = (id) => crypto.createHmac('sha256', secret).update(id).digest()
+  const frameUrl = (id) => `/artifact-view/${id}/~${keyOf(id).toString('hex')}/index.html`
+  const keyFits = (id, key) => crypto.timingSafeEqual(Buffer.from(key, 'hex'), keyOf(id))
+
+  return { scan, list, resolveFile, frameUrl, keyFits }
 }

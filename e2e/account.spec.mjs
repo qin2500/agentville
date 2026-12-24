@@ -4,7 +4,7 @@
 import { test, expect } from './fixtures.mjs'
 import fs from 'node:fs'
 import path from 'node:path'
-import { SHOTS, nextPort, startServer, tmpDir } from './helpers.mjs'
+import { SHOTS, nextPort, startServer, tmpDir, clickActing } from './helpers.mjs'
 import { makeAccountHome } from '../test/fixtures/account-home.mjs'
 import { fakeAnthropic, TOKEN_MARK } from '../test/fixtures/fake-anthropic.mjs'
 
@@ -70,7 +70,7 @@ test('switch to personal: the plan, per-job results, the top bar, then Undo', as
     expect(s.respawns()).toHaveLength(0) // opening the sheet changes nothing
     await page.screenshot({ path: `${SHOTS}/${testInfo.project.name}-account-confirm.png` })
 
-    await sheet(page).getByRole('button', { name: 'Switch to Personal' }).click()
+    await clickActing(sheet(page).getByRole('button', { name: 'Switch to Personal' }))
     await expect(sheet(page).locator('h2')).toHaveText('Now on your personal account', { timeout: 20000 })
     // The idle job restarts at once, the busy one when its turn ends.
     await expect(sheet(page).locator('.acct-results li')).toHaveCount(2)
@@ -86,7 +86,7 @@ test('switch to personal: the plan, per-job results, the top bar, then Undo', as
     for (const secret of [s.home.TOKEN, TOKEN_MARK, 'gateway.example', 'ANTHROPIC_']) expect(html).not.toContain(secret)
     await page.screenshot({ path: `${SHOTS}/${testInfo.project.name}-account-results.png` })
 
-    await sheet(page).getByRole('button', { name: 'Undo' }).click()
+    await clickActing(sheet(page).getByRole('button', { name: 'Undo' }))
     await expect(sheet(page).locator('h2')).toHaveText('Settings restored: Pool')
     await expect(sheet(page).getByRole('button', { name: 'Undo' })).toHaveCount(0)
     await expect(btn).toHaveText(/Pool/)
@@ -102,7 +102,7 @@ test('a failed respawn is reported; the switch stands and the other job still re
   try {
     await page.goto(s.url)
     await openPersonal(page)
-    await sheet(page).getByRole('button', { name: 'Switch to Personal' }).click()
+    await clickActing(sheet(page).getByRole('button', { name: 'Switch to Personal' }))
     await expect(sheet(page).locator('h2')).toHaveText('Now on your personal account', { timeout: 20000 })
     await expect(sheet(page).locator('li.st-failed')).toContainText('Respawn failed (exit 7)')
     await expect(sheet(page).locator('li.st-waiting')).toHaveCount(1)
@@ -119,7 +119,7 @@ test('a switch the server rolled back says so', async ({ page }) => {
     await page.goto(s.url)
     await openPersonal(page)
     await page.route('**/api/account/switch', (r) => r.fulfill({ json: { to: 'personal', restored: true, reason: "The new login couldn't be confirmed (another account); everything was put back", results: [], sessions: [], verified: false } }), { times: 1 })
-    await sheet(page).getByRole('button', { name: 'Switch to Personal' }).click()
+    await clickActing(sheet(page).getByRole('button', { name: 'Switch to Personal' }))
     await expect(sheet(page).locator('h2')).toHaveText('Nothing changed: the switch was rolled back', { timeout: 20000 })
     await expect(sheet(page)).toContainText('everything was put back')
     await expect(sheet(page).getByRole('button', { name: 'Undo' })).toHaveCount(0) // nothing to undo
@@ -140,10 +140,10 @@ test('a personal login the server cannot see is a tip with Copy; the switch stil
     await expect(tip.getByRole('button', { name: /Copied|Couldn't copy/ })).toBeVisible()
     // A stale preview (the plan token expired) is explained, and the new plan is shown.
     await page.route('**/api/account/switch', (r) => r.fulfill({ status: 409, contentType: 'application/json', body: JSON.stringify({ error: 'This preview has expired. Open it again.' }) }), { times: 1 })
-    await sheet(page).getByRole('button', { name: 'Switch to Personal' }).click()
+    await clickActing(sheet(page).getByRole('button', { name: 'Switch to Personal' }))
     await expect(sheet(page).locator('#acct-err')).toHaveText("Couldn't switch: This preview has expired. Open it again.")
     await expect(sheet(page).getByRole('button', { name: 'Switch to Personal' })).toBeEnabled()
-    await sheet(page).getByRole('button', { name: 'Switch to Personal' }).click()
+    await clickActing(sheet(page).getByRole('button', { name: 'Switch to Personal' }))
     await expect(sheet(page).locator('h2')).toHaveText('Now on your personal account', { timeout: 20000 })
   } finally { await s.stop() }
 })
@@ -204,7 +204,7 @@ test('saved accounts: save the login, add another, usage bars, switch account to
     await switchFrom(page, 'Switch to Side job')
     await expect(sheet(page).locator('h2')).toHaveText('Switch to Side job')
     await expect(sheet(page)).toContainText("Claude Code's login becomes Side job")
-    await sheet(page).getByRole('button', { name: 'Switch to Side job' }).click()
+    await clickActing(sheet(page).getByRole('button', { name: 'Switch to Side job' }))
     await expect(sheet(page).locator('h2')).toHaveText('Now on Side job', { timeout: 20000 })
     await expect(btn).toHaveText(/Side job/)
     expect(fs.readFileSync(credFile, 'utf8')).toBe(b)

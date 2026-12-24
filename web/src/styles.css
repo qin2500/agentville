@@ -25,12 +25,12 @@ svg.role { width: 14px; height: 14px; }
 .skip:focus { top: 8px; }
 .spacer { flex: 1; }
 
-.app { display: grid; grid-template-rows: 44px 1fr; height: 100%; }
+.app { display: grid; grid-template-rows: auto 1fr; height: 100%; }
 .app > .top { grid-row: 1; } .app > .main { grid-row: 2; }
-.app.nudged { grid-template-rows: 44px 36px 1fr; } .app.nudged > .nudge { grid-row: 2; } .app.nudged > .main { grid-row: 3; }
+.app.nudged { grid-template-rows: auto 36px 1fr; } .app.nudged > .nudge { grid-row: 2; } .app.nudged > .main { grid-row: 3; }
 
 /* top bar */
-.top { display: flex; align-items: center; gap: var(--space-4); padding: 0 var(--space-4); background: var(--surface); border-bottom: 1px solid var(--line); min-width: 0; }
+.top { display: flex; align-items: center; gap: var(--space-4); padding: 0 var(--space-4); background: var(--surface); border-bottom: 1px solid var(--line); min-width: 0; min-height: 44px; }
 .brand { display: flex; align-items: center; gap: var(--space-2); font-weight: 600; white-space: nowrap; margin: 0; font-size: 13px; }
 .brand .mark { width: 16px; height: 16px; display: block; image-rendering: pixelated; flex: none; } /* the app icon, 16×16 pixel art (tools/icon) */
 .counters { display: flex; gap: var(--space-3); align-items: center; }
@@ -502,6 +502,12 @@ li:hover > .openbtn, li:focus-within > .openbtn, .tw:hover > .openbtn, .tw:focus
   .counter.stalled, .counter.errors, .pillgroup.split .counter.stalled, .pillgroup.split .counter.errors { padding: 4px 5px; }
 }
 @media (max-width: 380px) { .brand { display: none; } }
+/* The top bar's buttons all stay on screen: it gives up words first, one step after the other, then takes a second row (top-bar.js). */
+.top[data-tight~="words"] { gap: var(--space-2); padding: 0 var(--space-2); }
+.top[data-tight~="words"] :is(.conn span, .gw-word) { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+.top[data-tight~="names"] :is(.brand span, .acct-k, .spark), .top[data-tight~="words"] .counter .lbl { display: none; }
+.top[data-tight~="rest"] :is(.sp-k, .sp-proj, .fl-p, .caret) { display: none; }
+.top[data-tight~="rows"] { flex-wrap: wrap; justify-content: flex-end; align-content: center; gap: 4px; padding: 4px 6px; }
 /* Map: a village's name and its counts are one plate. */
 .sign.plate { display: grid; justify-items: center; gap: 3px; padding: 3px 10px 5px; pointer-events: none; }
 .sign.plate b { font: inherit; max-width: 220px; overflow: hidden; text-overflow: ellipsis; }

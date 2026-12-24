@@ -57,10 +57,10 @@ test('agents that cannot be opened show the server\'s reason instead', async ({ 
 test('rows: a compact open button on hover, and O opens the selected agent', async ({ page }, testInfo) => {
   test.skip(testInfo.project.name === 'mobile', 'hover is a desktop affordance')
   const before = opened()
-  const li = page.locator(`#list li:has(> .row[data-id="${claudeId('leadCi')}"])`)
-  await li.hover()
-  await expect(li.locator('.openbtn')).toBeVisible()
-  await li.locator('.openbtn').click()
+  const lead = page.locator(`#list .tw:has(> .row[data-id="${claudeId('leadCi')}"])`)
+  await lead.hover()
+  await expect(lead.locator('.openbtn')).toBeVisible()
+  await lead.locator('.openbtn').click()
   await expect(page.locator('#toast')).toContainText('Opened CI Lead in Kitty')
   await page.keyboard.press('Escape')
   await row(page, claudeId('soloError')).click() // Fix lint: not live, so it can be opened

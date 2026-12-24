@@ -8,7 +8,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import AxeBuilder from '@axe-core/playwright'
 import { test, expect } from './fixtures.mjs'
-import { SHOTS, IDS, claudeId, prepareHome, startServer, tmpDir, nextPort, openMenu, menuItem, row } from './helpers.mjs'
+import { SHOTS, IDS, claudeId, prepareHome, startServer, tmpDir, nextPort, openMenu, menuItem, row, clickActing } from './helpers.mjs'
 
 const STUB = fileURLToPath(new URL('../test/fixtures/bin/claude-bg', import.meta.url))
 const BOOT1 = Date.now() - 2 * 3600e3 // the boot that crashed
@@ -66,7 +66,7 @@ test('the notice names the restart; Dismiss hides it for this boot', async ({ pa
   const nudge = page.locator('#nudge')
   await expect(nudge).toContainText('Your Mac restarted — 5 agents were running.', { timeout: 15_000 })
   await expect(nudge.locator('[data-restore="open"]')).toHaveText('Restore…')
-  await nudge.locator('[data-restore="dismiss"]').click()
+  await clickActing(nudge.locator('[data-restore="dismiss"]'))
   await expect(nudge).toBeHidden()
   await page.reload()
   await expect(page.locator('#btn-fleet')).toBeVisible()
@@ -122,7 +122,7 @@ test('sheet: lost crown and Important jobs checked, terminals to copy; confirm s
   await expect(sheet).not.toContainText('sk-ant-')
   expect(runs()).toHaveLength(0) // nothing runs before the confirm
   await shot(page, ti, 'restore-confirm')
-  await sheet.locator('[data-restore-act="run"]').click()
+  await clickActing(sheet.locator('[data-restore-act="run"]'))
   await expect(sheet.locator('#sheet-title')).toHaveText('Restore after crash: done', { timeout: 20_000 })
   await expect(sheet.locator(`[data-restore-job="${claudeId('boss')}"] .fstat`).first()).toHaveText('Restored')
   await expect(sheet.locator(`[data-restore-job="${claudeId('boss')}"]`)).toContainText('Message delivered')

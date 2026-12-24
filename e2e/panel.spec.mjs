@@ -21,7 +21,7 @@ test('splitter resizes the docked panel by drag and keys, persists, and snaps to
   const s = await split.boundingBox()
   await page.mouse.move(s.x + s.width / 2, 400)
   await page.mouse.down()
-  await page.mouse.move(s.x - 300, 400, { steps: 6 })
+  await page.mouse.move(s.x + 300, 400, { steps: 6 })
   await page.mouse.up()
   const w1 = (await panel.boundingBox()).width
   expect(w1).toBeGreaterThan(w0 + 250)
@@ -30,7 +30,7 @@ test('splitter resizes the docked panel by drag and keys, persists, and snaps to
   // Wider than 600px: rows gain harness + last activity on line 2.
   await expect(page.locator('#list .row .l2').first()).toContainText(/Claude Code|Codex/)
   await split.focus()
-  await page.keyboard.press('ArrowRight')
+  await page.keyboard.press('ArrowLeft')
   await expect(split).toHaveAttribute('aria-valuenow', String(Math.round(w1) - 16))
   await page.reload()
   expect(Math.round((await panel.boundingBox()).width)).toBe(Math.round(w1) - 16)
@@ -39,7 +39,7 @@ test('splitter resizes the docked panel by drag and keys, persists, and snaps to
   const s2 = await split.boundingBox()
   await page.mouse.move(s2.x + s2.width / 2, 400)
   await page.mouse.down()
-  await page.mouse.move(60, 400, { steps: 6 })
+  await page.mouse.move(1380, 400, { steps: 6 })
   await page.mouse.up()
   await expect(main).toHaveClass(/full/)
   await page.locator('#btn-full').click()

@@ -9,7 +9,7 @@ import { execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import AxeBuilder from '@axe-core/playwright'
 import { test, expect } from './fixtures.mjs'
-import { SHOTS, IDS, claudeId, prepareHome, startServer, tmpDir, nextPort, openMenu, menuItem } from './helpers.mjs'
+import { SHOTS, IDS, claudeId, prepareHome, startServer, tmpDir, nextPort, openMenu, menuItem, clickActing } from './helpers.mjs'
 
 const STUB = fileURLToPath(new URL('../test/fixtures/bin/claude-bg', import.meta.url))
 let s, env, sockRoot, peers, frames, cwd
@@ -130,7 +130,7 @@ test('new agent: the sheet shows the exact command, starts once, and the agent a
   await expect(sh.locator('#na-cmd')).toHaveText("claude --bg '--name=Release notes' --model=sonnet --effort=high --permission-mode=acceptEdits --worktree -- 'Write the release notes for v2'")
   expect(runs()).toHaveLength(0)
   await shot(page, ti, 'agents-new-confirm')
-  await sh.locator('[data-na="start"]').click()
+  await clickActing(sh.locator('[data-na="start"]'))
   await expect(sh.locator('h2')).toHaveText('Started Release notes')
   await expect(sh.locator('[data-na="show"]')).toBeVisible({ timeout: 10_000 })
   expect(runs().map((r) => r.argv)).toEqual([['--bg', '--name=Release notes', '--model=sonnet', '--effort=high', '--permission-mode=acceptEdits', '--worktree', '--', 'Write the release notes for v2']])
@@ -147,7 +147,7 @@ test('stop job and fork: confirm shows the command; interactive sessions are ref
   await expect(sh.locator('#act-cmd')).toHaveText(`claude stop ${IDS.leadCi.slice(0, 8)}`)
   await expect(sh).toContainText(`claude attach ${IDS.leadCi.slice(0, 8)} opens it again`)
   expect(runs()).toHaveLength(0)
-  await sh.locator('[data-as="run"]').click()
+  await clickActing(sh.locator('[data-as="run"]'))
   await expect(sh.locator('.msgstat')).toContainText('Stopped')
   expect(runs().map((r) => r.argv)).toEqual([['stop', IDS.leadCi.slice(0, 8)]])
   await sh.locator('[data-as="close"]').click()
@@ -162,7 +162,7 @@ test('stop job and fork: confirm shows the command; interactive sessions are ref
   await sh.locator('#fork-name').fill('Explain, take two')
   await sh.locator('[data-as="review"]').click()
   await expect(sh.locator('#act-cmd')).toHaveText(`claude --resume ${IDS.soloTurn} --fork-session --bg '--name=Explain, take two'`)
-  await sh.locator('[data-as="run"]').click()
+  await clickActing(sh.locator('[data-as="run"]'))
   await expect(sh.locator('.msgstat')).toContainText('Forked')
   expect(runs().at(-1).argv).toEqual(['--resume', IDS.soloTurn, '--fork-session', '--bg', '--name=Explain, take two'])
   await expect(sh.locator('[data-as="goto"]')).toBeVisible({ timeout: 10_000 })
