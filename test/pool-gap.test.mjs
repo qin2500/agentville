@@ -159,7 +159,7 @@ test('on the pool with nothing to go to: stay, and say why', () => {
 })
 
 // ---- the sampler, with a fake account and clock ----
-function rig({ active, profile = 'personal', reading, usage, list, poolAvailable = true, switchFails = false, agents = [], line = { restart: { jobs: [] } }, restartDue, sampler: extra = {} }) {
+function rig({ net, active, profile = 'personal', reading, usage, list, poolAvailable = true, switchFails = false, agents = [], line = { restart: { jobs: [] } }, restartDue, sampler: extra = {} }) {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'village-auto-pool-'))
   const env = { active, profile, reading, usage, changeAt: NOW - 3 * H, switchFails, at: NOW }
   fs.writeFileSync(path.join(dataDir, 'account-log.jsonl'), JSON.stringify({ at: NOW - 3 * H, action: 'switch', auto: true, to: active, restored: false, ...line }) + '\n')
@@ -183,6 +183,7 @@ function rig({ active, profile = 'personal', reading, usage, list, poolAvailable
       list: async () => ({ active: env.active }),
       usage: async () => rows(env.usage),
       cachedUsage: () => env.usage,
+      ...(net && { reachable: async () => { net.checks++; if (net.up === null) throw new Error('boom'); return net.up } }),
     },
   }
   env.agents = agents
@@ -384,6 +385,33 @@ test('the probe: a job that can\'t be reached is passed over, and none goes out 
     assert.equal((await off.tick())[0], true, 'still known to be out')
     assert.deepEqual(off.probed, [])
   } finally { r.done(); off.done() }
+})
+
+test('the probe on the pool: held back while the network is away, once it has cut a job off there since the last reply; then sent at once', async () => {
+  const cut = (at, extra = {}) => refused('j1', NOW - H, null, { netStopAt: at, ...extra }), net = { up: false, checks: 0 }
+  for (const [name, agents, held] of [
+    ['cut off on the pool', [cut(NOW - 2 * MIN), refused('j2', NOW - H)], true],
+    ['nobody is cut off: only the API host can\'t be reached', [refused('j1', NOW - H), refused('j2', NOW - H)], false],
+    ['cut off, but another got a reply since', [cut(NOW - 20 * MIN), refused('j2', NOW - 5 * MIN, null, { replyAt: NOW - 10 * MIN })], false],
+    ['cut off before the change to the pool', [cut(SINCE - MIN), refused('j2', NOW - H)], false],
+    ['cut off on the login before, its restart is to come', [cut(NOW - 2 * MIN, { liveSince: SINCE - MIN }), refused('j2', NOW - H)], false]]) {
+    const r = onThePool(agents, { net })
+    try {
+      Object.assign(net, { up: false, checks: 0 })
+      for (let i = 0; i < 3 * H / MIN; i++) await r.tick(i && MIN)
+      assert.equal(r.probed.length > 0, !held, name)
+      if (!held) continue
+      net.up = null
+      await r.tick(MIN)
+      assert.deepEqual(r.probed, [], 'not known')
+      const { checks } = net
+      net.up = true
+      await r.tick(MIN)
+      assert.deepEqual([r.probed.length, net.checks], [1, checks + 1])
+      await r.tick(MIN)
+      assert.equal(net.checks, checks + 1, 'asked only when a probe is due')
+    } finally { r.done() }
+  }
 })
 
 test('a pool that is out is not entered again before the reset it named, or within POOL_STOP_MS without one', async () => {
