@@ -760,6 +760,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
   let running = null
   let lastTickAt = 0
   let asking = null // this tick found nobody who could show that requests work again: whom to ask (askOne)
+  let away = false // this tick couldn't reach Anthropic, so it knows nothing new of the usage
   let view = null // the login the last tick looked at, and when what refused an agent on it was reset (over)
   let lastGood = null // the last good reading of the active account, as state.outRead
   const isHolding = () => { try { return Boolean(holding()) } catch { return false } }
@@ -1023,7 +1024,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
 
   /** One sample and decision, then the "nowhere to go" state (info().blocked) kept in step with it. */
   async function tick() {
-    asking = null
+    asking = null; away = false
     nobodyBefore = nobodySince; nobodySince = 0
     // Restarts of the last switch that a crash or a failure left undone, also with auto-switch off (account.mjs).
     if (typeof account.resumeRestarts === 'function') try { await account.resumeRestarts(await agents()) } catch (e) { console.error(`restarts: ${e?.code || 'failed'}`) }
@@ -1031,7 +1032,9 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     await noteBlocked(d)
     await noteRan(now())
     if (asking && d.action !== 'switch') await askOne(asking)
-    if (state.nobody && !state.stuck) { delete state.nobody; await save() }
+    // A tick without network ends the block too, but only until the next one with it: usage is no more back than before, and forgotten the
+    // same notice would come again after every drop. A switch does end it, as the notice was about the login before.
+    if (state.nobody && !state.stuck && (d.action === 'switch' || !away)) { delete state.nobody; await save() }
     if (notice) await afterTick(d).catch((e) => console.error(`login notices: ${e.code || 'failed'}`))
     return d
   }
@@ -1242,7 +1245,8 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     const cutOff = up.some((a) => a.netStopAt > 0)
     const checkNet = u.error && (worked || kept || waiting || cutOff || await poolOk(at)) && typeof account.accounts.reachable === 'function'
     const online = !u.unreachable && (!checkNet || await account.accounts.reachable().catch(() => false))
-    if (!online || (lastTickAt && at - lastTickAt > NET_SETTLE_MS)) { state.netFailAt = at; await save() }
+    away = !online
+    if (away || (lastTickAt && at - lastTickAt > NET_SETTLE_MS)) { state.netFailAt = at; await save() }
     lastTickAt = at
     const tokenDead = worked && online && at - exp > TOKEN_DEAD_AFTER_MS && scan.some((a) => a.live && a.replyAt > Math.max(exp, (state.netFailAt || -Infinity) + NET_SETTLE_MS))
     const loginExpired = loginDead(u) || tokenDead || authLate.length > 0

@@ -1122,6 +1122,48 @@ test('the ended ones all use the model that is out for one that still runs: they
   assert.deepEqual([r.told, r.whom(), r.stopped()], [[], [], [1, 61]])
 })
 
+test('nobody is left to ask, and the network drops for 3 minutes every 20 minutes or every 2 hours: the user hears of it once, not after every drop', async () => {
+  for (const every of [20, 120]) {
+    const r = await nobodyLeftOnA()
+    for (let min = 40; min < 8 * 60; min += every) { await r.until(min); r.env.up = false; await r.until(min + 3); r.env.up = true }
+    await r.until(8 * 60)
+    assert.deepEqual([r.told, r.stopped()], [[[35, 'j1,j2']], [1]], `every ${every} minutes`)
+  }
+})
+
+test('nobody is left to ask, the network drops, and with it back the account has room for a minute: out again is a new outage, named after 5 min', async () => {
+  const r = await nobodyLeftOnA(), before = r.env.reading
+  await r.until(60)
+  r.env.up = false
+  await r.until(63)
+  Object.assign(r.env, { up: true, reading: { fiveHour: win(5, NOW + 6 * H), weekly: win(20, NOW + 3 * DAY) } })
+  await r.until(64)
+  r.env.reading = before
+  await r.until(8 * 60)
+  assert.deepEqual(r.told, [[35, 'j1,j2'], [70, 'j1,j2']])
+})
+
+test('nobody was left to ask on the pool, and the user moves to an account that can\'t be read: that notice was about the pool, so they are named for the account too', async () => {
+  const r = await nobodyLeft()
+  await r.until(60)
+  assert.deepEqual(r.told, [[35, 'j1,j2']])
+  Object.assign(r.env, { active: 'A', changeAt: r.env.at, reading: { error: 'Token expired' } })
+  await r.until(8 * 60)
+  assert.deepEqual(r.told.slice(1), [[66, 'j1,j2']])
+})
+
+test('nobody was left to ask, and Agentville switches while the network is away: the notice was about the login before, so with the new account out as well "Agents stopped" comes', async () => {
+  const r = await nobodyLeftOnA()
+  await r.until(60)
+  assert.deepEqual([r.told.length, r.stopped()], [1, [1]])
+  Object.assign(r.env, { up: false, reading: { error: 'Login expired', loginExpired: true }, usage: new Map([['A', OUT], ['B', { fiveHour: win(5, NOW + 6 * H), weekly: win(20, NOW + 3 * DAY) }]]) })
+  await r.tick()
+  assert.deepEqual(r.calls, ['B'])
+  Object.assign(r.env, { reading: OUT, usage: new Map([['A', OUT], ['B', OUT]]) })
+  await r.until(3 * 60)
+  assert.deepEqual(r.stopped(), [1, 62])
+})
+
 test('nobody was left to ask, then the account can be read and its week is used up: one that the user opens and that stops there gets "Agents stopped", not 12 hours after the notice before; without one nothing more comes', async () => {
   for (const [name, stop] of [['refused', (at) => ({ refusals: [at], limitStopAt: at, limitText: "You've hit your weekly limit" })], ['cut off', (at) => ({ netStopAt: at })], ['nobody opened', null]]) {
     const r = await nobodyLeftOnA()
