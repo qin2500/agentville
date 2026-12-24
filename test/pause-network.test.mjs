@@ -1,0 +1,143 @@
+// Jobs cut off by the network (it is away, it refuses the connection, the computer slept) stop with an error that is no
+// limit: nothing is out, but they wait until somebody tells them to go on. See pause-world.mjs.
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { REASONS } from '../server/classify.mjs'
+import { STAGGER_MS } from '../server/limit-resume.mjs'
+import { RESUME_TEXT } from '../server/usage-pause.mjs'
+import { acct, createWorld, LOST, NO_CONNECTION, SLEPT, MIN, H } from './pause-world.mjs'
+
+const TODO = 'nobody tells a job that the network cut off to go on'
+const JOBS = ['j1', 'j2', 'j3', 'j4']
+const ROOM = { A: acct({ five: 10, week: 20 }), B: acct({ week: 100 }) } // A has plenty, B is out for days
+/** Four jobs at work, each at its own second of the minute, on an account with room; the pool works too. */
+const scene = (name, { todo, ...options }, body) => test(name, { todo }, async (t) => {
+  t.mock.method(console, 'warn', () => {})
+  const w = createWorld({ agents: JOBS, accounts: ROOM, pool: 'up', stopped: [], burn: 0.02, jitter: (a) => JOBS.indexOf(a.name) * 10_000 + 5000, ...options })
+  try {
+    await w.run(10 * MIN)
+    assert.deepEqual([w.sent, w.switches, working(w)], [[], [], 4], 'before')
+    await body(w)
+  } finally { w.done() }
+})
+const working = (w) => w.agents.filter((a) => a.bucket === 'building' && !a.waiting).length
+const cutOff = (w) => w.agents.filter((a) => a.reason).length
+const told = (w, after = 0) => w.agents.map((a) => w.continues(a.name).filter((m) => m.at >= after).length)
+const until = async (w, max, done, what) => { for (const end = w.t + max; !done(); await w.minute()) assert.ok(w.t < end, `not within ${max / MIN} min: ${what}`) }
+/** The network is away for `ms`, and nobody hears anything while it is. */
+const away = async (w, ms) => {
+  const before = w.sent.length
+  w.offline = true
+  await w.run(ms)
+  assert.equal(w.sent.length, before, 'told while the network is away')
+  w.offline = false
+  return w.t
+}
+/** Every job is at work again within 10 min, each told once since `at`, and not all at once. */
+const back = async (w, at) => {
+  await until(w, 10 * MIN, () => working(w) === 4, 'every job at work again')
+  assert.deepEqual(told(w, at), [1, 1, 1, 1])
+  const times = w.sent.filter((m) => m.at >= at).map((m) => m.at)
+  for (const [i, x] of times.slice(1).entries()) assert.ok(x - times[i] >= STAGGER_MS, `${x - times[i]} ms between two`)
+}
+/** Another hour in which nothing happens. */
+const quiet = async (w) => {
+  const was = [w.sent.length, w.switches.length]
+  await w.run(H)
+  assert.deepEqual([w.sent.length, w.switches.length, w.state()], [...was, 'running'])
+}
+
+for (const [what, text] of [['the API can\'t be reached', LOST], ['the connection is refused', NO_CONNECTION]]) {
+  scene(`${what}: when the network is back each job is told once to go on`, { todo: TODO }, async (w) => {
+    w.cutOffText = text
+    const at = await away(w, 40 * MIN)
+    assert.deepEqual([cutOff(w), w.switches], [4, []])
+    await back(w, at)
+    await quiet(w)
+    assert.deepEqual(w.switches, [])
+  })
+}
+
+scene('the computer slept, and the network comes back some minutes after it: each job is told once, not before', { todo: TODO }, async (w) => {
+  await w.pass(3 * H) // no tick, no request
+  for (const a of w.agents) w.cutOff(a, SLEPT)
+  const at = await away(w, 3 * MIN)
+  assert.ok(w.agents.every((a) => a.reason === REASONS.slept))
+  await back(w, at)
+  await quiet(w)
+  assert.deepEqual(w.switches, [])
+})
+
+scene('the network is away for a night and the login\'s token expires in it: each job is told once, on the same account', { todo: TODO, accounts: { A: acct({ five: 10, week: 20, tokenIn: H }), B: acct({ week: 100 }) } }, async (w) => {
+  const at = await away(w, 11 * H)
+  await back(w, at)
+  await quiet(w)
+  assert.deepEqual([w.switches, w.active], [[], 'A'])
+})
+
+scene('the network goes away three times in two hours: each job is told once each time', { todo: TODO }, async (w) => {
+  for (let i = 0; i < 3; i++) {
+    await back(w, await away(w, 10 * MIN))
+    await w.run(30 * MIN)
+  }
+  assert.deepEqual([told(w), w.switches], [[3, 3, 3, 3], []])
+})
+
+scene('the network is back for a minute only: no job hears anything after that until it is back for good', { todo: TODO }, async (w) => {
+  await away(w, 20 * MIN)
+  await w.minute()
+  await back(w, await away(w, 30 * MIN))
+  assert.ok(w.most() <= 2, `${w.most()} to one job`)
+  await quiet(w)
+  assert.deepEqual(w.switches, [])
+})
+
+scene('one job still can\'t get through while the others can: told at most 3 times in 5 hours, the user hears of it once', { todo: TODO }, async (w) => {
+  w.agents[1].offline = true
+  await w.run(6 * H)
+  assert.ok(w.continues('j2').length, 'told to go on')
+  assert.ok(w.most() <= 3, `${w.most()} in 5 hours`)
+  assert.deepEqual([w.tooMany(), told(w).filter((n, i) => i !== 1), w.switches, w.state()], [[], [0, 0, 0], [], 'running'])
+  assert.deepEqual(w.notices.filter((n) => n.type === 'limit').map((n) => n.id), ['claude-code:j2'])
+})
+
+scene('only the job that was cut off is told: not one that had finished, nor one the user stopped after it was cut off', { todo: TODO }, async (w) => {
+  const [, finished, interrupted, stopped] = w.agents
+  Object.assign(finished, { bucket: 'stalled', reason: REASONS.turn })
+  w.offline = true
+  await w.run(3 * MIN)
+  assert.deepEqual([finished.reason, ...[interrupted, stopped].map((a) => a.reason)], [REASONS.turn, REASONS.offline, REASONS.offline])
+  Object.assign(interrupted, { reason: REASONS.turn, lastActivityAt: w.t }) // Esc: its turn is over
+  Object.assign(stopped, { bucket: 'resting', reason: REASONS.stopped, lastActivityAt: w.t }) // `claude stop`, its process still there
+  const at = await away(w, 30 * MIN)
+  await until(w, 10 * MIN, () => working(w) === 1, 'the job at work again')
+  await quiet(w)
+  assert.deepEqual(told(w, at), [1, 0, 0, 0])
+})
+
+scene('a job that goes on by itself is not told to', { todo: TODO }, async (w) => {
+  const at = await away(w, 30 * MIN)
+  w.request(w.agents[0]) // its own retry
+  await until(w, 10 * MIN, () => working(w) === 4, 'every job at work again')
+  await quiet(w)
+  assert.deepEqual(told(w, at), [0, 1, 1, 1])
+})
+
+scene('Agentville restarts while the network is away: each job is told once when it is back', { todo: TODO }, async (w) => {
+  await away(w, 20 * MIN)
+  w.start()
+  await back(w, await away(w, 20 * MIN))
+  await quiet(w)
+})
+
+scene('on the pool: each job is told once there, and the fleet stays', { todo: TODO, active: 'pool', accounts: { A: acct({ week: 100 }), B: acct({ week: 100 }) } }, async (w) => {
+  const at = await away(w, 40 * MIN)
+  await back(w, at)
+  await quiet(w)
+  assert.deepEqual([w.switches, w.active, w.poolOut()], [[], 'pool', false])
+})
+
+scene('the network is away for hours with every other account out: the fleet never moves to the pool for it', { accounts: { A: acct({ five: 90, fiveIn: 2 * H, week: 20, tokenIn: H }), B: acct({ week: 100 }) } }, async (w) => {
+  for (let i = 0; i < 4; i++) { w.offline = true; await w.run(90 * MIN); w.offline = false; await w.run(3 * MIN) }
+  assert.deepEqual([w.switches, w.active], [[], 'A'])
+})

@@ -5,10 +5,12 @@
 // logins and Anthropic are fake, all on one clock (`Date` too: the audit log and the backups read it).
 import { mock } from 'node:test'
 import fs from 'node:fs'
+import fsp from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { createAccount } from '../server/account.mjs'
 import { createSampler, limitModel, roomNow } from '../server/autoswitch.mjs'
+import { apiErrorReason, cutOffReason } from '../server/claude-code.mjs'
 import { createUsagePause, RESUME_TEXT } from '../server/usage-pause.mjs'
 import { createLimitResume } from '../server/limit-resume.mjs'
 
@@ -16,6 +18,9 @@ export const NOW = 1_800_000_000_000
 export const MIN = 60e3, H = 3600e3, DAY = 24 * H
 export const SESSION = "You've hit your session limit · resets 3pm", WEEKLY = "You've hit your weekly limit · resets Oct 28 at 7am"
 export const OPUS = "You've hit your Opus limit · resets 7pm", SONNET = "You've hit your Sonnet limit · resets 7pm"
+/** What Claude Code writes when a request is cut off: the network is away, it refuses the connection, or the computer slept. */
+export const LOST = "API Error: Can't reach the API server — check your internet or DNS (ENOTFOUND)", NO_CONNECTION = 'API Error: Connection refused'
+export const SLEPT = 'API Error: Your computer went to sleep mid-response. The response above may be incomplete.'
 const MODEL_TEXT = { opus: OPUS, sonnet: SONNET }
 const TOKEN_MS = 8 * H
 const CRED_CACHE_MS = 30e3 // a running Claude Code sends requests on the login it has read for this long
@@ -27,9 +32,9 @@ export const acct = (o = {}) => ({ five: 100, fiveIn: 4 * H, week: 40, weekIn: 4
 /** How the pool says that `model` is out. */
 export const quota = (model) => `Quota exhausted for ${model}`
 /** What the server is never told about a job: only the world knows it. */
-const SECRET = new Set(['model', 'env', 'answering', 'waiting', 'turnEnds', 'held', 'deaf', 'unreachable', 'terminal', 'respawnFails', 'throttled', 'failedAt', 'recordAt', 'refusedOn', 'clearedAt', 'liveBefore'])
+const SECRET = new Set(['model', 'env', 'answering', 'waiting', 'turnEnds', 'held', 'deaf', 'unreachable', 'terminal', 'respawnFails', 'throttled', 'offline', 'failedAt', 'recordAt', 'refusedOn', 'clearedAt', 'liveBefore'])
 /** No stop of any kind. */
-const NO_STOP = { limitStopAt: 0, limitText: '', authStopAt: 0, tempStop: null, poolDownAt: 0, failedAt: 0 }
+const NO_STOP = { limitStopAt: 0, limitText: '', authStopAt: 0, tempStop: null, poolDownAt: 0, failedAt: 0, reason: '' }
 
 /**
  * `accounts`: id -> acct(). A window whose reset has passed reads as Anthropic sends it: 0 %, no reset time, and opens
@@ -68,7 +73,9 @@ export function createWorld({ accounts, active = 'A', pool = 'none', poolBackIn 
     poolBack() { if (w.poolBackAt && w.poolBackAt <= t) { w.poolBackAt = null; w.poolRefuses = ''; if (poolState === 'out') poolState = 'up' } },
     /** The pool can't sign in to its own accounts, which its administrator must fix: requests there fail, those of every job (true) or of the jobs with these names. */
     poolAdmin: false,
-    login: active === 'pool' ? Object.keys(accounts)[0] : active, accounts: {}, offline: false, burn, dataDir,
+    login: active === 'pool' ? Object.keys(accounts)[0] : active, accounts: {}, burn, dataDir,
+    /** The network is away, for one job only with `a.offline`: requests fail with the text `cutOffText`. */
+    offline: false, cutOffText: LOST,
     /** What happened: every message ({ id, text, by, at, ok, stopAt, replyAt, on, tries, early, unknowable, oneTry }), switch, restart and notice ({ type }: 'limit', 'terminal', 'agents'). */
     sent: [], switches: [], restarts: [], notices: [],
     /** When the login moved to or from the pool. */
@@ -142,13 +149,13 @@ export function createWorld({ accounts, active = 'A', pool = 'none', poolBackIn 
   const loginOf = (a) => (a.env === 'pool' ? 'pool' : w.before && t < w.before.at + CRED_CACHE_MS && a.liveSince < w.before.at ? w.before.login : w.login)
   /** As claude-code.mjs shows a job: no stop while a turn runs, also one that is about to be refused; its refusals stand. */
   const shown = (a) => ({ ...Object.fromEntries(Object.entries(a).filter(([k]) => !SECRET.has(k))), refusals: [...a.refusals], ...(a.poolDownAt && { refusedModel: '', refusedReset: null }),
-    ...(a.answering && { bucket: 'building', limitStopAt: 0, limitText: '', authStopAt: 0, tempStop: null, poolDownAt: 0 }) })
+    ...(a.answering && { bucket: 'building', limitStopAt: 0, limitText: '', authStopAt: 0, tempStop: null, poolDownAt: 0, reason: '' }) })
   const scan = async () => w.agents.map(shown)
   /** The scheduler parked it: a limit, a refused login, a throttled request or a pool that is disconnected. */
   const parked = (a) => Boolean(a.limitStopAt || a.authStopAt || a.tempStop || a.poolDownAt)
   /**
-   * What login `on` says to a request by agent `a`: null (it goes through), or the refusal. Not refusals: `error` (an API
-   * error), `retryIn` (throttled for that long), `admin` (the pool's administrator must reconnect it).
+   * What login `on` says to a request by agent `a`: null (it goes through), or the refusal. Not refusals: `error` (the text
+   * of an API error), `retryIn` (throttled for that long), `admin` (the pool's administrator must reconnect it).
    * `a.throttled`: that many of its next requests are throttled, or { times, reset }.
    */
   const refusal = (a, on, used) => {
@@ -159,7 +166,7 @@ export function createWorld({ accounts, active = 'A', pool = 'none', poolBackIn 
       return w.pool === 'up' && w.poolRefuses !== a.model ? null : { text: quota(a.model), model: a.model, reset: w.poolSays === null ? w.poolBackAt : t + w.poolSays }
     }
     const x = w.accounts[on]
-    if (x.shut && blockedNow(x)) return { error: true }
+    if (x.shut && blockedNow(x)) return { error: 'API Error: 403' }
     if (x.dead || (x.revoked && x.tokenAt <= t)) { x.dead = true; return { auth: true } }
     if (x.tokenAt <= t) x.tokenAt = t + TOKEN_MS // Claude Code renews it with the request
     const own = Object.fromEntries(Object.keys(MODEL_TEXT).map((m) => [m, w.modelReset(on, m)])) // before a new week starts
@@ -181,12 +188,14 @@ export function createWorld({ accounts, active = 'A', pool = 'none', poolBackIn 
     if (!auth) Object.assign(a, { refusals: [...a.refusals, t].slice(-KEEP_REFUSALS), refusedModel: model, refusedReset: reset, refusedOn: on })
     return false
   }
+  /** A request that ends in an API error. The server sees the reason that claude-code.mjs makes of the text, not when. */
+  const cutOff = (text) => ({ failedAt: t, reason: cutOffReason(text) || apiErrorReason(text) })
   /** Agent `a`'s request on login `on` ends now, using `used` % of the 5-hour window. -> whether it went through. */
   const finish = (a, on, used) => {
     a.lastActivityAt = t
-    const no = w.offline ? { error: true } : refusal(a, on, used)
+    const no = w.offline || a.offline ? { error: w.cutOffText } : refusal(a, on, used)
     if (no?.error || no?.retryIn || no?.admin) {
-      Object.assign(a, { bucket: 'stalled', turnEnds: t, recordAt: t, ...NO_STOP }, no.error ? { failedAt: t } : no.admin ? { poolDownAt: t } : { tempStop: { at: t, retryAt: t + no.retryIn } })
+      Object.assign(a, { bucket: 'stalled', turnEnds: t, recordAt: t, ...NO_STOP }, no.error ? cutOff(no.error) : no.admin ? { poolDownAt: t } : { tempStop: { at: t, retryAt: t + no.retryIn } })
       return false
     }
     if (no) return refuse(a, on, no)
@@ -194,6 +203,8 @@ export function createWorld({ accounts, active = 'A', pool = 'none', poolBackIn 
     Object.assign(a, { bucket: 'building', ...NO_STOP, replyAt: t, replyModel: a.model, refusals: [], refusedModel: '', refusedReset: null, refusedOn: '', clearedAt: t })
     return true
   }
+  /** The request agent `a` has under way ends now with the API error `text`. */
+  w.cutOff = (a, text = w.cutOffText) => Object.assign(a, { bucket: 'stalled', answering: null, turnEnds: t, recordAt: t, ...NO_STOP, ...cutOff(text) })
   /** One request by agent `a`, answered at once. */
   w.request = (a, used = 0) => finish(a, loginOf(a), used)
   /** When the model limit that `text` names resets on account `id` (its week, when the account has none), 0 for a plain limit. */
@@ -239,16 +250,28 @@ export function createWorld({ accounts, active = 'A', pool = 'none', poolBackIn 
   w.poolStopAt = active === 'pool' && stopped.length ? NOW - 2 * MIN : 0
 
   // ---- the server: one life of it, over the same data folder ----
-  let life = null, cut = null
+  let life = null, cut = null, cutIn = ''
+  const never = new Promise(() => {}), append = fsp.appendFile, logFile = path.join(dataDir, 'account-log.jsonl')
   /** The server stops now: whatever it still had running ends with it and never touches the world again. */
   w.stop = () => { const was = life; life = null; was?.end() }
   w.up = () => life !== null
   /** It stops in the middle of a switch: at the restart after the next `n` (0: the new login is in place, nothing restarted). */
   w.stopAfterRestarts = (n) => { cut = n }
+  /** It stops in the next switch: once Claude's stored login is the new one ('login'), or all is in place but the line in the log ('log'). */
+  w.stopInSwitch = (at) => {
+    cutIn = at
+    if (at === 'log') fsp.appendFile = (file, line, ...rest) => {
+      if (file !== logFile || JSON.parse(line).action !== 'switch') return append(file, line, ...rest)
+      w.stop()
+      return never
+    }
+  }
   w.start = () => {
     w.stop()
     cut = null
-    const me = life = {}, never = new Promise(() => {}) // `never`: what a server that has stopped gets
+    cutIn = ''
+    fsp.appendFile = append
+    const me = life = {} // one that has stopped gets `never`
     me.gone = new Promise((ok) => { me.end = ok })
     const alive = () => life === me
     /** Something the server waits for: it doesn't come back to one that has stopped. */
@@ -264,7 +287,7 @@ export function createWorld({ accounts, active = 'A', pool = 'none', poolBackIn 
       reachable: ask(() => !w.offline),
       // Claude's stored login: blank on the pool, else the account's name.
       readLive: ask(() => (onPool() ? null : w.login)), identify: ask((x) => x), syncSlot: ask(() => false), readOauthAccount: ask(() => null),
-      activate: ask((id) => { w.before = { login: w.login, at: t }; w.login = id; w.accounts[id].tokenAt = Math.max(w.accounts[id].tokenAt, t + TOKEN_MS) }), // renewed before the switch
+      activate: ask((id) => { w.before = { login: w.login, at: t }; w.login = id; w.accounts[id].tokenAt = Math.max(w.accounts[id].tokenAt, t + TOKEN_MS); if (cutIn === 'login') w.stop() }), // renewed before the switch
       checkActive: ask(() => ({ ok: true })),
     }
     /** `claude respawn`: a new process on the settings of this moment. */
@@ -334,7 +357,7 @@ export function createWorld({ accounts, active = 'A', pool = 'none', poolBackIn 
       deliverTo: (id, body) => (body === RESUME_TEXT ? go('resume')(id) : deliver(id, body, 'pause')) })
     w.lr = createLimitResume({ dataDir, agents: agentsNow, blocked, canRequest, now, sleep, readingAt: () => w.sampler.reading()?.at || 0, changedAt: () => account.lastChangeAt(),
       holding: () => w.pause.holding() || account.isBusy(), over: (a, told) => w.sampler.over(a, told), early: (a) => w.sampler.early(a), onLimit: (id, info) => { if (alive()) w.notices.push({ type: 'limit', id, ...info, at: t }) },
-      deliverTo: async (id, body) => !w.pause.holding() && (await agentsNow()).some((a) => a.id === id && (a.limitStopAt || a.tempStop || a.poolDownAt)) && deliver(id, body, 'limit-resume') })
+      deliverTo: async (id, body) => !w.pause.holding() && (await agentsNow()).some((a) => a.id === id && (a.limitStopAt || a.tempStop || a.poolDownAt || a.reason)) && deliver(id, body, 'limit-resume') })
   }
   w.start()
   w.minute = async () => {
@@ -390,6 +413,6 @@ export function createWorld({ accounts, active = 'A', pool = 'none', poolBackIn 
   w.tooEarly = () => w.sent.filter((m) => m.early && !m.unknowable && !m.oneTry && m.by !== 'resume')
   /** The automatic "continue" that broke the message limit (the resume after a pause is never held back by it). */
   w.tooMany = () => w.sent.filter((m) => m.text === RESUME_TEXT && m.by !== 'resume' && m.tries >= 3)
-  w.done = () => { w.stop(); mock.timers.reset(); fs.rmSync(dataDir, { recursive: true, force: true }) }
+  w.done = () => { w.stop(); fsp.appendFile = append; mock.timers.reset(); fs.rmSync(dataDir, { recursive: true, force: true }) }
   return w
 }
