@@ -118,7 +118,9 @@ const app = {
   showInVillage(id) {
     if (app.narrow()) setPanel('collapsed');
     else if (S.panel === 'full') setPanel('docked');
-    app.select(id);
+    app.select(id, { pan: false });
+    // The village gets its new size on the next frame and then shows the whole town again, so go to the agent after that.
+    requestAnimationFrame(() => requestAnimationFrame(() => { if (S.selected === id) village.setSelected(id, { pan: true }); }));
   },
   async patch(id, body) {
     const res = await fetch(`/api/overrides/${encodeURIComponent(id)}`, {
