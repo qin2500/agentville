@@ -4,7 +4,8 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { createLimitResume, stoppedAgents, NET_FRESH_MS, REPEAT_MS, STAGGER_MS, TRIES_MAX, MAX_AGE_MS, SETTLE_MS } from '../server/limit-resume.mjs'
+import { createLimitResume, stoppedAgents, FAR_FRESH_MS, NET_FRESH_MS, REPEAT_MS, STAGGER_MS, TRIES_MAX, MAX_AGE_MS, SETTLE_MS } from '../server/limit-resume.mjs'
+import { PROBE_HOLD_MS } from '../server/autoswitch.mjs'
 import { RESUME_TEXT } from '../server/usage-pause.mjs'
 
 const MIN = 60e3
@@ -228,6 +229,87 @@ test('auto-switch off: a job the network cut off is not told, and nobody asks fo
   assert.deepEqual([await w.tick(), w.checks], [[], 0], 'nor when it is not known')
   on = true
   assert.deepEqual([await w.tick(), await w.tick()], [[], ['0']], 'on again: twice in a row')
+})
+
+/** The same on the pool, where the API host that is asked says nothing. Job 0 was cut off first, each other one a second later. `at`: minutes since then. */
+const onPool = (n, extra = {}) => {
+  const w = cutOff(n, { pool: async () => true, ...extra }), from = w.t - MIN
+  for (const [i, a] of w.agents.entries()) a.netStopAt = from + i * 1000
+  /** A tick every minute until `at`; each one told is cut off again a moment later, or `answers`. -> [[minute, id]]. */
+  w.until = async (at, { answers = () => false } = {}) => {
+    const told = []
+    while (w.t + MIN <= from + at * MIN) for (const id of await w.tick()) { told.push([Math.round((w.t - from) / MIN), id]); w.agents[id][answers(id) ? 'replyAt' : 'netStopAt'] = w.t + 10 }
+    return told
+  }
+  return w
+}
+const HOLD = PROBE_HOLD_MS / MIN
+
+test('on the pool with the API host away: one job is asked 2 hours after the cut-off, the next one 2 hours after that; the reply of one brings the others back', async () => {
+  const w = onPool(3)
+  assert.deepEqual(await w.until(HOLD), [], 'not before')
+  assert.deepEqual(await w.until(3 * HOLD + 10), [[HOLD + 1, '0'], [2 * HOLD + 2, '1'], [3 * HOLD + 3, '2']], 'in turn')
+  assert.deepEqual(await w.until(4 * HOLD + 10, { answers: () => true }), [[4 * HOLD + 4, '0'], [4 * HOLD + 6, '1'], [4 * HOLD + 6, '2']], 'after two ticks')
+  assert.deepEqual(await w.until(9 * HOLD), [], 'nobody is stopped any more')
+})
+
+test('on the pool one short reply is enough for the others, but not an old one', async () => {
+  for (const [ago, told] of [[FAR_FRESH_MS - 3 * MIN, ['1', '2']], [FAR_FRESH_MS, []]]) {
+    const w = onPool(3)
+    Object.assign(w.agents[0], { netStopAt: 0, replyAt: w.t + MIN - ago }) // it was done after that
+    for (const i of [1, 2]) Object.assign(w.agents[i], { netStopAt: w.agents[0].replyAt - 1000, replyAt: 0 })
+    assert.deepEqual([await w.tick(), await w.tick()], [[], told])
+  }
+})
+
+test('nobody is asked on an account, with auto-switch off, or when it is not known where the requests go', async () => {
+  for (const extra of [{ pool: async () => false }, { auto: async () => false }, { pool: async () => { throw new Error('boom') } }]) {
+    assert.deepEqual(await onPool(2, extra).until(4 * HOLD), [])
+  }
+})
+
+test('a restart of the server neither starts the 2 hours again nor asks at once', async () => {
+  const w = onPool(3)
+  let lr
+  const restart = () => { lr = w.make({ online: async () => false, pool: async () => true }) }
+  w.tick = async () => { w.t += MIN; w.readAt = w.t; const n = w.sent.length; await lr.tick(); return w.sent.slice(n).map((m) => m.id.slice(12)) }
+  restart()
+  assert.deepEqual(await w.until(HOLD - 1), [])
+  restart()
+  assert.deepEqual(await w.until(HOLD + 1), [[HOLD + 1, '0']])
+  restart()
+  assert.deepEqual(await w.until(2 * HOLD + 1), [])
+  restart()
+  assert.deepEqual(await w.until(3 * HOLD), [[2 * HOLD + 2, '1']])
+})
+
+test('a job that got a "continue" on another path is not asked again, and nobody else is for 2 hours', async () => {
+  let lr
+  const w = onPool(3)
+  w.tick = async () => { w.t += MIN; w.readAt = w.t; const n = w.sent.length; await lr.tick(); return w.sent.slice(n).map((m) => m.id.slice(12)) }
+  lr = w.make({ online: async () => false, pool: async () => true })
+  await w.until(HOLD - 10)
+  await lr.noting('claude-code:0', async () => true) // it never reacts
+  assert.deepEqual(await w.until(3 * HOLD), [[2 * HOLD - 10, '1'], [3 * HOLD - 9, '2']])
+})
+
+test('asked is the job stopped longest that may be told: not one a person stopped or told something, nor one that had its three tries', async () => {
+  const pick = async (change) => { const w = onPool(2); await change(w); return (await w.until(HOLD + 1)).map(([, id]) => id) }
+  assert.deepEqual(await pick((w) => { w.agents[1].netStopAt -= 5000 }), ['1'], 'not the first of the list')
+  for (const change of [
+    (w) => { w.agents[0].bucket = 'resting' }, // `claude stop`
+    (w) => { w.agents[0].netStopAt = 0 }, // Esc, or a new prompt: the cut-off isn't the last word there any more
+    (w) => { w.agents[0].live = false },
+    (w) => { w.owners['claude-code:0'] = 'handoff' },
+    (w) => { fs.writeFileSync(path.join(w.dataDir, 'limit-resume.json'), JSON.stringify({ asked: { 'claude-code:0': Array(TRIES_MAX).fill(w.t + 60 * MIN) } })); const lr = w.make({ online: async () => false, pool: async () => true }); w.tick = async () => { w.t += MIN; w.readAt = w.t; const n = w.sent.length; await lr.tick(); return w.sent.slice(n).map((m) => m.id.slice(12)) } },
+  ]) assert.deepEqual(await pick(change), ['1'], String(change))
+})
+
+test('asking one holds nobody back who stopped for another reason', async () => {
+  const w = onPool(2)
+  await w.until(HOLD)
+  w.agents.push(job('claude-code:2', { tempStop: { at: w.t, retryAt: w.t + 30_000 } }), job('claude-code:3', { limitStopAt: w.t }))
+  assert.deepEqual((await w.tick()).sort(), ['0', '2', '3'])
 })
 
 test('a network that comes and goes: with a reply each time the job is told again at once, but three times in an hour at most, then every REPEAT_MS', async () => {

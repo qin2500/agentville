@@ -11,7 +11,7 @@ import net from 'node:net'
 import path from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { createServer } from '../server/serve.mjs'
-import { POOL_DOWN_NOTICE, POOL_DOUBT_MS, PROBE_EVERY_MS, PROBE_GAP_MS } from '../server/autoswitch.mjs'
+import { CUT_NOTICE, POOL_DOWN_NOTICE, POOL_DOUBT_MS, PROBE_EVERY_MS, PROBE_GAP_MS, PROBE_HOLD_MS } from '../server/autoswitch.mjs'
 import { REPEAT_MS, TRIES_MAX } from '../server/limit-resume.mjs'
 import { PAUSE_TEXT, RESUME_TEXT } from '../server/usage-pause.mjs'
 import { makeAccountHome, TOKEN } from './fixtures/account-home.mjs'
@@ -345,6 +345,25 @@ test('jobs the network cut off are told to continue once the API host answers ag
   assert.deepEqual(w.got[J1], [], 'it must last a minute')
   for (let i = 0; i < 3; i++) { await w.tick(); w.pass(MIN) }
   assert.deepEqual([w.got, w.probes()], [{ [J1]: [RESUME_TEXT], [J2]: [RESUME_TEXT], [J3]: [] }, []])
+})
+
+test('on the pool with only the API host away: a notice after an hour, one job asked after two, and its answer starts the others and takes the notice back', async (t) => {
+  const w = await world(t)
+  process.env.AGENTVILLE_ANTHROPIC_API = 'http://127.0.0.1:1' // nothing answers there
+  w.pass(MIN)
+  for (const short of [J2, J1, J3]) { w.fails(short, 'API Error: Connection lost mid-response. The response above may be incomplete.'); w.pass(1000) }
+  const from = w.now
+  const until = async (ms) => { while (w.now < from + ms) { await w.tick(); w.pass(MIN - 3000) } }
+  await until(H - 2 * MIN)
+  assert.deepEqual(await w.notices(), [])
+  await until(PROBE_HOLD_MS - 2 * MIN)
+  const all = (await w.notices()).map(([, title]) => title)
+  assert.deepEqual([[...new Set(all)], w.got], [[CUT_NOTICE.title], { [J1]: [], [J2]: [], [J3]: [] }])
+  await until(PROBE_HOLD_MS + 10 * MIN)
+  assert.deepEqual(w.got, { [J1]: [], [J2]: [RESUME_TEXT], [J3]: [] }, 'the one cut off first')
+  w.reply(J2)
+  for (let i = 0; i < 3; i++) { await w.tick(); w.pass(MIN) }
+  assert.deepEqual([w.got, w.probes(), await w.notices()], [{ [J1]: [RESUME_TEXT], [J2]: [RESUME_TEXT], [J3]: [RESUME_TEXT] }, [], []])
 })
 
 test('the pool cannot sign in to its own accounts: one notice, and nobody is told to wait; after 45 min one job is asked, and its answer starts the others', async (t) => {

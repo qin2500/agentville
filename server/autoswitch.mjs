@@ -395,6 +395,8 @@ export const deadLoginNotice = (label) => ({ title: 'Login expired', message: `$
 /** Nowhere to go (every account out or signed out, the pool unusable): the loud notice, repeated while it lasts. */
 export const STUCK_NOTICE = { title: 'Agents stopped', message: 'Every account is out or signed out and auto-switch has nowhere to move the agents. Sign in again or add an account (Accounts).' }
 export const STUCK_NOTICE_EVERY_MS = 3600e3 // the stuck notice again at most this often while it lasts (never silent all night)
+/** The network cut them off and nobody has had a reply since: as often as the stuck notice, the first one that long after it. */
+export const CUT_NOTICE = { title: 'Agents stopped', message: 'The network cut the agents off, and none of them has had an answer since. They go on by themselves once it works again. Check the internet connection and the VPN.' }
 /** The pool answers that its own accounts are signed out (claude-code.mjs `poolDownAt`). */
 export const POOL_DOWN_NOTICE = { title: 'Pool needs its administrator', message: 'The pool can\'t sign in to its own accounts, so agents on it stop. Waiting does not help: a pool administrator has to reconnect it.' }
 export const DEAD_SWEEP_MS = 3600e3 // how often the dead-login check reads every saved account (cached readings in between; the first an hour after start)
@@ -716,9 +718,10 @@ export function blockedUntil({ active, activeUsage, saved, usage, now, onWork = 
  * `holding()`: true while the fleet is paused for usage (usage-pause.mjs): no "continue" nudge and no stale-login respawn then.
  * `probe(id)`: send that one agent "continue", also while the fleet is paused; resolves true when it was delivered;
  * `notice(ids, { title, message })`: raise the agent notice (notify.mjs) on those agents (a dead login, nowhere to go);
- * `unnotice(ids, message)`: clear it from those that still show that message (the account was signed in again).
+ * `unnotice(ids, message)`: clear it from those that still show that message (the account was signed in again);
+ * `waits(agents)`: those of them that stopped and nobody has told to go on since, `[{ stopAt }]` (limit-resume.mjs stoppedAgents).
  */
-export function createSampler({ dataDir, provider = 'claude', file: fileName = 'autoswitch.json', tuning = {}, account, agents, network, nudge = null, probe = null, notice = null, unnotice = null, freeReset = null, holding = () => false, now = Date.now, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) }) {
+export function createSampler({ dataDir, provider = 'claude', file: fileName = 'autoswitch.json', tuning = {}, account, agents, network, nudge = null, probe = null, notice = null, unnotice = null, waits = () => [], freeReset = null, holding = () => false, now = Date.now, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) }) {
   const file = path.join(dataDir, fileName)
   const T = { SWITCH_AT, ...tuning }
   const decideT = (o) => decide({ ...o, tuning })
@@ -986,7 +989,8 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
    * once per expiry (persisted in `state.deadLogins`, cleared with its notice once the account reads well again, i.e.
    * after a sign-in); and, while auto-switch has nowhere to move the agents (`state.stuck`, `state.halted`), the loud
    * STUCK_NOTICE, again every STUCK_NOTICE_EVERY_MS until it lifts. Not over POOL_DOWN_NOTICE (an agent shows its last notice only), which
-   * says who can help.
+   * says who can help. When it has somewhere, CUT_NOTICE as often while the network keeps them all from a reply (`state.cutNotice`),
+   * taken back with the first one.
    */
   async function afterTick(d) {
     await load()
@@ -1032,6 +1036,21 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
       await fsp.appendFile(path.join(dataDir, 'account-log.jsonl'), JSON.stringify(line) + '\n', { mode: 0o600 }).catch(() => {})
       changed = true
     } else if (!stuck && state.stuckNoticeAt) { delete state.stuckNoticeAt; changed = true }
+    const up = (await scanned()).filter((a) => a.live), reply = Math.max(0, ...up.map((a) => a.replyAt || 0)), last = state.cutNotice
+    if (last && reply > last.at) {
+      if (unnotice) await Promise.resolve(unnotice(last.ids, CUT_NOTICE.message)).catch(() => {})
+      delete state.cutNotice
+      changed = true
+    }
+    const cut = state.enabled && !stuck ? waits(up.filter((a) => a.netStopAt > reply)).map((a) => a.stopAt) : []
+    if (cut.length && at - (state.cutNotice?.at ?? Math.min(...cut)) >= STUCK_NOTICE_EVERY_MS) {
+      const ids = await raiseNotice(CUT_NOTICE, [], up)
+      if (ids.length) { // only one that reached somebody counts
+        console.warn(`auto-switch: the network cut off ${cut.length} agent(s) at ${new Date(Math.min(...cut)).toISOString()} or later, and nobody has had a reply since`)
+        state.cutNotice = { at, ids }
+        changed = true
+      }
+    }
     if (changed) await save()
   }
   // Outcomes that say nothing new about whether there is somewhere to go: keep a recorded block as it is.

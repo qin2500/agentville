@@ -58,7 +58,7 @@ import { createSampler, roomNow } from './autoswitch.mjs'
 import { onLoginFrom } from './login-evidence.mjs'
 import { createSubLimitNudger } from './sub-limit.mjs'
 import { createUsagePause, RESUME_TEXT } from './usage-pause.mjs'
-import { createLimitResume } from './limit-resume.mjs'
+import { createLimitResume, stoppedAgents } from './limit-resume.mjs'
 import { loadActedStops } from './acted-stops.mjs'
 import { loadPoolPressure } from './pool-pressure.mjs'
 import { createSwitchCompact } from './switch-compact.mjs'
@@ -547,7 +547,8 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
       for (const id of ids) if (Object.hasOwn(all, id) && all[id]?.message === message && await notifications.clear(id)) n++
       if (n) cached = null
       return n
-    } })
+    },
+    waits: (agents) => stoppedAgents(agents, { told: limitResume.info().told }) })
   // ---- providers (docs/providers-design.md §2, §3, §5) ----
   const providerSettings = createProviderSettings({ dataDir }) // get() is synchronous
   const launches = createLaunches({ dataDir })
@@ -738,7 +739,7 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
     blocked: async () => (await sampler.info()).blocked,
     // Not in the middle of a switch either: its restarts would cut the answer short.
     holding: () => usagePause.holding() || Boolean(sendingBlocked()) || dryRun() || account.isBusy(),
-    over: (a, told) => sampler.over(a, told), early: (a) => sampler.early(a), online: () => account.accounts.reachable(), auto: async () => (await sampler.info()).enabled,
+    over: (a, told) => sampler.over(a, told), early: (a) => sampler.early(a), online: () => account.accounts.reachable(), pool: async () => (await account.profile()) === 'pool', auto: async () => (await sampler.info()).enabled,
     onLimit: (id, { tries, retryAt }) => raiseNotice([id], { title: 'No answer', message: `Told to continue ${tries} times without an answer. It is not asked again before ${new Date(retryAt).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })}; a message from you starts it sooner.` }),
     // A handoff in flight, done, or undone after the stop owns the agent: only the hand-back resumes it.
     owner: (id, since) => (handoffs?.inFlight(id) ? 'pending' : handoffs?.resumeOwner ? handoffs.resumeOwner(id, since) : 'pause'),
