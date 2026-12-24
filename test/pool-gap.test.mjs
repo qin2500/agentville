@@ -282,6 +282,25 @@ function onThePool(agents, extra = {}) {
   return { ...r, probed, notices }
 }
 
+test('off a pool that is out to one of several accounts that can only just run: the usual order', () => {
+  const off = (entries, extra = {}) => decide(onPool(entries, { saved: entries.map(([id]) => id), lowPriority: new Set(['L']), poolOut: true, ...extra }))
+  const left = (room, signInBy) => ({ ...u(w(5, 3 * H), w(100 - room, 5 * DAY)), ...(signInBy && { signInBy }) }), soon = NOW + 2 * H
+  for (const [name, entries, extra, to] of [
+    ['the most room', [['A', left(6)], ['B', left(5)]], {}, 'A'],
+    ['quarantine first off the work Wi-Fi', [['A', left(6)], ['B', left(5)]], { quarantine: new Set(['B']) }, 'B'],
+    ['quarantine never on it', [['A', left(5)], ['B', left(6)]], { quarantine: new Set(['B']), onWork: true }, 'A'],
+    ['low priority counts for less, with more room too', [['A', left(5)], ['L', left(18)]], {}, 'A'],
+    ['low priority before a pool that is out', [['L', left(18)]], {}, 'L'],
+    ['a tie: the sign-in that lasts', [['A', left(5, soon)], ['B', left(5)]], {}, 'B'],
+    ['more room comes before the date', [['A', left(6, soon)], ['B', left(5)]], {}, 'A'],
+    ['quarantine comes before the date', [['A', left(5, soon)], ['B', left(5)]], { quarantine: new Set(['A']) }, 'A'],
+  ]) {
+    const d = off(entries, extra)
+    assert.deepEqual([d.action, d.to, d.why, d.fallback], ['switch', to, 'off_pool', true], name)
+    assert.equal(off(entries, { ...extra, poolOut: false }).action, 'none', `${name}: a pool that works is not left for so little`)
+  }
+})
+
 test('the pool: every job on it refused, at once; one of several, only after POOL_DOUBT_MS without a reply', async () => {
   const all = onThePool([refused('j1', NOW - MIN), refused('j2', NOW - MIN)])
   const one = onThePool([refused('j1', NOW - MIN), job('j2', { replyAt: NOW - 2 * MIN })])

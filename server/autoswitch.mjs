@@ -538,8 +538,9 @@ export function decide({ enabled, active, saved, activeUsage, usage, limitHit, l
     const cand = hold(saved.filter((id) => !company.has(id) && (poolOut ? ok : okPool)(usage.get(id)) && !(onWork && quarantine.has(id))), (id) => usage.get(id))
     const best = cand.kept.sort(order)[0]
     if (best) return { action: 'switch', to: best, why: 'off_pool', note: lowNote(best, usage.get(best), cand.alone) || OFF_POOL_NOTE }
-    const last = poolOut && saved.filter(personalRoom).sort(fbOrder)[0]
-    if (last) return { action: 'switch', to: last, why: 'off_pool', fallback: true, note: OFF_POOL_NOTE }
+    const fb = hold(poolOut ? saved.filter(personalRoom) : [], (id) => usage.get(id), fbOrder)
+    const last = fb.kept.sort(fbOrder)[0]
+    if (last) return { action: 'switch', to: last, why: 'off_pool', fallback: true, note: lowNote(last, usage.get(last), fb.alone) || OFF_POOL_NOTE }
     const co = saved.filter((id) => company.has(id) && !(onWork && quarantine.has(id)) && (poolOut ? coUsable : coPoolUsable)(id)).sort(fbOrder)[0]
     if (co) return { action: 'switch', to: co, why: 'off_pool', lastResort: true, note: LAST_RESORT_NOTE }
     return { action: 'none', why: 'on the pool: no account has room yet' }
