@@ -178,6 +178,7 @@ import { REST_MS, stopReset } from './classify.mjs'
 import { ANSWER_MS, isStopped, problem } from './usage-pause.mjs'
 import { burnGrant, burnNotice, burnOver, onWebsite, ordinary, outcomeOf, planBurn, spent, triedNow } from './reset-burn.mjs'
 import { project, projectWeekly, weeklyPerFive, binding, RATIO_PRIOR } from './projection.mjs'
+import { atLeast, noteLevel, ownRefusal, readAt, sameLevel } from './account-levels.mjs'
 
 export const OUT_AT = 99 // % used: the account is really out (the only thing that moves us off a manual pick)
 export const SWITCH_AT = 95 // % used, either window: switch before the wall
@@ -193,6 +194,7 @@ export const SOON_WEEK_MS = 36 * 3600e3 // "soonest weekly reset first" only wit
 export const ENDING_SOON_MS = 12 * 3600e3 // a sign-in that can end this soon (`signInBy`, login-ends.mjs): a like account that lasts is taken instead
 export const BACKOFF_MS = [2, 4, 8, 15].map((m) => m * 60e3) // after the 1st, 2nd, 3rd, 4th+ failed attempt
 export const COOLDOWN_MS = 15 * 60e3
+export const WALL_MS = 2 * 60e3 // the 5-hour window is projected to fill within this: the cooldown doesn't hold the switch back
 export const KEEP_SAMPLES_MS = 6 * 3600e3
 // Rebalance: move to an account whose weekly allowance expires sooner, before the active one runs out.
 export const REBALANCE_LEAD_MS = 6 * 3600e3 // its week must reset at least this much sooner
@@ -536,8 +538,9 @@ export function extrapolate(u, { ageMs = 0, perHour = 0, ratio = 0 } = {}) {
  * reason) and, when no personal account has room, `park: true`. `loginExpired`: the active account's login is dead
  * (the caller weighs the evidence, see the top of this file): really out, why 'login_expired'. `lacks` on a reading: a model
  * the agents use is known to be out there. `poolOut`: on the pool, and it is out too: any account that can run beats it.
+ * `ratio`: the measured weekly % one 5-hour % costs (0: not known, RATIO_PRIOR), for how long an account in the last resort lasts.
  */
-export function decide({ enabled, active, saved, activeUsage, usage, limitHit, loginExpired = false, busy, lastAutoAt, lastRebalanceAt = 0, poolAvailable, now, onWork = false, quarantine = new Set(), prefer = false, rebalance = false, projectedMs = null, manual = false, retryAt = 0, lowPriority = new Set(), reserves = new Map(), company = new Set(), activeCompany = null, extraRose = false, leave = '', poolOut = false, tuning = {} }) {
+export function decide({ enabled, active, saved, activeUsage, usage, limitHit, loginExpired = false, busy, lastAutoAt, lastRebalanceAt = 0, poolAvailable, now, onWork = false, quarantine = new Set(), prefer = false, rebalance = false, projectedMs = null, manual = false, retryAt = 0, lowPriority = new Set(), reserves = new Map(), company = new Set(), activeCompany = null, extraRose = false, leave = '', poolOut = false, ratio = 0, tuning = {} }) {
   const T = { SWITCH_AT, OUT_AT, SOON_WEEK_MS, WAIT_RESET_MS, TARGET_MIN_ROOM, POOL_LEAVE_MIN_ROOM, ...tuning } // a provider's overrides; Claude passes none
   usage = reserved(usage, lowPriority, company, reserves)
   activeUsage = reserveFor(activeUsage, active, lowPriority, company, reserves, activeCompany ?? company.has(active))
@@ -568,16 +571,20 @@ export function decide({ enabled, active, saved, activeUsage, usage, limitHit, l
   const week_ = (a, b) => { const d = at(a, 'weekly') - at(b, 'weekly'); return Math.abs(d) < 3600e3 ? 0 : d } // within the hour: a tie
   const order = (a, b) => rank(a) - rank(b) || (soon(a) ? 0 : 1) - (soon(b) ? 0 : 1)
     || (soon(a) ? week_(a, b) : usage.get(a).weekly.used - usage.get(b).weekly.used) || at(a, 'fiveHour') - at(b, 'fiveHour')
-  const room = (id) => 100 - usage.get(id).weekly.used
+  /**
+   * How long an account in the last resort lasts, in % of a 5-hour window: what is left of that window, or of the week down to
+   * FALLBACK_MIN_ROOM if that ends sooner. A company seat, which always has room in both, goes by its week alone.
+   */
+  const lasts = (id) => { const { fiveHour: f, weekly: w } = usage.get(id); return company.has(id) ? 100 - w.used : Math.min(f.none ? Infinity : 100 - f.used, (100 - w.used - FALLBACK_MIN_ROOM) / (ratio || RATIO_PRIOR)) }
   const endsSoon = (u) => u?.signInBy != null && u.signInBy - now <= ENDING_SOON_MS
   const ends = (id) => (endsSoon(usage.get(id)) ? 1 : 0), lacks = (id) => usage.get(id).lacks === true
-  const fbOrder = (a, b) => rank(a) - rank(b) || (company.has(a) ? ends(a) - ends(b) : 0) || room(b) - room(a) || at(a, 'weekly') - at(b, 'weekly') // between company seats one that lasts comes first
+  const fbOrder = (a, b) => rank(a) - rank(b) || (company.has(a) ? ends(a) - ends(b) : 0) || lasts(b) - lasts(a) || at(a, 'weekly') - at(b, 'weekly') // between company seats one that lasts comes first
   const samePriority = (a, b) => lowPriority.has(a) === lowPriority.has(b)
-  /** When the best of `ids` (by `by`) is `worse`: only the ones that aren't and that the user's settings treat alike, if any. In the last resort (fbOrder) those with as much room. */
+  /** When the best of `ids` (by `by`) is `worse`: only the ones that aren't and that the user's settings treat alike, if any. In the last resort (fbOrder) those that last as long. */
   const unless = (worse, ids, by) => {
     const best = [...ids].sort(by)[0]
     if (!best || !worse(best)) return ids
-    const some = ids.filter((id) => !worse(id) && samePriority(id, best) && rank(id) === rank(best) && (by !== fbOrder || room(id) === room(best)))
+    const some = ids.filter((id) => !worse(id) && samePriority(id, best) && rank(id) === rank(best) && (by !== fbOrder || lasts(id) === lasts(best)))
     return some.length ? some : ids
   }
   /** Rather one whose sign-in lasts, then one that has every model the agents use. */
@@ -642,8 +649,10 @@ export function decide({ enabled, active, saved, activeUsage, usage, limitHit, l
   const leaveCompany = onCompany && !banned && saved.some((id) => personalRoom(id) && ok(usage.get(id)))
   // The cooldown stops back-and-forth on soft reasons. Really out, staying only stalls the fleet: it
   // doesn't hold (2026-11-15 00:26: every lead sat on the weekly limit 2 min until the cooldown ended).
-  if (!banned && !hard && !leaveCompany && lastAutoAt && now - lastAutoAt < COOLDOWN_MS) return { action: 'none', why: 'cooldown' }
+  // Nor at the wall: agents that use up a window in minutes would be cut off before it ends.
   const five = activeUsage?.fiveHour?.used, week = activeUsage?.weekly?.used
+  const wall = !manual && (five >= T.SWITCH_AT || (projectedMs != null && projectedMs <= WALL_MS))
+  if (!banned && !hard && !leaveCompany && !wall && lastAutoAt && now - lastAutoAt < COOLDOWN_MS) return { action: 'none', why: 'cooldown' }
   const soft = manual ? '' : five >= T.SWITCH_AT ? 'five_hour' : week >= T.SWITCH_AT ? 'weekly' : projectedMs != null && projectedMs <= PROJECT_WITHIN_MS ? 'projected' : ''
   const out = hard || soft
   const why = banned ? 'quarantine' : out || (leaveCompany ? 'rebalance' : '') || (prefer && !onWork && !quarantine.has(active) ? 'prefer' : '') || (rebalance && !manual ? 'rebalance' : '')
@@ -703,6 +712,14 @@ export function decide({ enabled, active, saved, activeUsage, usage, limitHit, l
     // Only then a company account, and only a usable one (fresh reading, extra usage off, margin): never into extra usage.
     const co = saved.filter((id) => id !== active && !quarantine.has(id) && company.has(id) && coUsable(id)).sort(fbOrder)[0]
     if (co) return { action: 'switch', to: co, why, lastResort: true, note: LAST_RESORT_NOTE }
+  }
+  // The 5-hour window is about to fill and nothing has TARGET_MIN_ROOM in both windows: before the agents are cut off, to an
+  // account that lasts as long as such a one would, though little is left of its week. Not for a week that is nearly used up
+  // (that is spent to its end first), and not to a low-priority account.
+  if (!hard && !banned && (soft === 'five_hour' || soft === 'projected')) {
+    const fb = hold(saved.filter((id) => personalRoom(id) && !lowPriority.has(id) && lasts(id) >= T.TARGET_MIN_ROOM), (id) => usage.get(id), fbOrder)
+    const next = fb.kept.sort(fbOrder)[0]
+    if (next) return go(next, { fallback: true }, fb.alone)
   }
   // Really out and nothing with TARGET_MIN_ROOM: the best account that can still run, not a stalled fleet.
   if (hard && !banned) {
@@ -820,11 +837,12 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
 
   /**
    * Read every saved account's usage into a Map; fresh()'s reset-to-zero is never applied to a company seat (B2).
-   * A company seat held out after a limit hit or extra usage carries `companyHold` (companyBlock refuses it).
+   * A company seat held out after a limit hit or extra usage carries `companyHold` (companyBlock refuses it). A reading from before
+   * the fleet left that account counts as at least the level it was left at (`levels`, account-levels.mjs).
    */
-  const usageMap = (rows, company, at) => {
+  const usageMap = (rows, company, at, levels = state?.levels) => {
     const hold = state?.companyHold || {}
-    return new Map((rows || []).map((x) => [x.id, badTarget(x.id, at) || (!company.has(x.id) ? fresh(x, at) : hold[x.id] > at ? { ...x, companyHold: hold[x.id] } : x)]))
+    return new Map((rows || []).map((x) => [x.id, badTarget(x.id, at) || (!company.has(x.id) ? atLeast(fresh(x, at), levels?.[x.id], at) : hold[x.id] > at ? { ...x, companyHold: hold[x.id] } : x)]))
   }
   /** Is `model` known to be out on account `id` (`state.modelOut`), which reads `x`? Used less before the week's own end: a free reset. */
   const modelOutOn = (id, x, model, at) => { const e = state.modelOut?.[id]?.[model]; return Boolean(e?.until > at && !(e.ends > at && e.week - x?.weekly?.used >= RESET_DROP)) }
@@ -997,13 +1015,14 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
   }
 
   /**
-   * The latest real change of Claude's account from the audit log: `{ at, auto, viaPool, late, moves }`, or null (none, or
-   * unreadable). `moves`: every change to or from the pool, oldest first (login-evidence.mjs onLoginFrom).
+   * The latest real change of Claude's account from the audit log: `{ at, auto, viaPool, late, before, moves }`, or null (none, or
+   * unreadable). `before`: the account it was on until then (null: not known); `moves`: every change to or from the pool, oldest
+   * first (login-evidence.mjs onLoginFrom).
    */
   async function lastChange() {
     const log = await fsp.readFile(path.join(dataDir, 'account-log.jsonl'), 'utf8').catch(() => '')
     const moves = []
-    let last = null, onPool = null
+    let last = null, onPool = null, on = null
     for (const line of log.split('\n')) {
       if (!line.includes('"switch"') && !line.includes('"undo"')) continue
       let e
@@ -1012,7 +1031,8 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
       const pool = (e.action === 'undo' ? e.profile : e.to) === 'pool', late = e.action === 'switch' && !e.restart // an Undo restarts nothing
       if (e.from === 'pool' || (onPool === null ? pool : pool !== onPool)) moves.push({ at: e.at, late })
       onPool = pool
-      last = { at: e.at, auto: e.action === 'switch' && e.auto === true, viaPool: moves.at(-1)?.at === e.at, late }
+      last = { at: e.at, auto: e.action === 'switch' && e.auto === true, viaPool: moves.at(-1)?.at === e.at, late, before: e.why?.active?.id || on }
+      on = pool ? 'pool' : (e.action === 'switch' && e.account) || null // an Undo doesn't name it
     }
     return last && { ...last, moves }
   }
@@ -1028,6 +1048,25 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     // Project from the reading itself when it is the newest thing we know (series ends at or before it).
     const p = project(series, at)
     return { fiveEtaMs: p.state === 'runsOut' ? Math.max(0, p.at - at) : p.state === 'out' ? 0 : null, perHour: p.perHour ?? p.perHourAvg ?? 0, ratio: weeklyPerFive(list).ratio }
+  }
+
+  /** Weekly % one 5-hour % costs, as measured on account `key`, else on the one sampled last; 0: on none yet. */
+  const costOf = (key) => [samples.get(key) || [], ...[...samples.values()].sort((a, b) => (b.at(-1)?.at || 0) - (a.at(-1)?.at || 0))]
+    .map(weeklyPerFive).find((r) => r.from === 'samples')?.ratio || 0
+
+  /** Note where the fleet is (an account id or 'pool'), since when, and where it was before that, as far as a tick saw it. -> true when that is new. */
+  function noteStay(id, since) {
+    if (!id || (state.stay?.id === id && state.stay.since === since)) return false
+    state.stay = { id, since, from: state.stay?.id ?? null }
+    return true
+  }
+  /** What is known of the accounts that may have been active before this one: by the ticks, and by the log (two changes can come between two ticks). */
+  function accountsBefore(change) {
+    const cached = typeof account.accounts.cachedUsage === 'function' ? account.accounts.cachedUsage() : new Map()
+    return [...new Set([state.stay?.from, change?.before])].filter(Boolean).map((id) => {
+      const l = state.levels?.[id], x = cached.get(id)
+      return x && !x.error && !(readAt(x) <= l?.at) ? x : l
+    })
   }
 
   /** Keychain room left (chars) from accounts.headroom(), cached by the sampler; null when unknown or unsupported. */
@@ -1230,6 +1269,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     const change = await lastChange()
     const login = loginOf(since, change)
     const manual = !change?.auto // an account picked by hand (or never switched here) stays until it is really out
+    if (noteStay(u.id, since)) await save()
     if (state.tooBig && (since > (state.tooBig.at || 0) || (await headroomLeft()) > 0)) { delete state.tooBig; await save() } // a manual switch or room again: try again
     if (state.waitUntil && since >= (state.waitSetAt || 0)) { delete state.waitUntil; delete state.waitSetAt } // the account changed: the wait is moot
     const scan = await agents()
@@ -1238,7 +1278,11 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     const stops = up.filter((a) => (a.limitStopAt || 0) > since)
     // Those that wait and have no process any more count too: what refused them stands until its reset, whoever runs. But only a refusal
     // of the whole account: one model's limit on such a job moves and pauses nobody, as nobody runs who needs that model. Nor what the pool refused.
-    const refused = [...up, ...lostOf(scan).filter((a) => !refusedFor(a) && !a.poolDownAt)].filter((a) => stateOn(a, login) === 'stopped')
+    // A refusal that names this account's own reset is this one's, however soon after the change it came: else the fleet would stand on
+    // a full account for STALE_LOGIN_MS.
+    const mine = u.error ? state.levels?.[u.id] : fresh(u, at), before = change && !change.viaPool ? accountsBefore(change) : []
+    const own = (a) => !refusedFor(a) && refusedAt(a) > since && onLoginFrom(a, login) !== Infinity && ownRefusal(a.refusedReset, mine, before)
+    const refused = [...up, ...lostOf(scan).filter((a) => !refusedFor(a) && !a.poolDownAt)].filter((a) => stateOn(a, login) === 'stopped' || own(a))
     // Jobs stopped because the login was refused ("Failed to authenticate: this login reached its time limit") since
     // the last change. They count as evidence that the active login is dead only once the credential cache has let go
     // of the previous login (a refusal sooner went out on that one), and only while the active reading isn't a fresh
@@ -1307,7 +1351,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     }
     // Another agent got a reply since (from that model): the refusal came late, on a request from before the switch, or is over.
     const answered = (a) => lastReplyOn(up, login, refusedFor(a)) > refusedAt(a)
-    view = { since, resetAt, answered }
+    view = { since, resetAt, answered, own }
     const limited = refused.filter((a) => !resetAt(a) && !answered(a)) // the rest is history: while it counted, one such job kept the whole fleet paused after the reset (2026-12-23)
     // Nobody runs: then what this account refused the ended ones for their models counts, else they would wait for its reset while the
     // pool or another account could be used. Only after ANSWER_MS of that: the last one that runs may just be missing in a scan, or in a
@@ -1347,19 +1391,24 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     const read = held && (stillOut || (online && !blind)) ? held : seat.company ? (seat.unread ? null : u) : extrapolate(fresh(u, at), { ageMs, perHour: pace.perHour, ratio: pace.ratio })
     const eff = sinceReset(read)
     const projectedMs = eff === read ? pace.fiveEtaMs : null
+    if (u.id) { // for when the fleet has left it (usageMap)
+      const was = state.levels?.[u.id], level = noteLevel(was, { usage: u.error ? null : eff, read: readAt(u) ?? at, now: at, refusals: limited.filter((a) => !refusedFor(a)).map((a) => ({ at: refusedAt(a), resetsAt: a.refusedReset })) })
+      state.levels = { ...Object.fromEntries(Object.entries(state.levels || {}).filter(([, l]) => at - l.at < WINDOW_MS.weekly)), [u.id]: level }
+      if (!sameLevel(was, level)) await save()
+    }
     // A limit stop soon after an account-to-account switch, with room on the active account: the job went
     // out on the old login (Claude's 30 s credential cache). Not a reason to switch again. Once the cache
     // has expired, each such job gets one "continue" for this switch; a job that stops on the limit again
     // after that is restarted at its next turn boundary (respawnStale), and nudged once it has been.
     // A login refusal that isn't evidence (above) is the same thing: the job went out on the old login.
-    // One model's limit on this login is none of that: the reading can't show it.
-    const staleStops = stops.filter((a) => !(refusedFor(a) && refused.includes(a)))
+    // One model's limit on this login is none of that: the reading can't show it. Nor is a refusal that names this account's own reset.
+    const staleStops = stops.filter((a) => !(refusedFor(a) && refused.includes(a)) && !own(a))
     const staleAuth = loginExpired ? [] : authStops.filter((a) => !stops.includes(a) && settled(a))
     // Told already but without a reply yet, such a job has no stop any more, only the refusal: that doesn't count either.
     if ((staleStops.length || staleAuth.length || limitAgents.length) && change && !change.viaPool && at - since <= STALE_LOGIN_MS && !isHolding()
       && !(eff?.fiveHour?.used >= T.SWITCH_AT) && !(eff?.weekly?.used >= Math.max(T.SWITCH_AT, 100 - FALLBACK_MIN_ROOM))) { // the week: also one taken as a fallback
       if ((staleStops.length || staleAuth.length) && at - since >= CRED_CACHE_MS) await staleLogin([...staleStops, ...staleAuth], since, at, u.id)
-      limitAgents = limitAgents.filter((a) => refusedFor(a))
+      limitAgents = limitAgents.filter((a) => refusedFor(a) || own(a))
     }
     const byReading = blind || loginExpired || Boolean(hardOut(reserveFor(eff, u.id, lowOf(list), company, reservesOf(list), seat.company), false, tuning))
     if (!limitAgents.length) limitAgents = ended
@@ -1374,7 +1423,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     if (model && !most && hopped(at)) limitAgents = []
     const limitIds = limitAgents.filter((a) => a.live).map((a) => a.id) // to be told to go on after a switch
     const base = { enabled: state.enabled, active: u.id, saved: forModel || forEnded ? saved.filter((id) => !company.has(id)) : saved, activeUsage: eff, limitHit: limitAgents.length > 0 || blind, loginExpired, busy: account.isBusy(), lastAutoAt: state.lastAutoAt, poolAvailable: online && !blind && !forModel && await poolOk(at), now: at,
-      onWork: net.work, quarantine: new Set(list.filter((a) => a.quarantine).map((a) => a.id)), lowPriority: lowOf(list), reserves: reservesOf(list), company, activeCompany: seat.company, extraRose: rose, projectedMs, manual, retryAt: state.retryAt || 0 }
+      onWork: net.work, quarantine: new Set(list.filter((a) => a.quarantine).map((a) => a.id)), lowPriority: lowOf(list), reserves: reservesOf(list), company, activeCompany: seat.company, extraRose: rose, projectedMs, ratio: costOf(key), manual, retryAt: state.retryAt || 0 }
     const info = { active: { id: u.id, fiveHour: eff?.fiveHour?.used ?? null, weekly: eff?.weekly?.used ?? null, ageMs }, limitHit: limitIds, authHit, model }
     const targets = (rows) => targetsOf(usageMap(rows, company, at), need, at, forModel ? models : [])
     // The company rule first (before the toggle, backoff, tooBig and "not a saved account"): a seat that isn't usable
@@ -1528,6 +1577,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     const net = network ? (await network.status()).current : { work: false }
     const scan = await agents(), up = present(scan), gone = lostOf(scan), login = loginOf(await account.lastChangeAt(), await lastChange())
     const poolOut = await poolIsOut(up, login, at, gone)
+    if (noteStay('pool', login.since)) await save()
     latest = { id: 'pool', pool: true, at, out: poolOut }
     // A reset the pool names can't be checked. Refused again after one: the agent may go on after the next, but it doesn't start
     // its count of tries again (`true`), or with resets that aren't kept that would never end.
@@ -1546,7 +1596,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
       asking = { up, gone, login, due, gap: went ? 0 : PROBE_GAP_MS, about: (a) => uses(a, models), at }
     }
     await poolDown(up, login)
-    const base = { enabled: state.enabled, active: 'pool', saved: need === up ? saved : saved.filter((id) => !company.has(id)), activeUsage: null, poolOut, limitHit: false, busy: account.isBusy(), lastAutoAt: state.lastAutoAt, retryAt: state.retryAt || 0,
+    const base = { enabled: state.enabled, active: 'pool', ratio: costOf(null), saved: need === up ? saved : saved.filter((id) => !company.has(id)), activeUsage: null, poolOut, limitHit: false, busy: account.isBusy(), lastAutoAt: state.lastAutoAt, retryAt: state.retryAt || 0,
       poolAvailable: true, now: at, onWork: net.work, quarantine: new Set(list.filter((a) => a.quarantine).map((a) => a.id)), lowPriority: lowOf(list), reserves: reservesOf(list), company, activeCompany: false }
     if (!base.busy) {
       const d = await burnTick({ at, reading: null, list, company, up, jobs: withProcess(scan), waits: poolOut || isHolding(), info: { active: { id: 'pool' }, limitHit: [] } })
@@ -1680,6 +1730,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
       if (state.burn?.seen?.[pick.id] && (['used', 'unconfirmed'].includes(r.outcome) || all.accounts.find((x) => x.id === pick.id)?.resets?.atLimit)) state.burn.tried = { ...state.burn.tried, [pick.id]: triedNow(all.accounts.find((x) => x.id === pick.id), pick.grant, at, outcomeOf(r, all.accounts.find((x) => x.id === pick.id), pick.grant, at), (state.burn.tried?.[pick.id]?.tries || 0) + 1) }
       state.lastReset = { at, id: pick.id, label, grant: pick.grant.label, outcome: r.outcome, message: r.message, auto: true, ...(r.outcome === 'used' && { cleared }) }
       if (outcomeOf(r, all?.accounts?.find((x) => x.id === pick.id), pick.grant, at) === 'used') state.resetProven = true
+      if (r.outcome === 'used') delete state.levels?.[pick.id] // from before it was refilled
       if (r.outcome !== 'used') {
         resetTried.set(pick.id, at)
         if (r.outcome === 'website') sayWebsite(at)
@@ -1725,7 +1776,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     const was = state.burn || (website(at) ? { off: 'website', told: { website: at } } : null) // for a new round free-reset-web.mjs gives the notice
     const from = reading ? reading.id : 'pool'
     const rows = (all) => {
-      const usage = usageMap(all.accounts, company, at)
+      const usage = usageMap(all.accounts, company, at, null) // the readings as they are: they show whether a reset was used
       return list.map((a) => {
         const u = a.id === from ? { receivedAt: reading.stale ? 0 : at, ...reading } : usage.get(a.id)
         const skip = company.has(a.id) ? 'a company account' : a.quarantine ? 'a quarantine account' : a.lowPriority ? 'low priority' : a.weeklyReserve > 0 ? 'it keeps a weekly reserve' : ''
@@ -1778,7 +1829,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     if (outcome === 'website') sayWebsite(at)
     await note(outcome)
     if (outcome !== 'used') resetTried.set(id, at)
-    else state.resetProven = true
+    else { state.resetProven = true; delete state.levels?.[id] } // from before it was refilled
     state.lastReset = { at, id, label: u.label || '', grant: grant.label, outcome: { gone: 'unavailable', wrong: 'unconfirmed' }[outcome] || outcome, message: r.outcome === 'used' && outcome !== 'used' ? 'The usage does not show this reset as used yet' : r.message, auto: true, ...(outcome === 'used' && { cleared: Object.keys(WINDOW_MS).filter((k) => refills(grant, [k])) }) }
     await save()
     await fsp.appendFile(path.join(dataDir, 'account-log.jsonl'), JSON.stringify({ at: now(), action: 'free_reset', account: id, auto: true, outcome }) + '\n', { mode: 0o600 }).catch(() => {})
@@ -1912,7 +1963,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     const args = { enabled: state.enabled, active, saved: list.map((a) => a.id), limitHit: false,
       busy: account.isBusy(), lastAutoAt: state.lastAutoAt, retryAt: state.retryAt || 0, poolAvailable: false, now: at, onWork: st.current.work, quarantine, lowPriority: lowOf(list), reserves: reservesOf(list), company, activeCompany: false, prefer: true }
     // The active account is never a company seat here (above), so no activeUsage: decide reads its cached one.
-    const decideOn = (rows) => decideT({ ...args, activeUsage: null, usage: new Map(rows.map((x) => [x.id, x])) })
+    const decideOn = (rows) => decideT({ ...args, activeUsage: null, usage: new Map(rows.map((x) => [x.id, company.has(x.id) ? x : atLeast(x, state.levels?.[x.id], at)])) })
     let d = decideOn(all.accounts)
     // A company seat is taken only on a fresh read that still says it is usable (S5): confirm before switching.
     if (d.action === 'switch' && d.lastResort) {
@@ -1960,7 +2011,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     const net = network ? (await network.status()).current : { work: false }
     const company = companyOf(list, provider), t = now()
     const d = decideT({ enabled: true, active: latest.id, saved: list.map((a) => a.id), activeUsage: { fiveHour: { used: 100 } }, manual: false, usage: usageMap([...account.accounts.cachedUsage()].map(([id, x]) => ({ ...x, id })), company, t),
-      limitHit: false, busy: false, lastAutoAt: null, poolAvailable: await poolOk(t), now: t, onWork: net.work, quarantine: new Set(list.filter((a) => a.quarantine).map((a) => a.id)), lowPriority: lowOf(list), reserves: reservesOf(list), company, activeCompany: false })
+      ratio: costOf(latest.id), limitHit: false, busy: false, lastAutoAt: null, poolAvailable: await poolOk(t), now: t, onWork: net.work, quarantine: new Set(list.filter((a) => a.quarantine).map((a) => a.id)), lowPriority: lowOf(list), reserves: reservesOf(list), company, activeCompany: false })
     if (d.action !== 'switch') return null
     return { to: d.to, label: d.to === 'pool' ? 'Pool' : list.find((a) => a.id === d.to)?.label || 'another saved account', ...(d.note && { note: d.note }) }
   }
@@ -1991,7 +2042,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     // A process from before a change to or from the pool that wasn't restarted (open in a terminal) still has its own login:
     // what it was refused since then stands until its own reset.
     if (onLoginFrom(a, l) === Infinity && refusedAt(a) > l.since) return a.refusedReset <= now() ? a.refusedReset || 0 : 0
-    if (stateOn(a, l) !== 'stopped') return true
+    if (stateOn(a, l) !== 'stopped' && !(view?.since === l.since && view.own?.(a))) return true
     // Not told to go on yet (`told`: when it last was): it gets one try, as the reset of the login before can be days away.
     if (maybeBefore(a, l) && !(told > l.since)) return true
     return view?.since === l.since ? view.resetAt(a) || (view.answered(a) ? true : 0) : 0
