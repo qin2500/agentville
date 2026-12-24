@@ -186,3 +186,53 @@ test('limit-resume: a job the pool throttled gets one "continue" after the wait 
   assert.deepEqual(w.sent, [2, 32, 62], 'throttled each time: every REPEAT_MS, then no more')
   assert.equal(w.notices.length, 1)
 })
+
+test('pause: an agent told to go on just before it lifts is not told twice: only if no answer comes in 5 min, also after a restart', async () => {
+  for (const [name, then, want] of [
+    ['it answers', (a, t) => { a.replyAt = t; a.limitStopAt = 0 }, []],
+    ['it is refused again', (a, t) => { a.limitStopAt = t }, []],
+    ['no answer', () => {}, ['asked']],
+  ]) {
+    const A = (id, extra = {}) => ({ id, name: id, role: 'lead', hidden: false, bucket: 'stalled', live: true, limitStopAt: S - MIN, replyAt: S - H, ...extra })
+    const s = { t: S, blocked: { why: 'all accounts low', until: S + H }, sent: [], told: {}, dir: tmp(), agents: [A('asked'), A('other')] }
+    const make = () => createUsagePause({ dataDir: s.dir, agents: () => s.agents, blocked: () => s.blocked, canRequest: () => true, toldAt: (id) => s.told[id] || 0,
+      deliverTo: async (id) => { s.sent.push(id); return true }, now: () => s.t, sleep: async () => {} })
+    await make().tick()
+    s.t += 10 * MIN; s.told.asked = s.t // the probe
+    s.t += MIN; s.blocked = null // another agent got a reply first
+    const up = make()
+    for (let i = 0; i < 3; i++) await up.tick()
+    assert.deepEqual(s.sent, ['other'], name)
+    assert.equal(up.info().state, 'running')
+    then(s.agents[0], s.t)
+    const later = make() // the server restarts
+    s.sent = []
+    s.t = S + 15 * MIN - 1; await later.tick()
+    assert.deepEqual(s.sent, [], `${name}: within 5 min`)
+    s.t += 1; await later.tick(); s.t += H; await later.tick()
+    assert.deepEqual(s.sent, want, name)
+  }
+})
+
+test('pause: out again while such an agent still answers: it is told to pause like the others', async () => {
+  const s = { t: S, blocked: { why: 'all accounts low' }, sent: [], told: {}, agents: [{ id: 'asked', name: 'asked', role: 'lead', hidden: false, bucket: 'stalled', live: true, limitStopAt: S - MIN, replyAt: S - H }] }
+  const up = createUsagePause({ dataDir: tmp(), agents: () => s.agents, blocked: () => s.blocked, canRequest: () => true, toldAt: (id) => s.told[id] || 0,
+    deliverTo: async (id, text) => { s.sent.push(text === RESUME_TEXT ? 'continue' : 'pause'); return true }, now: () => s.t, sleep: async () => {} })
+  await up.tick()
+  s.t += MIN; s.told.asked = s.t; s.t += MIN; s.blocked = null
+  for (let i = 0; i < 3; i++) await up.tick()
+  assert.deepEqual(s.sent, [])
+  Object.assign(s.agents[0], { bucket: 'building', limitStopAt: 0 }); s.blocked = { why: 'all accounts low' }; s.t += MIN
+  await up.tick()
+  assert.deepEqual(s.sent, ['pause'])
+})
+
+test('pause: an agent told to go on just before it, and then to pause, gets its resume at once', async () => {
+  const s = { t: S, blocked: { why: 'all accounts low' }, sent: [] }
+  const up = createUsagePause({ dataDir: tmp(), agents: () => [{ id: 'a', name: 'a', role: 'lead', hidden: false, bucket: 'building', live: true, replyAt: S - H }], blocked: () => s.blocked, canRequest: () => true, toldAt: () => S - MIN,
+    deliverTo: async (id, text) => { s.sent.push(text === RESUME_TEXT ? 'continue' : 'pause'); return true }, now: () => s.t, sleep: async () => {} })
+  await up.tick()
+  s.t += MIN; s.blocked = null
+  for (let i = 0; i < 2; i++) await up.tick()
+  assert.deepEqual(s.sent, ['pause', 'continue'])
+})
