@@ -7,7 +7,7 @@ import { modeOf } from './permmode.mjs'
 import fsp from 'node:fs/promises'
 import path from 'node:path'
 import os from 'node:os'
-import { jsonLines, listDirs, listFiles, projectOf, readHead, readJson, readLinesMatching, readTail } from './fsutil.mjs'
+import { jsonLines, listDirs, listFiles, projectOf, readHead, readJson, readLinesFrom, readLinesMatching, readTail } from './fsutil.mjs'
 import { readWaitEvidence, currentWait, jobWaitEvidence } from './waiting.mjs'
 import { REST_MS, REASONS } from './classify.mjs'
 import { PAUSE_MARKER, PREP_MARKER } from './fleet.mjs'
@@ -166,7 +166,7 @@ function refusalOf(r, at) {
   if (r.apiError === 'model_requires_usage_credits') return null
   const text = firstText(r.message?.content).trim()
   const limit = apiLimitOf(r)
-  if (limit) return { model: TYPE_MODEL[r.quotaLimits?.rateLimitType] || familyOf(HARNESS_LIMIT.exec(text)?.[0]), resetsAt: limit.resetsAt }
+  if (limit) return { model: TYPE_MODEL[r.quotaLimits?.rateLimitType] || familyOf(HARNESS_LIMIT.exec(limitSentence(text))?.[0]), resetsAt: limit.resetsAt }
   const e = poolError(text)
   return e?.kind === 'out' ? { model: e.model, resetsAt: e.resetMs === null ? null : at + e.resetMs } : null
 }
@@ -230,6 +230,7 @@ async function tailFacts(file, stamp, main = true) {
       facts.terminated = true
       facts.apiErrorAt = Date.parse(r.timestamp) || 0
       facts.limit = apiLimitOf(r)
+      if (COMPACTION_FAILED.test(firstText(r.message?.content).trim())) facts.compactionLimit = limitSentence(firstText(r.message?.content)).slice(0, 120)
       facts.poolError = poolError(firstText(r.message?.content))
       if (isAuthFailure(firstText(r.message?.content))) facts.authErrorAt = facts.apiErrorAt
       break
@@ -285,7 +286,8 @@ const titleText = (v) => (typeof v === 'string' ? v.replace(/\s+/g, ' ').trim().
  *   call, which is what a relaunch (`--bg --resume`) of an existing job looks like;
  * - the PRs the CLI linked to it (`pr-link` records: URL and number only);
  * - its names (`custom-title`, `ai-title`, `agent-name` records), latest of each, for search;
- * - its `/color` (`agent-color` records), the latest one.
+ * - its `/color` (`agent-color` records), the latest one;
+ * - `source`: the session it is a compacted copy of (one record of the copy names it, which soon is too far back for the tail).
  * Only records that start with those types are parsed, so a tool output quoting one never counts.
  * ponytail: the first scan reads every transcript once (~1 GB on a heavy machine, ~2 s).
  */
@@ -309,9 +311,13 @@ async function readEdges(file, size) {
         if (v) c.names[k] = v
         return
       }
-      if (!line.includes('--bg') && !HINT.test(line)) return
+      const copied = line.includes('"recompactSource"')
+      if (!copied && !line.includes('--bg') && !HINT.test(line)) return
       let r
       try { r = JSON.parse(line) } catch { return }
+      // Its own record only: a fork of the copy may carry it along.
+      const src = copied && r.recompactSource?.sessionId, own = path.basename(file, '.jsonl')
+      if (typeof src === 'string' && UUID.test(src) && src !== own && (!r.sessionId || r.sessionId === own)) c.source = src
       for (const b of Array.isArray(r.message?.content) ? r.message.content : []) {
         if (b.type === 'tool_use' && b.name === 'Bash' && LAUNCH.test(String(b.input?.command || ''))) {
           c.pending.set(b.id, Date.parse(r.timestamp) || 0)
@@ -330,7 +336,7 @@ async function readEdges(file, size) {
 
 const EDGE_LINES = {
   prefixes: ['{"type":"pr-link"', '{"type":"custom-title"', '{"type":"ai-title"', '{"type":"agent-name"', '{"type":"agent-color"'],
-  needles: ['--bg', 'claude attach ', 'claude logs ', 'claude stop ', 'backgrounded \u00b7'],
+  needles: ['--bg', 'claude attach ', 'claude logs ', 'claude stop ', 'backgrounded \u00b7', '"recompactSource"'],
 }
 
 // The first pass over a big history (many GB) must not hold up a scan, nor starve its other file
@@ -376,7 +382,7 @@ export function configureCache(dir) {
     if (d?.v !== 1) return
     for (const [f, e] of Object.entries(d.files || {})) {
       if (edgeCache.has(f) || !Number.isFinite(e?.offset)) continue
-      edgeCache.set(f, { offset: e.offset, pending: new Map(e.pending || []), jobs: e.jobs || [], prs: e.prs || [], names: e.names || {}, ...(e.color && { color: e.color }) })
+      edgeCache.set(f, { offset: e.offset, pending: new Map(e.pending || []), jobs: e.jobs || [], prs: e.prs || [], names: e.names || {}, ...(e.color && { color: e.color }), ...(UUID.test(e.source || '') && { source: e.source }) })
     }
   }).catch(() => {})
 }
@@ -388,7 +394,7 @@ async function saveEdges(keep) {
     const files = {}
     for (const f of keep) {
       const c = edgeCache.get(f)
-      if (c) files[f] = { offset: c.offset, pending: [...c.pending], jobs: c.jobs, prs: c.prs, names: c.names, color: c.color || null }
+      if (c) files[f] = { offset: c.offset, pending: [...c.pending], jobs: c.jobs, prs: c.prs, names: c.names, color: c.color || null, ...(c.source && { source: c.source }) }
     }
     await fsp.mkdir(path.dirname(edgeSaveTo), { recursive: true })
     const tmp = `${edgeSaveTo}.${process.pid}.tmp`
@@ -505,9 +511,16 @@ export function usageLimitReason(detail) {
  * Anchored at the start, so text an agent wrote that merely mentions a usage limit never counts.
  */
 export const HARNESS_LIMIT = /^You['\u2019]ve hit your (?:[\w-]+ ){0,4}limit\b/
-export const isHarnessLimit = (detail) => typeof detail === 'string' && HARNESS_LIMIT.test(detail.trim())
+/** "Prompt is too long · automatic compaction failed: You've hit your 5-hour limit · …": what stopped it is what follows. */
+const COMPACTION_FAILED = /^Prompt is too long\b[^:\n]{0,80}\bcompaction failed:\s*/i
+/** The limit message itself, also out of a failed compaction; '' for anything else. */
+const limitSentence = (text) => {
+  const t = typeof text === 'string' ? text.trim().replace(COMPACTION_FAILED, '') : ''
+  return HARNESS_LIMIT.test(t) ? t : ''
+}
+export const isHarnessLimit = (detail) => limitSentence(detail) !== ''
 /** What a job's `detail` says when it is parked on a limit: the harness's message, or a used-up pool quota. '' if neither. */
-const limitDetailOf = (detail) => (isHarnessLimit(detail) ? detail.trim().slice(0, 120) : quotaText(poolError(detail)))
+const limitDetailOf = (detail) => limitSentence(detail).slice(0, 120) || quotaText(poolError(detail))
 /**
  * Claude Code's own line for a refused login, in a parked job's scheduler `detail` or a failed request's text:
  *   "Failed to authenticate: this login reached its time limit and cannot be renewed" (TUI: "Login reached its time
@@ -590,6 +603,96 @@ async function listTranscripts() {
   return out
 }
 
+/** A sub-agent whose transcript just breaks off in mid-work: `{ at, interrupted }`, null for one that finished, failed or was stopped. */
+const midWorkOf = (f, meta) => (f.transcriptAt && !f.terminated && !f.cutOff && !f.turnEnded && !meta.finished && !meta.stoppedByUser
+  ? { at: f.transcriptAt, interrupted: f.interrupted } : null)
+/** A request the API refused for good, as sub-limit.mjs takes it. */
+const stopOf = (f, mtime) => ({ at: f.apiErrorAt || mtime, resetsAt: f.limit?.resetsAt ?? null, kind: f.limit ? 'limit' : 'api' })
+
+/**
+ * The sub-agents of an earlier session that never finished: `[{ subId, at, resetsAt, kind, interrupted?, gone }]`, `gone` its folder.
+ * The main agent goes on in a compacted copy of that session, from where Claude Code can't find them any more. That session has no
+ * process, so once it has been quiet for a while its folder is read one last time.
+ */
+const goneCache = new Map() // transcript -> { stamp, list }
+const GONE_SETTLED_MS = 10 * 60_000
+async function goneHelpers(t, now) {
+  const hit = goneCache.get(t.file)
+  if (hit?.stamp === t.stamp) return hit.list
+  const dir = path.join(t.dir, t.sid, 'subagents')
+  const list = (await pmap(await listFiles(dir, (n) => n.endsWith('.jsonl')), async (file) => {
+    const st = await fsp.stat(file).catch(() => null)
+    if (!st || now - st.mtimeMs > REST_MS) return null
+    const meta = (await readJson(file.replace(/\.jsonl$/, '.meta.json'))) || {}
+    const f = await tailFacts(file, `${st.mtimeMs}:${st.size}`, false)
+    const cut = f.terminated && !meta.stoppedByUser ? stopOf(f, st.mtimeMs) : midWorkOf(f, meta)
+    return cut && { kind: 'restart', resetsAt: null, ...cut, subId: path.basename(file, '.jsonl').replace(/^agent-/, ''), gone: dir }
+  })).filter(Boolean)
+  if (now - t.mtime > GONE_SETTLED_MS) goneCache.set(t.file, { stamp: t.stamp, list })
+  return list
+}
+
+/** A run's journal (append-only): what it asked for, `key -> { id, done }` with the latest agent started for it. */
+const journalCache = new Map()
+async function readJournal(file, size) {
+  let c = journalCache.get(file)
+  if (!c || size < c.offset) c = { offset: 0, calls: new Map() }
+  if (size > c.offset) {
+    c.offset = await readLinesFrom(file, c.offset, (line) => {
+      let r
+      try { r = JSON.parse(line) } catch { return }
+      if (typeof r?.key !== 'string' || !/^[\w-]{1,80}$/.test(r.agentId || '')) return
+      if (r.type === 'started') c.calls.set(r.key, { id: r.agentId, done: false })
+      else if (r.type === 'result') c.calls.set(r.key, { id: r.agentId, done: true })
+    }).catch(() => c.offset)
+  }
+  journalCache.set(file, c)
+  return c.calls
+}
+
+/**
+ * The workflow runs of a session whose agents were cut off: `<sessionId>/subagents/workflows/<run>/` (a journal and one transcript per
+ * agent), and `<sessionId>/workflows/<run>.json` once a run ends. `[{ runId, at, resetsAt, kind, cut, done, total, wroteAt, busy, ended,
+ * killedAt, interrupted, gone? }]`: `cut` agents have no result and are not at work; `busy`: another one is. Only the transcripts of agents
+ * without a result are opened, so a run of thousands costs as much as a small one.
+ */
+async function cutRuns(t, liveSince, now, gone = false) {
+  const runs = await pmap(await listDirs(path.join(t.dir, t.sid, 'subagents', 'workflows')), async (dir) => {
+    const journal = path.join(dir, 'journal.jsonl')
+    const jst = await fsp.stat(journal).catch(() => null)
+    if (!jst || now - jst.mtimeMs > REST_MS || !/^[\w-]{1,80}$/.test(path.basename(dir))) return null
+    const calls = [...(await readJournal(journal, jst.size)).values()]
+    const open = calls.filter((c) => !c.done)
+    if (!open.length) return null
+    const stops = [], left = []
+    let wroteAt = jst.mtimeMs, busy = false
+    await pmap(open, async ({ id }) => {
+      const file = path.join(dir, `agent-${id}.jsonl`)
+      const st = await fsp.stat(file).catch(() => null)
+      if (!st) return
+      wroteAt = Math.max(wroteAt, st.mtimeMs)
+      const f = await tailFacts(file, `${st.mtimeMs}:${st.size}`, false)
+      if (f.terminated) stops.push(stopOf(f, st.mtimeMs))
+      else if (gone || (f.transcriptAt || st.mtimeMs) < liveSince) { const m = midWorkOf(f, {}); if (m) left.push(m) }
+      else busy = true // however quiet: an agent of this process doesn't end without a record
+    })
+    if (!stops.length && !left.length) return null
+    const runId = path.basename(dir)
+    const end = path.join(t.dir, t.sid, 'workflows', `${runId}.json`)
+    const est = await fsp.stat(end).catch(() => null)
+    const ended = Boolean(est && est.mtimeMs >= jst.mtimeMs)
+    const killed = ended && (await readJson(end, 4 * 1024 * 1024))?.status === 'killed'
+    // A run that ended by itself left nobody at work: what breaks off there is no loss.
+    if (!stops.length && ended && !killed) return null
+    const cut = stops.length ? stops : left
+    return { runId, at: Math.max(...cut.map((s) => s.at)), kind: !stops.length ? 'restart' : stops.some((s) => s.kind === 'limit') ? 'limit' : 'api',
+      resetsAt: stops.length && stops.every((s) => s.resetsAt) ? Math.max(...stops.map((s) => s.resetsAt)) : null,
+      cut: stops.length + (ended && !killed ? 0 : left.length), done: calls.length - open.length, total: calls.length,
+      wroteAt, busy: busy && !ended, ended, killedAt: killed ? est.mtimeMs : 0, interrupted: left.some((m) => m.interrupted), ...(gone && { gone: dir }) }
+  })
+  return runs.filter(Boolean)
+}
+
 /** Subagents and in-process teammates: `<project>/<sessionId>/subagents/agent-<id>.jsonl` (+ .meta.json). */
 const SUBS = Symbol('subagents')
 async function subagentsOf(t, parent, parentLive, now) {
@@ -609,9 +712,12 @@ async function subagentsOf(t, parent, parentLive, now) {
     // synthetic error record. The CLI still marks it `finished`, but it died mid-task: not "Done".
     // Only the parent can resume it (SendMessage); a later record (resumed) clears this.
     const killed = f.terminated && !meta.stoppedByUser
+    const midWork = parentLive && f.transcriptAt < parent.liveSince ? midWorkOf(f, meta) : null
     out.push({
       // Server-private (not in the API): its own transcript, and the model it asked for ("sonnet").
       transcriptFile: file,
+      // Server-private: it was at work when its lead's process ended, `{ at, interrupted }`. Whether Agentville's restart did that: sub-limit.mjs.
+      ...(midWork && { restartCut: midWork }),
       modelConfig: { requested: modelValue(meta.model) },
       id: `${parentId}:sub:${sub}`,
       harness: 'claude-code',
@@ -636,7 +742,7 @@ async function subagentsOf(t, parent, parentLive, now) {
       waitingOn: parentLive ? f.evidence : null,
       ...(killed && {
         errorReason: f.limit ? f.limit.reason : f.apiErrorReason.replace(/^API error/, 'Stopped by an API error'),
-        limitStop: { at: f.apiErrorAt || st.mtimeMs, resetsAt: f.limit?.resetsAt ?? null, kind: f.limit ? 'limit' : 'api' },
+        limitStop: stopOf(f, st.mtimeMs),
       }),
       lifecycle: killed ? 'failed' : meta.finished || meta.stoppedByUser ? 'done'
         // An idle teammate lives in its lead's process; without it, it is closed, not waiting.
@@ -708,6 +814,24 @@ export async function scan(now = Date.now()) {
   }
 
   await pmap([...transcripts.values()], (t) => tailFacts(t.file, t.stamp))
+  // The sessions a compacted copy came from, newest first. Not of a fork of the copy, nor one that runs again itself.
+  const earlier = (t) => {
+    const out = []
+    for (let c = t; out.length < 20;) {
+      const s = transcripts.get(edgeCache.get(c.file)?.source), root = metas.get(c.sid)?.rootSessionId
+      if (!s || s === t || out.includes(s) || live.has(s.sid) || (root && root !== s.sid) || now - s.mtime > REST_MS) break
+      out.push(c = s)
+    }
+    return out
+  }
+  /** Server-private (not in the API), for sub-limit.mjs: `cutOff: { helpers, runs }`, the cut-off ones of a live main agent that aren't in the list. */
+  const cutOffOf = async (t, agent) => {
+    const old = earlier(t)
+    const [runs, ...gone] = await Promise.all([cutRuns(t, agent.liveSince, now), ...old.map(async (s) => ({ helpers: await goneHelpers(s, now), runs: await cutRuns(s, 0, now, true) }))])
+    const out = { helpers: gone.flatMap((g) => g.helpers), runs: [...runs, ...gone.flatMap((g) => g.runs)] }
+    if (out.helpers.length || out.runs.length) agent.cutOff = out
+  }
+  const cutOffs = []
   const facts = []
   const fromTranscript = async (t) => ({ meta: metas.get(t.sid) || {}, f: await tailFacts(t.file, t.stamp) })
 
@@ -776,7 +900,7 @@ export async function scan(now = Date.now()) {
     // the refusal; only a compacted copy's old replies don't show that, as the copy may lack the refusal. The end of the
     // transcript shows a pool refusal too: the scheduler may word that one its own way.
     const working = j.tempo === 'active' || reg.running
-    const limitDetail = working || (f?.replyAt && !f.replyCopied && !f.refusals.length) ? '' : limitDetailOf(j.detail) || quotaText(f?.poolError)
+    const limitDetail = working || (f?.replyAt && !f.replyCopied && !f.refusals.length) ? '' : limitDetailOf(j.detail) || f?.compactionLimit || quotaText(f?.poolError)
     // A respawn (e.g. an account switch) mid-turn leaves the job idle on "send a prompt to start",
     // with the interrupted tool call still pending in its transcript: that is not a dialog.
     const restartedIdle = schedNeedsUser && /^send a prompt to start\b/i.test(j.needs || '')
@@ -856,6 +980,7 @@ export async function scan(now = Date.now()) {
     }
     facts.push(agent)
     if (current) facts.push({ [SUBS]: subagentsOf(current, agent, isLive, now) })
+    if (current && isLive) cutOffs.push(cutOffOf(current, agent))
   }
 
   for (const t of transcripts.values()) {
@@ -907,7 +1032,9 @@ export async function scan(now = Date.now()) {
     }
     facts.push(agent)
     if (now - t.mtime < REST_MS) facts.push({ [SUBS]: subagentsOf(t, agent, isLive, now) })
+    if (isLive) cutOffs.push(cutOffOf(t, agent))
   }
+  await Promise.all(cutOffs)
   // Subagent lists were started as each agent was found and ran side by side; put them back in place.
   const flat = []
   for (const f of facts) { if (f[SUBS]) flat.push(...(await f[SUBS])); else flat.push(f) }

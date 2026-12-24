@@ -1,13 +1,18 @@
 /**
- * Sub-agents the API terminated (the usage limit, an API error) never resume on their own, and only
- * their parent can resume them (SendMessage). Once requests can work again — the account changed
- * (any switch, manual or automatic) or the limit's reset time passed — each parent session with such
- * children gets ONE message saying how many died and to resume them. A child that died while a switch was under way died on
- * the login before: `loginFrom(parent)` says from when the parent's own requests go out on the new one.
+ * Sub-agents that were cut off never resume on their own, and only their main agent can do something about them. Once requests can
+ * work again each main agent with such children gets ONE message that names them all. What it offers depends on the child:
+ *   - stopped by the API (the usage limit, an API error): it can be resumed (SendMessage);
+ *   - cut off in mid-work when Agentville restarted the main agent (`restarts()`; a stop or restart by anybody else is not ours to report): the same;
+ *   - of an earlier session (`gone`), as the main agent now runs in a compacted copy of it: Claude Code can't find it from there, so
+ *     the message says where its transcript is, and that a new one can take over what is still open;
+ *   - agents of a workflow run (`runId`): the run can be resumed as a whole, once it has ended or stands still.
+ * It is an offer: the main agent may know that the work is done, or may not want it now.
  *
- * Rules: at most one message per parent per incident (a parent is covered up to the latest stop it
- * was told about); re-checked at delivery (the children are still dead, the active account has
- * room); never a hidden parent, a sub-agent, Agentville's own session, Codex, or a parent that isn't
+ * Requests work again when the account changed (any switch, manual or automatic) or the limit's reset time passed. A child that died
+ * while a switch was under way died on the login before: `loginFrom(parent)` says from when the parent's own requests go out on the new one.
+ *
+ * Rules: one message per child and stop (`told`: only those the message named count as told); re-checked at delivery (the children are
+ * still dead, the active account has room); never a hidden parent, a sub-agent, Agentville's own session, Codex, or a parent that isn't
  * live. One log line per message, ids and counts only. State: `<dataDir>/sub-limit.json`.
  */
 import fsp from 'node:fs/promises'
@@ -16,49 +21,99 @@ import { writeAtomic } from './accounts.mjs'
 
 /** Stops older than this are history: never nudged about (e.g. right after a fresh install). */
 export const MAX_AGE_MS = 12 * 3600e3
+/** A main agent that was restarted has this long to look after its sub-agents by itself. */
+export const RESTART_GRACE_MS = 2 * 60e3
+/** A run nobody works on, and that wrote nothing for this long, stands still (its script may start more agents). */
+export const STILL_MS = 3 * 60e3
+/** A restart cuts off what was at work: an "interrupted" is written as the process ends, a long command may be silent for a while before. */
+const INTERRUPT_MS = 90e3, SILENT_MS = 30 * 60e3, CLOCK_MS = 5e3
 const SUB_KINDS = new Set(['subagent', 'teammate', 'thread'])
-const MAX_IDS = 40
 
 /** The agent id a parent's SendMessage takes: the part after `:sub:` (Claude's `agent-<id>` file). */
 export const subIdOf = (id) => String(id || '').split(':sub:')[1] || ''
 
-/** The message one parent gets. Counts and agent ids only. */
+const was = (n) => (n === 1 ? 'was' : 'were')
+const some = (l) => `${l.length === 1 ? 'One' : l.length} of your sub-agents ${was(l.length)}`
+const cause = (stops) => {
+  const kinds = new Set(stops.map((s) => (s.kind === 'api' || s.kind === 'restart' ? s.kind : 'limit')))
+  return [kinds.has('limit') && 'the usage limit', kinds.has('api') && 'an API error', kinds.has('restart') && 'a restart'].filter(Boolean).join(' or ')
+}
+const idsOf = (stops) => stops.map((s) => s.subId).filter(Boolean).join(', ')
+/** `[folder, its stops]`: several compactions leave several folders. */
+const byFolder = (stops) => [...stops.reduce((m, s) => m.set(s.gone, [...(m.get(s.gone) || []), s]), new Map())]
+
+/** The message one parent gets. Counts, ids and (for an earlier session) folders only. */
 export function nudgeText(stops) {
-  const n = stops.length
-  const limits = stops.filter((s) => s.kind !== 'api').length
-  const by = limits === n ? 'the usage limit' : limits ? 'the usage limit or an API error' : 'an API error'
-  const ids = stops.map((s) => s.subId).filter(Boolean)
-  const list = ids.length ? ` Their agent IDs: ${ids.slice(0, MAX_IDS).join(', ')}${ids.length > MAX_IDS ? `, and ${ids.length - MAX_IDS} more` : ''}.` : ''
-  return `${n === 1 ? 'One of your sub-agents was' : `${n} of your sub-agents were`} stopped by ${by} and will not continue on their own. ` +
-    `Requests work again now. Resume ${n === 1 ? 'it' : 'each one'} with SendMessage to its agent ID: "continue where you stopped".${list} ` +
-    `If one is no longer needed, leave it stopped.`
+  const runs = stops.filter((s) => s.runId), helpers = stops.filter((s) => !s.runId)
+  const here = helpers.filter((s) => !s.gone && s.kind !== 'restart'), restarted = helpers.filter((s) => !s.gone && s.kind === 'restart'), gone = helpers.filter((s) => s.gone)
+  const out = []
+  const list = (l) => (idsOf(l) ? ` ${l.length === 1 ? 'Its agent ID' : 'Their agent IDs'}: ${idsOf(l)}.` : '')
+  if (here.length) {
+    out.push(`${some(here)} stopped by ${cause(here)} and will not continue on ${here.length === 1 ? 'its' : 'their'} own. ` +
+      `Requests work again now. You can resume ${here.length === 1 ? 'it' : 'each one'} with SendMessage to its agent ID: "continue where you stopped".${list(here)}`)
+  }
+  if (restarted.length) {
+    out.push(`${some(restarted)} cut off in the middle of ${restarted.length === 1 ? 'its' : 'their'} work when Agentville restarted your session, and will not continue on ${restarted.length === 1 ? 'its' : 'their'} own. ` +
+      `You can resume ${restarted.length === 1 ? 'it' : 'each one'} with SendMessage to its agent ID: "continue where you stopped".${list(restarted)}`)
+  }
+  for (const [dir, l] of byFolder(gone)) {
+    const one = l.length === 1
+    out.push(`${some(l)} cut off by ${cause(l)} before your session went on in a compacted copy. ` +
+      `${one ? 'It' : 'They'} can't be resumed from here: SendMessage only finds sub-agents of the current session. ` +
+      (one ? `If its work is still open, you can start a new one for it; its transcript shows how far it got: ${dir}/agent-${idsOf(l)}.jsonl.`
+        : `If work of theirs is still open, you can start new ones for it; their transcripts show how far they got: ${dir}/agent-<id>.jsonl, with the IDs ${idsOf(l)}.`))
+  }
+  for (const r of runs) {
+    out.push(`In your workflow run ${r.runId}, ${r.cut} of ${r.total} agents ${was(r.cut)} cut off by ${cause([r])} and gave no result (${r.done} did), and the run ${r.ended ? 'has ended' : 'stands still'}. ` +
+      (r.gone ? `It belongs to the session before yours was compacted, so it can't be resumed from here. If its work is still open, you can start it again; its journal has the results so far: ${r.gone}/journal.jsonl.`
+        : `You can resume it with the Workflow tool: the same script, with resumeFromRunId "${r.runId}"; the results it has are kept.`))
+  }
+  return `${out.join('\n')} ${stops.length === 1 ? 'If it is done, replaced or no longer needed, leave it.' : 'Leave out what is done, replaced or no longer needed.'}`
 }
 
+/** Agentville's restart that cut off work which broke off at `s.at`, 0 for none. `restarts`: when it restarted that main agent (ms). */
+const restartOf = (s, restarts) => restarts.filter((r) => r >= s.at - CLOCK_MS && r - s.at <= (s.interrupted ? INTERRUPT_MS : SILENT_MS)).sort((x, y) => x - y)[0] || 0
+
 /**
- * Parents with dead children that are ready to be told: `[{ parentId, stops, coverTo }]`.
- * `stops` are the ready ones; `coverTo` is the latest stop among all of its dead children (one message
- * covers the whole incident). Pure.
+ * Parents with cut-off children that are ready to be told: `[{ parentId, stops }]`, `stops` the ones to name. `told`: what a message named,
+ * child or run -> its stop; `covered`: parent -> time, as versions before that kept it (they never saw the `unseen` ones). Pure.
  */
-export function pending(agents, { covered = {}, changedAt = 0, loginFrom = () => changedAt, now = Date.now() } = {}) {
+export function pending(agents, { told = {}, covered = {}, changedAt = 0, loginFrom = () => changedAt, restarts = () => [], now = Date.now() } = {}) {
   const byId = new Map((agents || []).map((a) => [a?.id, a]))
   const byParent = new Map()
+  const add = (parentId, s) => {
+    if (!(s.at > 0) || now - s.at > MAX_AGE_MS || s.at <= Math.max(told[s.key] || 0, s.unseen || s.kind === 'restart' ? 0 : covered[parentId] || 0)) return
+    byParent.set(parentId, [...(byParent.get(parentId) || []), s])
+  }
   for (const a of agents || []) {
-    const s = a?.limitStop
-    if (!a.parentId || !s || !SUB_KINDS.has(a.kind) || !(s.at > 0)) continue
-    if (now - s.at > MAX_AGE_MS) continue
-    const list = byParent.get(a.parentId) || []
-    list.push({ id: a.id, subId: subIdOf(a.id), at: s.at, resetsAt: s.resetsAt || null, kind: s.kind })
-    byParent.set(a.parentId, list)
+    if (a?.parentId && SUB_KINDS.has(a.kind)) {
+      const subId = subIdOf(a.id), s = a.limitStop || (a.restartCut && { ...a.restartCut, kind: 'restart' })
+      if (s) add(a.parentId, { id: a.id, key: subId || a.id, subId, at: s.at, resetsAt: s.resetsAt || null, kind: s.kind, interrupted: s.interrupted })
+    }
+    for (const h of a?.cutOff?.helpers || []) add(a.id, { ...h, key: h.subId, unseen: true })
+    for (const r of a?.cutOff?.runs || []) add(a.id, { ...r, key: r.runId, unseen: true })
   }
   const out = []
   for (const [parentId, all] of byParent) {
-    const fresh = all.filter((s) => s.at > (covered[parentId] || 0))
-    const from = loginFrom(byId.get(parentId))
-    const ready = fresh.filter((s) => (from > s.at && now >= from) || (s.resetsAt && now >= s.resetsAt))
-    if (ready.length) out.push({ parentId, stops: ready, coverTo: Math.max(...all.map((s) => s.at)) })
+    const parent = byId.get(parentId), from = loginFrom(parent), cuts = all.some((s) => s.kind === 'restart' || s.killedAt) ? restarts(parent) : []
+    // From when it may be named: Infinity as long as that isn't known.
+    const readyAt = (s) => {
+      if (s.killedAt && !restartOf({ at: s.killedAt, interrupted: true }, cuts)) return Infinity // somebody stopped that run on purpose
+      if (s.busy) return Infinity
+      const still = s.runId && !s.ended ? s.wroteAt + STILL_MS : 0
+      if (s.kind === 'restart') { const r = restartOf(s, cuts); return r ? Math.max(r + RESTART_GRACE_MS, still) : Infinity }
+      return Math.max(Math.min(from > s.at ? from : Infinity, s.resetsAt || Infinity), still)
+    }
+    const timed = all.map((s) => ({ s, at: readyAt(s) }))
+    const ready = timed.filter((x) => now >= x.at).map((x) => x.s)
+    // One message for all: it waits for one that only needs another moment.
+    if (ready.length && !timed.some((x) => x.at > now && x.at - now <= STILL_MS)) out.push({ parentId, stops: ready })
   }
   return out
 }
+
+/** Whether anything at agent `a` broke off, so that the restarts matter. */
+const brokeOff = (a) => Boolean(a?.restartCut) || [...(a?.cutOff?.helpers || []), ...(a?.cutOff?.runs || [])].some((s) => s.kind === 'restart' || s.killedAt)
 
 /** Why `parent` must not get a message ('' = it may). */
 export function parentProblem(parent, selfId = null) {
@@ -74,9 +129,10 @@ export function parentProblem(parent, selfId = null) {
 /**
  * `agents({ fresh })`: the snapshot's agents (fresh: a new scan); `changedAt()`: when Claude's account
  * last changed (ms), or `loginFrom()`: resolves the function above (it decides then); `canRequest()`: true when the active account has room; `deliverTo(parentId, text)`:
- * resolves true when delivered; `selfId`: Agentville's own agent id (never messaged).
+ * resolves true when delivered; `restarts()`: resolves a function (agent) => when Agentville restarted it (ms), asked only when something broke
+ * off in mid-work; `selfId`: Agentville's own agent id (never messaged).
  */
-export function createSubLimitNudger({ dataDir, agents, changedAt = () => 0, loginFrom = null, canRequest, deliverTo, selfId = null, log = (l) => console.log(l), now = Date.now }) {
+export function createSubLimitNudger({ dataDir, agents, changedAt = () => 0, loginFrom = null, restarts = async () => () => [], canRequest, deliverTo, selfId = null, log = (l) => console.log(l), now = Date.now }) {
   const file = path.join(dataDir, 'sub-limit.json')
   let state = null
   let running = null
@@ -85,7 +141,7 @@ export function createSubLimitNudger({ dataDir, agents, changedAt = () => 0, log
     if (state) return state
     try { state = JSON.parse(await fsp.readFile(file, 'utf8')) } catch { state = {} }
     if (typeof state.enabled !== 'boolean') state.enabled = true
-    if (!state.covered || typeof state.covered !== 'object' || Array.isArray(state.covered)) state.covered = {}
+    for (const k of ['told', 'covered']) if (!state[k] || typeof state[k] !== 'object' || Array.isArray(state[k])) state[k] = {}
     return state
   }
   async function save() {
@@ -103,26 +159,30 @@ export function createSubLimitNudger({ dataDir, agents, changedAt = () => 0, log
   async function tickOnce() {
     await load()
     if (!state.enabled) return []
-    const opts = async () => ({ covered: state.covered, changedAt: Number(await changedAt()) || 0, ...(loginFrom && { loginFrom: await loginFrom() }), now: now() })
-    const first = pending(await agents({ fresh: false }), await opts())
+    const opts = async (list) => ({ told: state.told, covered: state.covered, changedAt: Number(await changedAt()) || 0, ...(loginFrom && { loginFrom: await loginFrom() }),
+      ...(list.some(brokeOff) && { restarts: await restarts() }), now: now() })
+    const cached = await agents({ fresh: false })
+    const first = pending(cached, await opts(cached))
     if (!first.length) return []
     if (!(await canRequest())) return [] // still out: wait for the reset or a switch
     // Re-check at delivery against a fresh scan: still dead, parent still messageable.
     const list = await agents({ fresh: true })
     const byId = new Map(list.map((a) => [a.id, a]))
-    const ready = pending(list, await opts())
+    const ready = pending(list, await opts(list))
     const sent = []
     for (const p of ready) {
       if (parentProblem(byId.get(p.parentId), selfId)) continue
       let ok = false
       try { ok = Boolean(await deliverTo(p.parentId, nudgeText(p.stops))) } catch { ok = false }
       if (!ok) continue // not covered: the next tick tries again
-      state.covered[p.parentId] = Math.max(state.covered[p.parentId] || 0, p.coverTo)
+      for (const s of p.stops) state.told[s.key] = s.at
       sent.push(p.parentId)
-      log(`sub-limit nudge: ${p.parentId} told to resume ${p.stops.length} stopped sub-agent${p.stops.length === 1 ? '' : 's'}`)
+      const runs = p.stops.filter((s) => s.runId).length, subs = p.stops.length - runs
+      const what = [subs && `${subs} stopped sub-agent${subs === 1 ? '' : 's'}`, runs && `${runs} workflow run${runs === 1 ? '' : 's'}`].filter(Boolean).join(' and ')
+      log(`sub-limit nudge: ${p.parentId} told to resume ${what}`)
     }
-    // Forget parents whose incidents are long past.
-    for (const [id, at] of Object.entries(state.covered)) if (now() - at > 2 * MAX_AGE_MS) delete state.covered[id]
+    // Forget what is long past.
+    for (const m of [state.told, state.covered]) for (const [id, at] of Object.entries(m)) if (now() - at > 2 * MAX_AGE_MS) delete m[id]
     if (sent.length || ready.length) await save()
     return sent
   }
