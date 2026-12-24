@@ -400,7 +400,7 @@ function ingest(data) {
 const visibleCount = (data, b) => data.counts?.[b] ?? (data.agents || []).filter(a => a.bucket === b && !a.hidden).length;
 
 let timer = 0, inflight = null;
-const BACKOFF = [2000, 5000, 10000, 30000];
+const BACKOFF = [2000, 5000]; // back soon after the server: a message it is about to send can only be held here
 function schedule() {
   clearTimeout(timer);
   const delay = S.status === 'offline'

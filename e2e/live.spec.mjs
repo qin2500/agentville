@@ -146,6 +146,23 @@ test('offline: killing the server shows the offline state, restarting recovers; 
   await s.stop()
 })
 
+test('however long the server was away, the page is back within 5 s of its start', async ({ page }, testInfo) => {
+  test.skip(isMobile(testInfo), 'server lifecycle runs once')
+  await page.clock.install()
+  await page.goto('/')
+  await expect(page.locator('#conn')).toHaveText(/Live/)
+  let tries = 0
+  await page.route('**/api/agents', (r) => { tries++; return r.abort() })
+  for (let n = 1; n <= 10; n++) {
+    await page.clock.runFor(5_000)
+    await expect.poll(() => tries, { message: `try ${n}, at most 5 s after the one before`, timeout: 3_000 }).toBeGreaterThanOrEqual(n)
+  }
+  await expect(page.locator('#conn')).toHaveText(/Offline/)
+  await page.unroute('**/api/agents')
+  await page.clock.runFor(5_000)
+  await expect(page.locator('#conn')).toHaveText(/Live/)
+})
+
 test('empty homes show a friendly explanation; one harness alone works', async ({ page }, testInfo) => {
   const dir = tmp('empty'), p = port()
   const none = await startServer({ AGENTVILLE_CLAUDE_HOME: path.join(dir, 'no-claude'), AGENTVILLE_CODEX_HOME: path.join(dir, 'no-codex'), AGENTVILLE_DATA_DIR: path.join(dir, 'data') }, p)
