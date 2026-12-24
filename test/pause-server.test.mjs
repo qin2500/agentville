@@ -27,7 +27,7 @@ const OUT = 'API Error: Request rejected (429) · [example/cc/claude-opus-0-0] Q
 const THROTTLED = 'API Error: Request rejected (429) · [example/cc/claude-opus-0-0] Rate limit exceeded (reset after 1m 7s)'
 const ADMIN = 'API Error: 503 Gateway upstream account authentication failed. A pool administrator must reconnect the account.'
 /** What the server knows of a job's login (claude-code.mjs): for its own modules, never for the page. */
-const PRIVATE = ['liveSince', 'replyAt', 'replyModel', 'refusals', 'refusedModel', 'refusedReset', 'limitStopAt', 'limitText', 'limitDetail', 'authStopAt', 'tempStop', 'poolDownAt', 'evidence', 'transcriptFile', 'inbox']
+const PRIVATE = ['liveSince', 'replyAt', 'replyModel', 'refusals', 'refusedModel', 'refusedReset', 'limitStopAt', 'limitText', 'limitDetail', 'authStopAt', 'tempStop', 'poolDownAt', 'netStopAt', 'evidence', 'transcriptFile', 'inbox']
 
 /**
  * A server on the pool since `w.since`, `ago` ms back. `jobs`: short -> when its process started, in ms after that change
@@ -325,6 +325,23 @@ test('with auto-switch off a throttled job is still told to continue: that is no
   w.pass(2 * MIN)
   await w.tick()
   assert.deepEqual([w.got, w.probes()], [{ [J1]: [RESUME_TEXT], [J2]: [], [J3]: [] }, []])
+})
+
+test('jobs the network cut off are told to continue once the API host answers again, also with auto-switch off', async (t) => {
+  const w = await world(t), host = process.env.AGENTVILLE_ANTHROPIC_API
+  await w.autoSwitch(false)
+  process.env.AGENTVILLE_ANTHROPIC_API = 'http://127.0.0.1:1' // nothing answers there
+  w.pass(MIN)
+  w.fails(J1, "API Error: Can't reach the API server — check your internet or DNS (ENOTFOUND)")
+  w.fails(J2, 'API Error: Connection lost mid-response. The response above may be incomplete.')
+  for (let i = 0; i < 3; i++) { await w.tick(); w.pass(MIN) }
+  assert.deepEqual(w.got, { [J1]: [], [J2]: [], [J3]: [] })
+  assert.deepEqual(shown(await w.agents()), [])
+  process.env.AGENTVILLE_ANTHROPIC_API = host
+  await w.tick()
+  assert.deepEqual(w.got[J1], [], 'it must last a minute')
+  for (let i = 0; i < 3; i++) { await w.tick(); w.pass(MIN) }
+  assert.deepEqual([w.got, w.probes()], [{ [J1]: [RESUME_TEXT], [J2]: [RESUME_TEXT], [J3]: [] }, []])
 })
 
 test('the pool cannot sign in to its own accounts: one notice, and nobody is told to wait; after 45 min one job is asked, and its answer starts the others', async (t) => {

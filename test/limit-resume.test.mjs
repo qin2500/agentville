@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { createLimitResume, stoppedAgents, REPEAT_MS, MAX_AGE_MS, SETTLE_MS } from '../server/limit-resume.mjs'
+import { createLimitResume, stoppedAgents, NET_FRESH_MS, REPEAT_MS, STAGGER_MS, TRIES_MAX, MAX_AGE_MS, SETTLE_MS } from '../server/limit-resume.mjs'
 import { RESUME_TEXT } from '../server/usage-pause.mjs'
 
 const MIN = 60e3
@@ -159,4 +159,97 @@ test('noting: a "continue" counts from before its send, so a stop during a slow 
   assert.equal(lr.info().told['claude-code:a'], started, 'as before')
   await assert.rejects(lr.noting('claude-code:b', async () => { throw new Error('x') }))
   assert.equal(lr.info().told['claude-code:b'], undefined)
+})
+
+/** Agents that the network cut off a minute ago, with room on the account since; `w.up`: the API host answers, `w.checks`: how often it was asked. */
+function cutOff(n, extra = {}) {
+  const w = rig({ agents: Array.from({ length: n }, (_, i) => job(`claude-code:${i}`, { netStopAt: 10_000_000 - MIN, replyAt: 10_000_000 - 2 * MIN })) })
+  Object.assign(w, { up: false, checks: 0, limited: [] })
+  const lr = w.make({ online: async () => { w.checks++; if (w.up === null) throw new Error('boom'); return w.up }, onLimit: (id) => { w.limited.push(id) }, ...extra })
+  w.back()
+  /** One tick a minute later (its reading a moment old). -> who was told. */
+  w.tick = async (ms = MIN) => { w.t += ms; w.readAt = w.t; const from = w.sent.length; await lr.tick(); return w.sent.slice(from).map((m) => m.id.slice(12)) }
+  return w
+}
+
+test('cut off by the network: told to go on once each, a moment apart, once the network worked in two ticks in a row', async () => {
+  const w = cutOff(3)
+  assert.deepEqual([await w.tick(), await w.tick()], [[], []], 'it is still away')
+  w.up = null
+  assert.deepEqual([await w.tick(), await w.tick()], [[], []], 'nobody knows')
+  for (const up of [true, false, true]) { w.up = up; assert.deepEqual(await w.tick(), [], 'it comes and goes') }
+  const from = w.t + MIN
+  assert.deepEqual(await w.tick(), ['0', '1', '2'])
+  assert.equal(w.t - from, 2 * STAGGER_MS)
+  assert.deepEqual([await w.tick(), await w.tick(REPEAT_MS)], [[], []], 'nothing new happened to them')
+  assert.ok(w.sent.every((m) => m.text === RESUME_TEXT))
+})
+
+test('a reply on any agent since the last such error shows that the network works, for a minute; the API host is asked only when one is to be told', async () => {
+  const w = cutOff(2)
+  w.agents.push(job('claude-code:w', { bucket: 'building' }))
+  const replied = (ago) => { w.agents[2].replyAt = w.t + MIN - ago }
+  replied(1000)
+  await w.tick()
+  assert.equal(w.checks, 0)
+  replied(NET_FRESH_MS)
+  assert.deepEqual([await w.tick(), w.checks], [[], 1], 'too old')
+  replied(1000)
+  w.agents[1].netStopAt = w.t + MIN - 500
+  assert.deepEqual([await w.tick(), w.checks], [[], 2], 'one was cut off after it')
+  for (const told of [[], ['0', '1']]) { replied(1000); assert.deepEqual(await w.tick(), told) }
+  assert.equal(w.checks, 2)
+  for (const a of w.agents) a.netStopAt = 0
+  await w.tick()
+  assert.equal(w.checks, 2, 'nobody is cut off')
+  Object.assign(w.agents[0], { replyAt: w.t + 1, netStopAt: w.t + 2 })
+  w.room = false
+  await w.tick()
+  assert.equal(w.checks, 2, 'no room: nobody could go on anyway')
+  w.room = w.up = true
+  assert.deepEqual([await w.tick(), await w.tick()], [[], ['0']])
+  Object.assign(w.agents[0], { replyAt: w.t + 1, netStopAt: w.t + 2 })
+  await w.tick()
+  for (const gone of [() => { w.holding = true }, () => { w.holding = w.up = false }]) { gone(); assert.deepEqual(await w.tick(), []) }
+  w.up = true
+  assert.deepEqual([await w.tick(), await w.tick()], [[], ['0']], 'twice in a row')
+  const { checks } = w
+  w.agents = [job('claude-code:busy', { tempStop: { at: w.t, retryAt: w.t + 30_000 } })]
+  assert.deepEqual([await w.tick(), w.checks], [['busy'], checks], 'no matter for a job stopped for another reason')
+})
+
+test('the network goes away again while they are told: the rest wait', async () => {
+  const n = 2 * NET_FRESH_MS / STAGGER_MS, w = cutOff(n)
+  w.up = true
+  await w.tick()
+  let left = 2 // the check of the tick, and one a minute into the sending
+  Object.defineProperty(w, 'up', { get: () => left-- > 0 })
+  const told = await w.tick()
+  assert.ok(told.length > NET_FRESH_MS / STAGGER_MS && told.length < n, `${told.length} of ${n}`)
+  left = 9
+  assert.deepEqual(await w.tick(), [], 'it has to work twice again')
+  assert.equal(new Set([...told, ...await w.tick()]).size, n)
+  assert.equal(w.sent.length, n, 'each once')
+})
+
+test('cut off again: told again at once after a reply, else after REPEAT_MS and at most TRIES_MAX times; one stopped for another reason does not wait for the network', async () => {
+  const w = cutOff(1), a = w.agents[0]
+  w.up = true
+  await w.tick()
+  assert.deepEqual(await w.tick(), ['0'])
+  const again = (reply) => { if (reply) a.replyAt = w.t + 10; a.netStopAt = w.t + 20 }
+  again(true)
+  assert.deepEqual([await w.tick(), await w.tick()], [[], ['0']])
+  for (let i = 1; i < TRIES_MAX; i++) {
+    again(false)
+    assert.deepEqual([await w.tick(), await w.tick(), await w.tick(REPEAT_MS - 3 * MIN)], [[], [], []], 'no reply')
+    await w.tick()
+    assert.deepEqual(await w.tick(), ['0'])
+  }
+  again(false)
+  for (let i = 0; i < 4; i++) assert.deepEqual(await w.tick(REPEAT_MS), [])
+  assert.deepEqual(w.limited, ['claude-code:0'], 'the user hears of it once')
+  w.up = false
+  w.agents.push(job('claude-code:busy', { tempStop: { at: w.t, retryAt: w.t + 30_000 } }))
+  assert.deepEqual(await w.tick(), ['busy'])
 })

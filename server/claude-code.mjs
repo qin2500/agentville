@@ -120,6 +120,10 @@ const POOL_ERRORS = [
   ['wait', says(String.raw`(?:Repeated )?529 Overloaded\b`)],
   ['wait', /^API Error: Connection dropped \(ECONNRESET\)/i], // "Check the gateway set in ANTHROPIC_BASE_URL"
 ]
+/** A request the network cut off (it was away, refused the connection or stalled, or the computer slept), as Claude Code words it: nothing is wrong with the login or the API. */
+const NET_ERROR = new RegExp(String.raw`^API Error: (?:Can.t reach the API server|Connection refused|No internet route|Unable to connect to API\. Check your internet|Connection lost (?:mid-response|before)|` +
+  String.raw`Your computer went to sleep|The response (?:stopped arriving|stalled)|Part of the response never arrived|upstream connection lost|stream stall timeout)\b`, 'i')
+export const netError = (text) => NET_ERROR.test(String(text || '').trim())
 const UNIT_MS = { h: 3600e3, m: 60e3, s: 1e3 }
 /** "(reset after 1h 13m 24s)", any part missing -> ms, or null. */
 function resetAfter(text) {
@@ -170,7 +174,7 @@ async function tailFacts(file, stamp, main = true) {
   if (hit?.stamp === stamp) return hit.facts
   const tail = await readTail(file, TAIL_BYTES).catch(() => null)
   const records = jsonLines(tail || '')
-  const facts = { evidence: readWaitEvidence(records, 'claude-code'), turnEnded: false, interrupted: false, apiError: false, apiErrorReason: '', cutOff: '', transcriptAt: 0, pendingAt: 0, promptAt: 0, promptIsPrep: false, cwd: '', terminated: false, apiErrorAt: 0, limit: null,
+  const facts = { evidence: readWaitEvidence(records, 'claude-code'), turnEnded: false, interrupted: false, apiError: false, apiErrorReason: '', cutOff: '', transcriptAt: 0, pendingAt: 0, promptAt: 0, promptIsPrep: false, cwd: '', terminated: false, apiErrorAt: 0, netErrorAt: 0, limit: null,
     // The last real reply, and what refused the login since (a refusal stands until a reply, whatever comes after it).
     replyAt: 0, replyModel: '', replyCopied: false, refusals: [], refusedModel: '', refusedReset: null, authRefusedAt: 0 }
   for (const r of records) {
@@ -208,6 +212,7 @@ async function tailFacts(file, stamp, main = true) {
     if (bookkeeping(r, main)) continue
     // The CLI writes a failed request as a synthetic assistant message carrying the error text.
     if (r.type === 'assistant' && r.isApiErrorMessage === true) {
+      if (netError(firstText(r.message?.content))) facts.netErrorAt = Date.parse(r.timestamp) || 0
       facts.cutOff = cutOffReason(firstText(r.message?.content))
       if (facts.cutOff) break
       facts.apiError = true
@@ -817,6 +822,8 @@ export async function scan(now = Date.now()) {
       limitDetail,
       ...loginFacts(f),
       ...poolStop(f, !working),
+      // Server-private (not in the API): when the network cut its last request off, if nothing came after that (0 = none).
+      netStopAt: working || ['done', 'stopped'].includes(state) ? 0 : f?.netErrorAt || 0,
       // Server-private (not in the API): when the job last stopped because its login was refused (0 = none), from the
       // scheduler record, else the failed request at the end of its transcript. Auto-switch reads it as evidence that
       // the account's login expired (autoswitch.mjs); a turn running now is not stopped.
@@ -883,6 +890,7 @@ export async function scan(now = Date.now()) {
       promptIsPrep: f.promptIsPrep,
       ...loginFacts(f),
       ...poolStop(f, !reg.running),
+      netStopAt: reg.running ? 0 : f.netErrorAt,
     }
     facts.push(agent)
     if (now - t.mtime < REST_MS) facts.push({ [SUBS]: subagentsOf(t, agent, isLive, now) })

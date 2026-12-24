@@ -27,7 +27,7 @@ const iso = (ms) => new Date(ms).toISOString()
 const RESET = Math.floor((NOW + 90 * MIN) / 1000) // seconds, as Claude Code writes it
 const SECRET = 'TOPSECRET conversation text'
 const FACTS = ['replyAt', 'replyModel', 'refusals', 'refusedModel', 'refusedReset']
-const POOL_FACTS = ['tempStop', 'poolDownAt']
+const POOL_FACTS = ['tempStop', 'poolDownAt', 'netStopAt']
 
 const user = (at, content = SECRET) => ({ type: 'user', timestamp: iso(at), message: { role: 'user', content } })
 const reply = (at, extra = {}) => ({ type: 'assistant', timestamp: iso(at), ...extra,
@@ -154,6 +154,24 @@ test('the pool: only a used-up quota is a refusal, with its model and its own re
     assert.deepEqual([f.replyAt, f.refusals, f.refusedModel, f.refusedReset], [ago(29), [], '', null], `neither a refusal nor a reply: ${text}`)
     const after = await factsOf(talk([reply(ago(29)), failed(ago(25), OUT), failed(ago(20), text)]))
     assert.deepEqual([after.refusals, after.refusedModel, after.refusedReset], [[ago(25)], ...(text === ADMIN ? ['', null] : ['opus', ago(25) + OUT_MS])], `the refusal before it stands, but the pool's own login is about no model: ${text}`)
+  }
+})
+
+test('netStopAt: when the network cut off the last request, in a job as in a session of its own; no other error, and nothing on the pool counts twice', async () => {
+  for (const text of ["Can't reach the API server — check your internet or DNS (ENOTFOUND)", "Can’t reach the API server — check your internet or DNS (EAI_AGAIN)", 'Connection refused — a firewall or proxy may be blocking it (ECONNREFUSED)',
+    'No internet route — check your connection or VPN (EHOSTUNREACH)', 'Unable to connect to API. Check your internet connection', 'Connection lost mid-response. The response above may be incomplete.', 'Connection lost before a response was produced. Try again.',
+    'Your computer went to sleep mid-response. The response above may be incomplete.', 'Your computer went to sleep before a response was produced. Try again.', 'The response stopped arriving. The response above may be incomplete.',
+    'The response stalled before a response was produced. Try again.', 'Part of the response never arrived. The response above may be incomplete.', 'upstream connection lost', 'stream stall timeout']) assert.equal(cc.netError(`API Error: ${text}`), true, text)
+  for (const text of [undefined, '', BUSY, EXCEED, OUT, ADMIN, DOWN, SLOW, LOADED, THROTTLE, 'API Error: Connection dropped (ECONNRESET). Check the gateway set in ANTHROPIC_BASE_URL', 'API Error: Server error mid-response. The response above may be incomplete.',
+    'API Error: Unable to connect to API: SSL certificate is not yet valid', 'Connection refused', 'I saw "API Error: Connection refused" in the log']) assert.equal(cc.netError(text), false, text)
+  const cut = failed(ago(20), 'API Error: Connection refused — a firewall or proxy may be blocking it (ECONNREFUSED)')
+  for (const make of [(records) => job(talk(records), ''), (records) => { const sid = talk(records); live(sid, 'idle'); return sid }]) {
+    const a = await agentOf(make([reply(ago(30)), failed(ago(25), OUT), cut]))
+    assert.deepEqual([a.netStopAt, a.tempStop, a.poolDownAt, a.replyAt, a.refusals], [ago(20), null, 0, ago(30), [ago(25)]], 'neither a refusal nor a reply')
+    for (const after of [user(ago(2)), reply(ago(2)), failed(ago(2), BUSY), failed(ago(2), OUT)]) assert.equal((await agentOf(make([cut, after]))).netStopAt, 0, 'something came after it')
+    const sid = make([cut])
+    live(sid, 'busy')
+    assert.equal((await agentOf(sid)).netStopAt, 0, 'it works')
   }
 })
 

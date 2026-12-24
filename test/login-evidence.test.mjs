@@ -213,6 +213,7 @@ test('pause: an agent told to go on just before it lifts is not told twice: only
     ['it answers', (a, t) => { a.replyAt = t; a.limitStopAt = 0 }, []],
     ['it is refused again', (a, t) => { a.limitStopAt = t }, []],
     ['it is throttled for long', (a, t) => { a.tempStop = { at: t, retryAt: t + H } }, []],
+    ['the network cuts it off', (a, t) => { a.netStopAt = t }, []],
     ["it is refused by the pool's own login", (a, t) => { a.poolDownAt = t }, []],
     ['it was throttled, and told again since', (a, t, told) => { told.asked = t }, []],
     ['its login is refused, which works after all', (a, t) => { a.authStopAt = t }, ['asked']],

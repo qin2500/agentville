@@ -19,10 +19,14 @@
  *   account change (SETTLE_MS); and not before the reset its own refusal named, unless that refusal is history
  *   (`over(agent)`: it was on the login before, or its limit was reset early). A pool that couldn't sign in to its own
  *   accounts names none: only once somebody gets a reply there, or the agent is on another login;
+ * - when the network cut it off (`netStopAt`): the network works again. That has to be known: from a reply any agent got since the
+ *   last such error, else from `online()`, and in two ticks in a row since it was cut off, as a moment of network would only
+ *   cost each a try;
  * - no handoff owns it (`owner(id, stopAt)` is 'pause': a non-terminal or done handoff, or a hand-back that
  *   already resumed it, means the handoff flow resumes it, never this module);
  * - it did not get a "continue" in the last REPEAT_MS: an agent that stops again right after one is left to the
- *   stale-login restart (autoswitch.mjs), or waits; at most one message per agent per REPEAT_MS on one login.
+ *   stale-login restart (autoswitch.mjs), or waits; at most one message per agent per REPEAT_MS on one login. One that
+ *   the network cut off again is told again before that if it got a reply in between.
  *
  * It also keeps count for EVERY automatic "continue", whoever sends it: `gate(ids)` first, which lets an agent through
  * while fewer than TRIES_MAX of them within TRIES_MS went without a reply. A reply, a switch or a reset of its limit starts
@@ -46,6 +50,8 @@ export const REPEAT_MS = 30 * 60e3
 /** After an account change, wait out Claude's credential cache before any "continue" (autoswitch.mjs). */
 export const SETTLE_MS = NUDGE_AFTER_SWITCH_MS
 export const MAX_TRIES = 3
+/** A reply shows that the network works for this long; `online()` is asked again after it, also between two messages. */
+export const NET_FRESH_MS = 60e3
 /** At most this many automatic "continue" without a reply per agent in TRIES_MS. */
 export const TRIES_MAX = 3
 export const TRIES_MS = 5 * 3600e3
@@ -54,14 +60,14 @@ export const STAGGER_MS = 2000
 /**
  * The agents stopped on the limit that this module may resume, ignoring usage: `[{ id, name, stopAt }]`. Pure. Also those
  * the pool throttled or a gateway failed (`tempStop`), or that it refused because it can't sign in to its own accounts
- * (`poolDownAt`): they too stay stopped until someone tells them.
+ * (`poolDownAt`), or whose last request the network cut off (`netStopAt`): they too stay stopped until someone tells them.
  * `told`: id -> when it last got a "continue".
  */
 export function stoppedAgents(agents, { told = {}, now = Date.now(), selfId = null, maxAgeMs = MAX_AGE_MS } = {}) {
   const seen = new Set()
   const out = []
   for (const a of agents || []) {
-    const stopAt = Number(a?.poolDownAt) || Number(a?.limitStopAt) || Number(a?.tempStop?.at) || 0
+    const stopAt = Number(a?.poolDownAt) || Number(a?.limitStopAt) || Number(a?.tempStop?.at) || Number(a?.netStopAt) || 0
     if (!(stopAt > 0) || seen.has(a.id) || problem(a, selfId)) continue
     if (now - stopAt > maxAgeMs || stopAt <= (told[a.id] || 0)) continue
     seen.add(a.id)
@@ -78,16 +84,18 @@ export function stoppedAgents(agents, { told = {}, now = Date.now(), selfId = nu
  * `deliverTo(id, text)`: resolves true when delivered; `log(entry)`: one fleet-log line (ids and statuses only).
  * `over(agent, told)`: the time (ms) its limit was reset, true when it may go on for another reason (it was refused on the login
  * before, others get replies), which doesn't clear its tries, or 0 while the refusal stands;
- * `early(agent)`: a "continue" now would be lost or refused (autoswitch.mjs has both);
+ * `early(agent)`: a "continue" now would be lost or refused (autoswitch.mjs has both); `online()`: the network works, by a plain
+ * request to the API;
  * `onLimit(id, { tries, retryAt })`: that agent reached TRIES_MAX, once until its count starts again.
  */
 export function createLimitResume({ dataDir, agents, canRequest, readingAt = () => 0, changedAt = () => 0, blocked = () => null,
-  holding = () => false, owner = () => 'pause', over = () => 0, early = () => false, onLimit = () => {}, deliverTo, selfId = null, log = () => {}, now = Date.now,
+  holding = () => false, owner = () => 'pause', over = () => 0, early = () => false, online = () => false, onLimit = () => {}, deliverTo, selfId = null, log = () => {}, now = Date.now,
   sleep = (ms) => new Promise((r) => setTimeout(r, ms)), repeatMs = REPEAT_MS, settleMs = SETTLE_MS, maxTries = MAX_TRIES,
   staggerMs = STAGGER_MS, text = RESUME_TEXT }) {
   const file = path.join(dataDir, 'limit-resume.json')
   let state = loadSync()
   let running = null
+  let netWorked = 0 // when the last tick found that it works, 0 if it didn't
   let saving = Promise.resolve()
 
   function loadSync() {
@@ -177,16 +185,27 @@ export function createLimitResume({ dataDir, agents, canRequest, readingAt = () 
     await save().catch(() => {})
   }
 
+  /** Now, if the network works, else 0. `all`: the scan's agents. */
+  async function netWorks(all) {
+    const lost = Math.max(0, ...all.map((a) => a.netStopAt || 0)), reply = Math.max(0, ...all.map((a) => a.replyAt || 0))
+    return (reply > lost && now() - reply < NET_FRESH_MS) || await safe(online, false) ? now() : 0
+  }
+
   async function tickOnce() {
+    const worked = netWorked
+    netWorked = 0
     if (!state.enabled || isHolding()) return []
     const t = now()
     const opts = () => ({ told: state.told, now: t, selfId })
     /** Those agents, each with what its refusal says now (`resetsAt`, `over`). */
+    let all = []
     const stopped = async (fresh) => {
-      const all = await list(fresh), byId = new Map(all.map((a) => [a.id, a]))
-      return Promise.all(stoppedAgents(all, opts()).map(async (s) => {
-        const a = byId.get(s.id)
-        if (!(a.poolDownAt > 0 || a.limitStopAt > 0)) return { ...s, resetsAt: a.tempStop.retryAt, over: 0 }
+      all = await list(fresh)
+      const byId = new Map(all.map((a) => [a.id, a]))
+      return Promise.all(stoppedAgents(all, opts()).map(async (one) => {
+        const a = byId.get(one.id), temp = !(a.poolDownAt > 0 || a.limitStopAt > 0) && a.tempStop
+        const s = { ...one, net: a.netStopAt === one.stopAt, replyAt: a.replyAt || 0 }
+        if (temp) return { ...s, resetsAt: temp.retryAt, over: 0 }
         // The pool's own login names no reset: only a reply there, or another login, ends that one.
         return { ...s, resetsAt: a.poolDownAt > 0 ? Infinity : a.refusedReset || 0, over: await safe(() => over(a, state.told[a.id] || 0), 0) }
       }))
@@ -200,17 +219,26 @@ export function createLimitResume({ dataDir, agents, canRequest, readingAt = () 
     if (t - change < settleMs) return []
     const readAt = Number(await safe(readingAt, 0)) || 0
     const due = (a) => readAt > a.stopAt // a reading taken since it stopped says there is room
-      && !(state.told[a.id] > change && t - state.told[a.id] < repeatMs) // stopped again soon after a "continue": once per outage
+      && !(state.told[a.id] > change && t - state.told[a.id] < repeatMs && !(a.net && a.replyAt > state.told[a.id])) // stopped again soon after a "continue": once per outage
       && !(a.resetsAt > t && !a.over)
       && ownerOf(a.id, a.stopAt) === 'pause' // a handoff owns it otherwise: only the hand-back resumes it
-    if (!first.some(due)) return []
+    const waiting = first.filter(due)
+    if (!waiting.length) return []
+    if (waiting.some((a) => a.net)) netWorked = await netWorks(all)
+    const reaches = (a) => !a.net || (netWorked > 0 && worked > a.stopAt)
+    if (!waiting.some(reaches)) return []
     // Re-check against a fresh scan: still stopped, still messageable.
-    const still = (await stopped(true)).filter(due)
+    const still = (await stopped(true)).filter((a) => due(a) && reaches(a))
     const may = new Set(await gate(still.map((a) => a.id)))
     const ready = still.filter((a) => may.has(a.id))
     const results = []
+    let checkedAt = now()
     for (const a of ready) {
       if (isHolding()) break
+      if (a.net && now() - checkedAt >= NET_FRESH_MS) { // many agents take a while
+        checkedAt = now()
+        if (!(netWorked = await netWorks(await list(false)))) break
+      }
       const prev = state.told[a.id] || 0
       if (results.length && staggerMs > 0) await sleep(staggerMs)
       const tries = state.tries[a.id]?.stop === a.stopAt ? state.tries[a.id] : { stop: a.stopAt, n: 0 }

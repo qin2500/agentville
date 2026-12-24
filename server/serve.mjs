@@ -738,14 +738,14 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
     blocked: async () => (await sampler.info()).blocked,
     // Not in the middle of a switch either: its restarts would cut the answer short.
     holding: () => usagePause.holding() || Boolean(sendingBlocked()) || dryRun() || account.isBusy(),
-    over: (a, told) => sampler.over(a, told), early: (a) => sampler.early(a),
+    over: (a, told) => sampler.over(a, told), early: (a) => sampler.early(a), online: () => account.accounts.reachable(),
     onLimit: (id, { tries, retryAt }) => raiseNotice([id], { title: 'No answer', message: `Told to continue ${tries} times without an answer. It is not asked again before ${new Date(retryAt).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })}; a message from you starts it sooner.` }),
     // A handoff in flight, done, or undone after the stop owns the agent: only the hand-back resumes it.
     owner: (id, since) => (handoffs?.inFlight(id) ? 'pending' : handoffs?.resumeOwner ? handoffs.resumeOwner(id, since) : 'pause'),
     deliverTo: async (id, text) => {
       if (usagePause.holding() || sendingBlocked() || dryRun()) return false
-      const { tempStop, poolDownAt } = privateFacts.get(id)?.evidence || {}
-      if (!limitStops.get(id) && !tempStop && !poolDownAt) return false // resumed since: its stop is gone from the fresh scan
+      const { tempStop, poolDownAt, netStopAt } = privateFacts.get(id)?.evidence || {}
+      if (!limitStops.get(id) && !tempStop && !poolDownAt && !netStopAt) return false // resumed since: its stop is gone from the fresh scan
       return deliverText(id, text, 'limit-resume')
     },
     log: (entry) => logFleet(entry) })
@@ -827,7 +827,7 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
     privateFacts = new Map(facts.map((f) => [f.id, { limitStop: f.limitStop && f.limitStopAt ? f.limitStop : null, handoffId: f.handoffId || null,
       runId: f.runId || null, sessionId: f.sessionId || null, transcriptFile: f.transcriptFile || null, liveSince: f.liveSince || 0,
       // Its last reply and its refusals since, for judging a login (login-evidence.mjs). Absent where no transcript is read.
-      ...(f.replyAt !== undefined && { evidence: { replyAt: f.replyAt, replyModel: f.replyModel, refusals: f.refusals, refusedModel: f.refusedModel, refusedReset: f.refusedReset, tempStop: f.tempStop, poolDownAt: f.poolDownAt } }) }]))
+      ...(f.replyAt !== undefined && { evidence: { replyAt: f.replyAt, replyModel: f.replyModel, refusals: f.refusals, refusedModel: f.refusedModel, refusedReset: f.refusedReset, tempStop: f.tempStop, poolDownAt: f.poolDownAt, netStopAt: f.netStopAt } }) }]))
     const keptIds = new Set(facts.map((f) => f.id))
     titles = results.flatMap((r) => (r.status === 'fulfilled' && r.value.titles) || []).filter((t) => !observers.isObserver(t.id))
       .filter((t) => keptIds.has(t.id) || (!removed.has(t.id) && now - (t.at || 0) <= QUIET_REMOVE_MS))

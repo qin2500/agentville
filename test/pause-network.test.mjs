@@ -87,6 +87,21 @@ scene('the network is away for a night and the login\'s token expires in it: eac
   assert.deepEqual([w.switches, w.active], [[], 'A'])
 })
 
+scene('the same with no pool, and one job had finished: nobody is asked before the network is back, and the finished one never', { todo: PENDING, pool: 'none', accounts: { A: acct({ five: 10, week: 20, tokenIn: H }), B: acct({ week: 100 }) } }, async (w) => {
+  const [finished, ...cut] = w.agents
+  finished.bucket = 'stalled'
+  const at = await away(w, 11 * H)
+  await until(w, 10 * MIN, () => working(w) === 3, 'every cut-off job at work again')
+  assert.deepEqual(told(w, at), [0, 1, 1, 1])
+  assert.deepEqual([cut.filter((a) => a.netStopAt).length, w.switches, w.active], [0, [], 'A'])
+})
+
+scene('back, but Anthropic doesn\'t say how much is used (a 403): one job is asked, and its answer starts the others, each told once', { todo: PENDING, accounts: { A: acct({ five: 10, week: 20, brokenIn: H }), B: acct({ week: 100 }) } }, async (w) => {
+  await back(w, await away(w, 2 * H))
+  await quiet(w)
+  assert.deepEqual([w.switches, w.active], [[], 'A'])
+})
+
 scene('the network goes away three times in two hours: each job is told once each time', { todo: PENDING }, async (w) => {
   for (let i = 0; i < 3; i++) {
     await back(w, await away(w, 10 * MIN))

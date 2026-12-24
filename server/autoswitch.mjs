@@ -55,6 +55,7 @@
  *   - past its reset and Anthropic answers in this tick (an expired token, which nobody renews while nobody works; a 403):
  *     nobody knows, so ONE agent is asked to go on (the probe). Its reply shows the account works, and its request renews
  *     the token. Meanwhile another account with room is taken, but not the pool, and no free reset is spent on a guess;
+ *     the same goes when the network was away for so long that the token expired and cut everybody off (`netStopAt`);
  *   - past its reset, Anthropic can't be reached: nothing is decided until it can.
  *
  * What a stop says is decided by login-evidence.mjs: only one on the login it is about counts. On an account it counts at
@@ -1139,7 +1140,8 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     if (u.error && state.stuck && !(state.outRead?.id === u.id && state.outRead.since === since) && lastGood?.id === u.id && lastGood.since === since) { state.outRead = lastGood; await save() }
     const kept = u.error && !seat.company && u.id && state.outRead?.id === u.id && state.outRead.since === since ? state.outRead : null
     const waiting = Boolean(state.stuck) || isHolding()
-    const checkNet = u.error && (worked || kept || waiting || await poolOk(at)) && typeof account.accounts.reachable === 'function'
+    const cutOff = up.some((a) => a.netStopAt > 0)
+    const checkNet = u.error && (worked || kept || waiting || cutOff || await poolOk(at)) && typeof account.accounts.reachable === 'function'
     const online = !u.unreachable && (!checkNet || await account.accounts.reachable().catch(() => false))
     if (!online || (lastTickAt && at - lastTickAt > NET_SETTLE_MS)) { state.netFailAt = at; await save() }
     lastTickAt = at
@@ -1181,14 +1183,15 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     view = { since, resetAt, answered }
     const limited = refused.filter((a) => !resetAt(a) && !answered(a)) // the rest is history: while it counted, one such job kept the whole fleet paused after the reset (2026-12-23)
     // Unreadable, and nothing known keeps it out: only a reply since shows that it works. Asked for (askOne) when nobody works who could give one.
-    const mark = Math.max(0, ...passed.map(([, t]) => t), ...refused.filter((a) => !refusedFor(a)).map(refusedAt)) || state.stuck?.at || at
+    const mark = Math.max(0, ...passed.map(([, t]) => t), ...refused.filter((a) => !refusedFor(a)).map(refusedAt), ...up.map((a) => a.netStopAt || 0)) || state.stuck?.at || at
     const open = Boolean(u.error) && online && !seat.company && !loginExpired && !stillOut && !limited.some((a) => !refusedFor(a))
     const replied = open && lastReplyOn(up, login) > mark
     await noteModels(u.id, { limited, up, login, u, at })
-    const idle = up.some((a) => a.limitStopAt > 0) && !up.some((a) => a.bucket === 'building')
+    const idle = (cutOff || up.some((a) => a.limitStopAt > 0)) && !up.some((a) => a.bucket === 'building')
     if (replied) latest.replied = true
-    // Not one that uses a model known to be out here: its answer would say nothing about the login.
-    else if (open && (waiting || idle)) asking = { up, login, due: mark, about: (a) => !limited.some((x) => refusedFor(x) === modelOf(a)), at }
+    // Not one that uses a model known to be out here: its answer would say nothing about the login. Nor, when only the network
+    // stopped some, one that it didn't: that one is done.
+    else if (open && (waiting || idle)) asking = { up, login, due: mark, about: (a) => (waiting || stoppedOnUse(a) || a.netStopAt > 0) && !limited.some((x) => refusedFor(x) === modelOf(a)), at }
     const blind = open && !replied && Boolean(waiting || (held && outNow(kept)))
     let limitAgents = limited.filter((a) => refusedAt(a) > (state.waitUntil || 0))
     if (state.waitUntil && at >= state.waitUntil) {
