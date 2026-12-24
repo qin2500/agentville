@@ -2,10 +2,10 @@
  * How full an account was when the fleet last worked on it, and whose limit a refusal was (autoswitch.mjs).
  *
  * An account that isn't in use is read now and then, and while Anthropic limits the usage checks not at all. Its last reading
- * can then be from before the fleet left it: it still says that half is left, the agents have used it up since, and the fleet would go back
- * to a full account and stand there. So the sampler notes at every tick what it knows of the active account, and an older
- * reading of it counts as at least that, until the window resets. A newer good reading always wins, also a lower one: the user
- * may have reset the account on claude.ai. The active account itself is judged by its own reading, never by this.
+ * can then be from before the fleet left it: it still says that half is left, but the agents have used that up, and the fleet
+ * would go back to a full account and stand there. So the sampler notes at every tick what it knows of the active account, and
+ * an older reading of it counts as at least that, until the window resets. A newer good reading always wins, also a lower one:
+ * the user may have reset the account on claude.ai. The active account itself is judged by its own reading, never by this.
  */
 const WINDOWS = { fiveHour: 5 * 3600e3, weekly: 7 * 24 * 3600e3 }
 const KEYS = Object.keys(WINDOWS)
@@ -13,7 +13,8 @@ const SAME_RESET_MS = 2 * 60e3 // two sources name one reset a little differentl
 
 /** When Anthropic sent that reading (ms), null when it doesn't say. */
 export const readAt = (x) => x?.receivedAt ?? x?.asOf ?? x?.checkedAt ?? null
-const sameReset = (a, b) => a > 0 && b > 0 && Math.abs(a - b) <= SAME_RESET_MS
+/** Do two reset times name the same one? */
+export const sameReset = (a, b) => a > 0 && b > 0 && Math.abs(a - b) <= SAME_RESET_MS
 /** The window that was known at `l.at` may still run: until its reset, or as long as one lasts at most. */
 const running = (l, k, now) => (l.resetsAt ?? l.at + WINDOWS[k]) > now
 

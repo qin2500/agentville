@@ -146,6 +146,9 @@ test('weekly per 5-hour ratio: measured, with a default and clamps', () => {
   assert.deepEqual(weeklyPerFive(s([[0, 5], [40, 5]])), { ratio: RATIO_MIN, from: 'samples' }, 'weekly flat: clamped up')
   assert.deepEqual(weeklyPerFive(s([[0, 5], [20, 45]])), { ratio: RATIO_MAX, from: 'samples' }, 'clamped down')
   // A 5-hour reset in the middle is skipped, not counted as a fall.
+  // Read again in a later window, that had been used meanwhile: more used, but not since the reading before.
+  const later = (five, week, h) => ({ at: h * 3600e3, five: { used: five, resetsAt: (h < 5 ? 5 : 10) * 3600e3 }, week: { used: week, resetsAt: 100 * 3600e3 } })
+  assert.deepEqual(weeklyPerFive([later(5, 10, 1), later(25, 14, 2), later(60, 60, 6), later(80, 64, 7)]), { ratio: 0.2, from: 'samples' })
   assert.deepEqual(weeklyPerFive(s([[80, 20], [95, 24], [0, 24], [10, 26]])), { ratio: 0.24, from: 'samples' })
   // The default is what the weekly projection uses when nothing is measured.
   const w = projectWeekly({ week: { used: 10, resetsAt: NOW + 6 * 86400e3 }, five: { used: 0, resetsAt: NOW + 5 * 3600e3, perHour: 50, state: 'lasts' }, now: NOW })

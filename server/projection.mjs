@@ -99,17 +99,18 @@ export function project(samples, now = Date.now(), { windowMs = FIVE_HOUR_MS } =
 
 /**
  * Weekly % per 5-hour % from the samples [{ at, five: { used }, week: { used } }]: the rises of both
- * between consecutive samples, summed, skipping any step where either window reset (the whole-percent
- * rounding cancels out within a run). `{ ratio, from: 'samples' | 'default' }`, clamped to
+ * between consecutive samples, summed, skipping any step where either window reset (its use fell, or it names another
+ * reset; the whole-percent rounding cancels out within a run). `{ ratio, from: 'samples' | 'default' }`, clamped to
  * [RATIO_MIN, RATIO_MAX]; RATIO_PRIOR until the 5-hour window has risen RATIO_MIN_FIVE % in the samples.
  */
 export function weeklyPerFive(samples) {
+  const other = (x, y) => x.resetsAt > 0 && y.resetsAt > 0 && Math.abs(x.resetsAt - y.resetsAt) > 120e3
   let dFive = 0, dWeek = 0
   for (let i = 1; i < samples.length; i++) {
     const a = samples[i - 1], b = samples[i]
     if (!a.five || !b.five || !a.week || !b.week) continue
     const df = b.five.used - a.five.used, dw = b.week.used - a.week.used
-    if (df < 0 || dw < 0) continue // a reset
+    if (df < 0 || dw < 0 || other(a.five, b.five) || other(a.week, b.week)) continue // a reset
     dFive += df; dWeek += dw
   }
   if (dFive < RATIO_MIN_FIVE) return { ratio: RATIO_PRIOR, from: 'default' }

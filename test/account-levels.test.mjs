@@ -246,6 +246,33 @@ test('early to an account that lasts: no low-priority one, no company seat, not 
   assert.equal(ask({ B: other(0, 94) }).action, 'none')
 })
 
+test('just arrived, and the first checks are refused: what was seen in an earlier stay moves nobody on', async (t) => {
+  // Left at 100 %, chosen again hours later, when that window has reset.
+  let s = rig(t, { usage: { A: u(100, 30, { fiveIn: H }), B: other(10, 50), C: third(10, 60) } })
+  await s.tick(); assert.equal(s.active, 'B')
+  s.t += 90 * MIN; s.real.A = { fiveHour: { used: 0, resetsAt: null }, weekly: w(30, 5 * DAY) }; s.real.B = other(99, 55)
+  await s.tick(); assert.equal(s.active, 'A')
+  s.held.add('A'); for (let i = 0; i < 4; i++) { await s.tick(); assert.equal((await s.sampler.projection()).fiveHour.state, 'gathering', 'on the page too') }
+  assert.deepEqual([s.active, s.went], ['A', ['B', 'A']], 'the samples are of a window that has ended')
+  // Read 20 minutes ago, when the agents used 5 % a minute. They have been elsewhere since.
+  s = rig(t, { usage: { A: u(10, 30), B: other(10, 50), C: third(10, 60) } })
+  for (let i = 0; i < 8; i++) { s.real.A = u(10 + 5 * i, 30 + i); await s.tick() }
+  s.held.add('A'); s.byHand('B'); s.t += 18 * MIN; s.real.B = other(99, 55)
+  await s.tick(); assert.equal(s.active, 'A')
+  for (let i = 0; i < 4; i++) await s.tick()
+  assert.deepEqual([s.active, s.went], ['A', ['A']], 'not counted on over the time without them')
+  s.held.clear(); s.real.A = u(97, 40); await s.tick()
+  assert.equal(s.active, 'C', 'a new reading counts')
+})
+
+test('its window resets while its reading is held over: it is empty now, not about to fill', async (t) => {
+  const s = rig(t, { usage: { A: u(40, 30, { fiveIn: 13 * MIN }), B: other(100, 50), C: third(100, 60) } })
+  for (let i = 0; i <= 11; i++) { s.real.A = u(40 + 5 * i, 30, { fiveIn: 13 * MIN }); await s.tick() } // nowhere to go, up to 95 %
+  s.held.add('A'); s.real.C = third(0, 60); s.t = NOW + 13 * MIN + 1e3
+  for (let i = 0; i < 3; i++) await s.tick()
+  assert.deepEqual([s.active, s.went], ['A', []])
+})
+
 test('auto-switch off: nothing moves, whatever is known', async (t) => {
   const s = rig(t, { usage: { A: u(97, 20), B: other(10, 30) }, enabled: false })
   await s.tick(); s.byHand('B'); s.real.B = other(100, 40); s.t += 10e3; s.refuse(NOW + 2 * H, s.t - 5e3)

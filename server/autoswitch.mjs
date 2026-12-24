@@ -188,7 +188,7 @@ import { REST_MS, stopReset } from './classify.mjs'
 import { ANSWER_MS, isStopped, problem } from './usage-pause.mjs'
 import { burnGrant, burnNotice, burnOver, onWebsite, ordinary, outcomeOf, planBurn, spent, triedNow } from './reset-burn.mjs'
 import { project, projectWeekly, weeklyPerFive, binding, RATIO_PRIOR } from './projection.mjs'
-import { atLeast, noteLevel, ownRefusal, readAt, sameLevel } from './account-levels.mjs'
+import { atLeast, noteLevel, ownRefusal, readAt, sameLevel, sameReset } from './account-levels.mjs'
 
 export const OUT_AT = 99 // % used: the account is really out (the only thing that moves us off a manual pick)
 export const SWITCH_AT = 95 // % used, either window: switch before the wall
@@ -1051,13 +1051,23 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
   /** The login that change brought in at `since`, for login-evidence.mjs. */
   const loginOf = (since, change) => ({ since, viaPool: Boolean(change?.viaPool), late: Boolean(change?.late), ...(change && { moves: change.moves }) })
 
-  /** The active account's pace from the samples: { fiveEtaMs (to a full 5-hour window, or null), perHour, ratio }. */
-  function paceOf(key, u, at) {
+  /**
+   * The 5-hour samples that say how fast the window of reading `u` fills, for project(): those of that same window. Without a new sample
+   * the last one can be of an earlier window: "full", hours after its reset. And while the reading is held over, none from before the
+   * fleet came here (`since`): the pace of an earlier stay says nothing about the time in between, so nothing is counted on for it.
+   */
+  function fiveOf(list, u, at, since) {
+    const now5 = fresh(u, at).fiveHour?.resetsAt
+    return list.filter((x) => x.five && (sameReset(x.five.resetsAt, now5) || (!x.five.resetsAt && !now5)) && !(u.stale && x.at <= since))
+      .map((x) => ({ at: x.at, used: x.five.used, resetsAt: x.five.resetsAt }))
+  }
+
+  /** The active account's pace from the samples: { fiveEtaMs (to a full 5-hour window, or null), perHour, ratio }. `since`: when the fleet came to it. */
+  function paceOf(key, u, at, since) {
     const list = samples.get(key) || []
-    const series = list.filter((x) => x.five).map((x) => ({ at: x.at, used: x.five.used, resetsAt: x.five.resetsAt }))
     if (!u.fiveHour || u.fiveHour.none) return { fiveEtaMs: null, perHour: 0, ratio: 0 }
     // Project from the reading itself when it is the newest thing we know (series ends at or before it).
-    const p = project(series, at)
+    const p = project(fiveOf(list, u, at, since), at)
     return { fiveEtaMs: p.state === 'runsOut' ? Math.max(0, p.at - at) : p.state === 'out' ? 0 : null, perHour: p.perHour ?? p.perHourAvg ?? 0, ratio: weeklyPerFive(list).ratio }
   }
 
@@ -1395,7 +1405,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     const net = network ? (await network.status()).current : { id: null, work: false }
     // A reading older than STALE_MS (a held-over one while rate-limited) is moved on to now at the local pace.
     const ageMs = u.stale && u.asOf ? Math.max(0, at - u.asOf) : 0
-    const pace = paceOf(key, u, at)
+    const pace = paceOf(key, u, at, since)
     // A window whose reset has passed counts as unused (a held-over reading can predate it): otherwise a stale 100 %
     // keeps "waiting for the 5-hour reset" alive past the reset and the stopped jobs get "continue" every tick.
     // Never on a company seat: its reading is taken as it is (companyBlock judges its age), or as none when unread.
@@ -2007,11 +2017,12 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
    */
   async function projection() {
     if ((await account.profile()) === 'pool') return null
-    if (latest && (await account.lastChangeAt()) > latest.at) { sample(); return { pending: true } }
+    const since = await account.lastChangeAt()
+    if (latest && since > latest.at) { sample(); return { pending: true } }
     if (!latest) return null
     const t = now(), list = samples.get(latest.id || 'personal') || []
     const series = (k) => list.filter((s) => s[k]).map((s) => ({ at: s.at, used: s[k].used, resetsAt: s[k].resetsAt }))
-    const fiveHour = latest.fiveHour?.none ? { used: 0, resetsAt: null, none: true, state: 'none' } : latest.fiveHour && { used: latest.fiveHour.used, resetsAt: latest.fiveHour.resetsAt, ...project(series('five'), t) }
+    const fiveHour = latest.fiveHour?.none ? { used: 0, resetsAt: null, none: true, state: 'none' } : latest.fiveHour && { used: latest.fiveHour.used, resetsAt: latest.fiveHour.resetsAt, ...project(fiveOf(list, latest, t, since), t) }
     const weekly = latest.weekly && { used: latest.weekly.used, ...projectWeekly({ week: latest.weekly, five: fiveHour, ratio: weeklyPerFive(list), samples: series('week'), now: t }) }
     const bind = binding(fiveHour, weekly)
     return { account: latest.id, saved: latest.saved, at: latest.at, error: latest.error, fiveHour, weekly, binding: bind, next: bind ? await nextAccount() : null }
