@@ -28,11 +28,11 @@ export function leftMessage(list, { nobody = false } = {}) {
   const n = list.length, one = n === 1, dead = list.filter((a) => !a.live).length, cut = list.filter((a) => a.net).length, who = namesOf(list)
   if (nobody) return `Usage may be back, but nothing tries it, as no agent that waits for it is running any more: ${who}. Open ${one ? 'it' : 'one'} and tell it to continue.`
   if (cut === n && dead === n) return one ? `The network cut off ${who}. It is no longer running, so it does not go on by itself. Open it and tell it to continue.`
-    : `The network cut off ${n} agents: ${who}. They are no longer running, so they do not go on by themselves. Open one and tell it to continue.`
+    : `The network cut off ${n} agents: ${who}. They are no longer running, so they do not go on by themselves. Open each one you still need and tell it to continue.`
   const what = !cut ? 'usage' : cut === n ? 'the network' : 'usage or the network'
   const told = one ? `${who} waited for ${what} and was not told to continue.` : `${n} agents waited for ${what} and were not told to continue: ${who}.`
   const why = !dead ? '' : one ? ' It is no longer running.' : dead === n ? ' They are no longer running.' : ` ${dead} of them ${dead === 1 ? 'is' : 'are'} no longer running.`
-  return `${told}${why} Open ${one ? 'it' : 'one'} and tell it to continue if you still need it.`
+  return `${told}${why} ${one ? 'Open it and tell it to continue if you still need it.' : 'Open each one you still need and tell it to continue.'}`
 }
 
 /** The agent that shows the names: one of the top agents at work, else any other visible one that runs. -> its id, or null. */
@@ -66,7 +66,7 @@ export function createLeftNotice({ agents: load, raise, shownAt, clear, crash = 
     const heard = new Set(left.filter(covered).map((a) => a.id))
     for (const a of mine) if (a.id !== to) for (const id of await raise([a.id], { title: LEFT_TITLE, message: ownMessage({ ...about(a.id, a), nobody }) })) heard.add(id)
     if (!to) return [...heard]
-    const names = new Map(shown ? [...last.names].filter(([id]) => { const a = byId.get(id); return a && !a.hidden && (!a.live || isStopped(a)) }) : [])
+    const names = new Map(shown ? [...last.names].filter(([id, x]) => { const a = byId.get(id); return a && !a.hidden && !(a.stoppedAt > (x.stopAt || x.since || 0)) && (!a.live || isStopped(a)) }) : [])
     for (const a of mine) names.set(a.id, a)
     const up = await raise([to], { title: LEFT_TITLE, message: leftMessage([...names].map(([id, a]) => about(id, a)), { nobody }) })
     for (const id of up) if (mine.some((a) => a.id === id)) heard.add(id)

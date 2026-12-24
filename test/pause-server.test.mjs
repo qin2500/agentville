@@ -30,7 +30,7 @@ const OUT = 'API Error: Request rejected (429) · [example/cc/claude-opus-0-0] Q
 const THROTTLED = 'API Error: Request rejected (429) · [example/cc/claude-opus-0-0] Rate limit exceeded (reset after 1m 7s)'
 const ADMIN = 'API Error: 503 Gateway upstream account authentication failed. A pool administrator must reconnect the account.'
 /** What the server knows of a job's login (claude-code.mjs): for its own modules, never for the page. */
-const PRIVATE = ['mayWait', 'ended', 'stoppedAt', 'promptAt', 'promptIsPause', 'liveSince', 'replyAt', 'replyModel', 'refusals', 'refusedModel', 'refusedReset', 'limitStopAt', 'limitText', 'limitDetail', 'authStopAt', 'tempStop', 'poolDownAt', 'netStopAt', 'evidence', 'transcriptFile', 'inbox']
+const PRIVATE = ['mayWait', 'ended', 'stoppedAt', 'personAt', 'liveSince', 'replyAt', 'replyModel', 'refusals', 'refusedModel', 'refusedReset', 'limitStopAt', 'limitText', 'limitDetail', 'authStopAt', 'tempStop', 'poolDownAt', 'netStopAt', 'evidence', 'transcriptFile', 'inbox']
 
 /**
  * A server on the pool since `w.since`, `ago` ms back. `jobs`: short -> when its process started, in ms after that change
@@ -678,30 +678,33 @@ test('15 jobs wait in a pause and Claude Code ends three of them: twelve go on, 
   const all4 = await w.notice(LEFT_TITLE), [[on, names], ...more] = all4.filter(([short]) => !dead.includes(short))
   assert.deepEqual(all4.filter(([short]) => dead.includes(short)).map(([short, message]) => [short, message]).sort(), dead.map((short) => [short, OWN]))
   assert.ok(on && !more.length, 'and one that runs')
-  assert.equal(names, `3 agents waited for usage and were not told to continue: ${dead[0]}, ${dead[1]} and ${dead[2]}. They are no longer running. Open one and tell it to continue if you still need it.`)
+  assert.equal(names, `3 agents waited for usage and were not told to continue: ${dead[0]}, ${dead[1]} and ${dead[2]}. They are no longer running. Open each one you still need and tell it to continue.`)
   await minutes(15)
   assert.deepEqual(await w.notice(LEFT_TITLE), all4, 'once')
   assert.ok(all.every((short) => w.got[short].filter(isContinue).length <= 1))
   assert.deepEqual(w.respawned(), [], 'nothing is started')
 })
 
-test('not named: a job somebody stopped since, one that came back in time (it is told), and one a person continued', async (t) => {
-  const { w, all, lift, minutes } = await pausedWorld(t, 8), [, , stopped, back, before, after, gone, again] = all
-  const person = (short) => fs.appendFileSync(path.join(w.home.home, 'projects', '-w', `${sid(short)}.jsonl`), JSON.stringify({ type: 'user', timestamp: new Date(w.now).toISOString(), message: { role: 'user', content: 'go on' } }) + '\n')
-  const continued = (short) => { person(short); w.pass(1000); w.waits(short, true); w.ends(short) }
+test('not named: a job somebody stopped since, one that came back in time (it is told), and one a person continued; an answer to a report or another session\'s message is no such thing', async (t) => {
+  const { w, all, lift, minutes } = await pausedWorld(t, 10), [, , stopped, back, before, after, gone, again, report, peer] = all
+  const person = (short, kind, content = 'go on') => fs.appendFileSync(path.join(w.home.home, 'projects', '-w', `${sid(short)}.jsonl`), JSON.stringify({ type: 'user', timestamp: new Date(w.now).toISOString(), message: { role: 'user', content }, ...(kind && { origin: { kind } }) }) + '\n')
+  const continued = (short, ...what) => { person(short, ...what); w.pass(1000); w.waits(short, true); w.ends(short) }
   w.ends(stopped, 'stopped')
   const file = w.home.files[again], old = JSON.parse(fs.readFileSync(file, 'utf8'))
   fs.writeFileSync(file, JSON.stringify({ ...old, state: 'stopped', updatedAt: new Date(w.since).toISOString() })) // stopped long before the pause and started again since
-  for (const short of [back, after, gone, again]) w.ends(short)
+  for (const short of [back, after, again]) w.ends(short)
   w.pass(MIN)
   continued(before)
+  continued(gone, undefined, PAUSE_TEXT) // its answer to the pause message
+  continued(report, 'task-notification')
+  continued(peer, 'peer')
   await lift()
   await minutes(2)
   w.waits(back)
   continued(after)
   await minutes(ANSWER_MS / MIN + 2)
   assert.deepEqual(w.got[back], [PAUSE_TEXT, RESUME_TEXT])
-  assert.deepEqual((await w.notice(LEFT_TITLE)).map(([short, message]) => ([gone, again].includes(short) ? message : message.split('. ')[0])).sort(), [`2 agents waited for usage and were not told to continue: ${gone} and ${again}`, OWN, OWN])
+  assert.deepEqual((await w.notice(LEFT_TITLE)).map(([short, message]) => ([gone, again, report, peer].includes(short) ? message : message.split('. ')[0])).sort(), [`4 agents waited for usage and were not told to continue: ${gone}, ${again}, ${report} and ${peer}`, OWN, OWN, OWN, OWN])
 })
 
 test('every job of a pause has ended: it goes on until the reset, then the user hears that nobody is left to ask; one that is opened ends it, and the others are named', async (t) => {
@@ -846,4 +849,19 @@ test('a job that the user has hidden is not named, be it before the end of the p
   const told = agents.filter((a) => a.notice?.title === LEFT_TITLE)
   assert.ok(told.some((a) => a.jobId === seen) && !told.some((a) => [before, after].includes(a.jobId)))
   assert.ok(told.every((a) => !/2 agents|3 agents/.test(a.notice.message)), 'only one is named')
+})
+
+test('the next notice does not name again one that the user has stopped since the last', async (t) => {
+  const { w, all, lift, minutes } = await pausedWorld(t, 7), [, , one, two, late] = all, named = async () => (await w.notice(LEFT_TITLE)).map(([, message]) => message).find((m) => !m.startsWith('Waited')).split('. ')[0]
+  for (const short of [one, two]) w.ends(short)
+  await lift()
+  await minutes(ANSWER_MS / MIN + 2)
+  assert.equal(await named(), `2 agents waited for usage and were not told to continue: ${one} and ${two}`)
+  const file = w.home.files[one]
+  fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, 'utf8')), state: 'stopped', updatedAt: new Date(w.now).toISOString() }))
+  w.fails(late, OUT, w.now)
+  w.ends(late)
+  w.pass(H)
+  for (let i = 0; i < 9; i++) { w.pass(MIN); w.reply(all[6]); await w.tick() }
+  assert.equal(await named(), `2 agents waited for usage and were not told to continue: ${two} and ${late}`)
 })

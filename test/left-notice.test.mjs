@@ -11,7 +11,7 @@ const dead = (name) => ({ name, live: false }), up = (name) => ({ name, live: tr
 test('at most five names, and whether they still run', () => {
   assert.equal(leftMessage([dead('A')]), 'A waited for usage and was not told to continue. It is no longer running. Open it and tell it to continue if you still need it.')
   assert.equal(leftMessage([up('A')]), 'A waited for usage and was not told to continue. Open it and tell it to continue if you still need it.')
-  assert.match(leftMessage([up('A'), dead('B')]), /^2 agents .* continue: A and B\. 1 of them is no longer running\. Open one /)
+  assert.match(leftMessage([up('A'), dead('B')]), /^2 agents .* continue: A and B\. 1 of them is no longer running\. Open each one you still need and tell it to continue\.$/)
   assert.match(leftMessage('ABCDE'.split('').map(dead)), /continue: A, B, C, D and E\. They are/)
   assert.match(leftMessage('ABCDEFG'.split('').map(dead)), /^7 agents .* continue: A, B, C, D, E and 2 more\. They are/)
   assert.ok(leftMessage(Array.from({ length: 200 }, () => dead('x'.repeat(200)))).length <= MAX_MESSAGE)
@@ -19,7 +19,7 @@ test('at most five names, and whether they still run', () => {
   assert.equal(leftMessage([dead('A'), dead('B')], { nobody: true }), 'Usage may be back, but nothing tries it, as no agent that waits for it is running any more: A and B. Open one and tell it to continue.')
   const cut = (name, live = false) => ({ name, live, net: true })
   assert.equal(leftMessage([cut('A')]), 'The network cut off A. It is no longer running, so it does not go on by itself. Open it and tell it to continue.')
-  assert.equal(leftMessage([cut('A'), cut('B')]), 'The network cut off 2 agents: A and B. They are no longer running, so they do not go on by themselves. Open one and tell it to continue.')
+  assert.equal(leftMessage([cut('A'), cut('B')]), 'The network cut off 2 agents: A and B. They are no longer running, so they do not go on by themselves. Open each one you still need and tell it to continue.')
   assert.match(leftMessage([cut('A'), cut('B', true)]), /^2 agents waited for the network and .*: A and B\. 1 of them is no longer running\. /)
   assert.match(leftMessage([cut('A'), dead('B')]), /^2 agents waited for usage or the network and .* They are no longer running\. /)
   assert.match(ownMessage(cut('A')), /^The network cut it off, and it is no longer running, so it does not go on by itself\. Open it /)

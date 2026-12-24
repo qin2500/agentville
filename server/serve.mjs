@@ -573,7 +573,7 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
     const f = privateFacts.get(a.id) || {}
     return { ...a, limitStopAt: limitStops.get(a.id)?.at || 0, limitText: limitStops.get(a.id)?.text || '', authStopAt: authStops.get(a.id) || 0,
       ...(f.limitStop && !a.limitStop && { limitStop: f.limitStop }), ...(f.handoffId && { handoffId: f.handoffId }),
-      ...f.evidence, ...(f.runId && { runId: f.runId }), ...(f.sessionId && { sessionId: f.sessionId }), ...(f.transcriptFile && { transcriptFile: f.transcriptFile }), ...(f.liveSince && { liveSince: f.liveSince }), ...(f.mayWait && { mayWait: f.mayWait }), ...(f.ended && { ended: true }), ...(f.stoppedAt && { stoppedAt: f.stoppedAt }), ...(f.promptAt && { promptAt: f.promptAt }), ...(f.promptIsPause && { promptIsPause: true }) }
+      ...f.evidence, ...(f.runId && { runId: f.runId }), ...(f.sessionId && { sessionId: f.sessionId }), ...(f.transcriptFile && { transcriptFile: f.transcriptFile }), ...(f.liveSince && { liveSince: f.liveSince }), ...(f.mayWait && { mayWait: f.mayWait }), ...(f.ended && { ended: true }), ...(f.stoppedAt && { stoppedAt: f.stoppedAt }), ...(f.personAt && { personAt: f.personAt }) }
   }
   // ---- the browser panel: agents' own browsers (agent-browsers.mjs), their live view (browser-relay.mjs), and URLs agents open (browser-open.mjs) ----
   /** The agent a CLI session id belongs to, as the gateway resolves callers: its id, a fork's session, or its run/session id. */
@@ -850,7 +850,7 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
       runId: f.runId || null, sessionId: f.sessionId || null, transcriptFile: f.transcriptFile || null, liveSince: f.liveSince || 0, mayWait: mayWait(f, now),
       // A background job without a process that wasn't replaced: Claude Code ends an idle one after an hour (usage-pause.mjs `isEnded`).
       ended: f.kind === 'job' && !f.live && !['replaced', 'superseded'].includes(f.lifecycle), stoppedAt: f.stoppedAt || 0,
-      promptAt: f.promptAt || 0, promptIsPause: f.promptIsPause === true,
+      personAt: f.personAt || 0,
       // Its last reply and its refusals since, for judging a login (login-evidence.mjs). Absent where no transcript is read.
       ...(f.replyAt !== undefined && { evidence: { replyAt: f.replyAt, replyModel: f.replyModel, refusals: f.refusals, refusedModel: f.refusedModel, refusedReset: f.refusedReset, tempStop: f.tempStop, poolDownAt: f.poolDownAt, netStopAt: f.netStopAt } }) }]))
     const keptIds = new Set(facts.map((f) => f.id))

@@ -252,9 +252,9 @@ export function createUsagePause({ dataDir, provider = 'claude', file: fileName 
       } else { state.resumed.push({ id: a.id, status: 'handoff' }); results.push({ id: a.id, status: 'handoff' }) }
     }
     const byId = new Map(current.map((a) => [a.id, a]))
-    // One without a process may also have been continued by a person: a reply to a prompt that wasn't the pause message.
+    // One without a process may also have been continued by a person: a reply to a prompt of theirs. What it says to a sub-agent's report is none.
     const atWork = (id) => {
-      const a = byId.get(id), told = toldAt(id), asked = a?.ended && a.promptAt > state.since && !a.promptIsPause ? a.promptAt : 0
+      const a = byId.get(id), told = toldAt(id), asked = a?.ended && a.personAt > state.since ? a.personAt : 0
       return (told > state.since && a?.replyAt > told || asked > 0 && a.replyAt > asked) && !isStopped(a)
     }
     for (const a of mine) if (atWork(a.id)) { state.resumed.push({ id: a.id, status: 'working' }); results.push({ id: a.id, status: 'working' }) }
@@ -314,7 +314,7 @@ export function createUsagePause({ dataDir, provider = 'claude', file: fileName 
         if (a?.live) gone.delete(d.id)
         else if (!gone.has(d.id)) gone.set(d.id, t)
         // A prompt alone may be a command like /compact, or was refused by the old login: only one that it works on, or a reply too.
-        if (toldAt(d.id) > d.at || (a?.promptAt > d.at && (a.replyAt > d.at || a.bucket === 'building'))) { gone.delete(d.id); state.deferred = state.deferred.filter((x) => x !== d); await save(); results.push({ id: d.id, status: 'working' }); continue }
+        if (toldAt(d.id) > d.at || (a?.personAt > d.at && (a.replyAt > d.at || a.bucket === 'building'))) { gone.delete(d.id); state.deferred = state.deferred.filter((x) => x !== d); await save(); results.push({ id: d.id, status: 'working' }); continue }
         if (a?.live ? t - d.at < deferMaxMs && await tooEarly(a) : t - gone.get(d.id) < ANSWER_MS) continue
         gone.delete(d.id)
       }

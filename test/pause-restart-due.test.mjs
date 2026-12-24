@@ -15,7 +15,7 @@ async function lifted(t, { due = ['b'], jobs = ['a', 'b'], stopped = [] } = {}) 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agv-restart-due-'))
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
   const w = { t: NOW - H, blocked: { why: 'all accounts low' }, changedAt: 0, due: new Set(due), sent: [], onSleep: null }
-  w.agents = jobs.map((id) => ({ id, name: id, role: 'lead', hidden: false, live: true, bucket: 'stalled', replyAt: NOW - 2 * H, promptAt: NOW - 3 * H, limitStopAt: stopped.includes(id) ? NOW - 2 * H : 0 }))
+  w.agents = jobs.map((id) => ({ id, name: id, role: 'lead', hidden: false, live: true, bucket: 'stalled', replyAt: NOW - 2 * H, personAt: NOW - 3 * H, limitStopAt: stopped.includes(id) ? NOW - 2 * H : 0 }))
   const agents = async () => w.agents.map((a) => ({ ...a })), now = () => w.t, sleep = async (ms) => { w.t += ms; await w.onSleep?.() }
   const early = async (a) => w.due.has(a.id), blocked = async () => w.blocked, canRequest = async () => true
   const deliver = (id, text, by) => { w.sent.push(`${id} ${text === RESUME_TEXT ? 'continue' : 'pause'}${by}`); return true }
@@ -113,13 +113,14 @@ test('a job that was stopped meanwhile is left alone, also when it is opened aga
 
 test('a job that was told something meanwhile is left alone, whoever told it', async (t) => {
   for (const [name, happens, told] of [
-    ['a message, and it works on it', (b, w) => Object.assign(b, { promptAt: w.t, bucket: 'building' }), false],
-    ['a message and its answer', (b, w) => Object.assign(b, { promptAt: w.t - 2000, replyAt: w.t - 1000 }), false],
-    ['a message, its answer, and then it was interrupted', (b, w) => Object.assign(b, { promptAt: w.t, replyAt: w.t - 1000 }), false],
+    ['a message, and it works on it', (b, w) => Object.assign(b, { personAt: w.t, bucket: 'building' }), false],
+    ['a message and its answer', (b, w) => Object.assign(b, { personAt: w.t - 2000, replyAt: w.t - 1000 }), false],
+    ['a message, its answer, and then it was interrupted', (b, w) => Object.assign(b, { personAt: w.t, replyAt: w.t - 1000 }), false],
     ['a "continue" from elsewhere', (b, w) => w.lr.noteSent(['b'], w.t), false],
-    ['only a command, like /compact', (b, w) => Object.assign(b, { promptAt: w.t }), true],
+    ['only a command, like /compact', (b, w) => Object.assign(b, { personAt: w.t }), true],
+    ['a sub-agent\'s report, and its answer to that', (b, w) => Object.assign(b, { promptAt: w.t - 2000, replyAt: w.t - 1000 }), true],
     ['only its answer to the pause message', (b, w) => Object.assign(b, { replyAt: w.t }), true],
-    ['a message that the old login refused', (b, w) => Object.assign(b, { promptAt: w.t - 1000, limitStopAt: w.t }), true]]) {
+    ['a message that the old login refused', (b, w) => Object.assign(b, { personAt: w.t - 1000, limitStopAt: w.t }), true]]) {
     const w = await lifted(t), b = w.job('b')
     await w.run(10 * MIN)
     await happens(b, w)
