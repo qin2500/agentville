@@ -50,6 +50,47 @@ test('the account can\'t be read after its reset: no other one is spent, and the
   assert.ok(works(w))
 })
 
+for (const late of [false, true]) test(`it can't be read for longer than those minutes, also over a restart: the last good reading, ${late ? 'a late one' : 'from before the reset'}, never says it is out; a refusal does`, async (t) => {
+  const w = world(t, { ids: ['A', 'B', 'C'], shows: late ? 3 * MIN : 0 })
+  await w.run((late ? 3 : 1) * MIN)
+  w.accounts.A.erroring = true
+  await w.run(20 * MIN)
+  w.start()
+  await w.run(20 * MIN)
+  assert.deepEqual([w.spent, moves(w)], [['A'], []])
+  Object.assign(w.accounts.A, { five: 100, fiveAt: w.t + 5 * H })
+  for (const a of w.agents) w.request(a)
+  assert.ok(w.agents[0].limitStopAt)
+  await w.run(3 * MIN)
+  assert.deepEqual([w.spent, moves(w)], [['A', 'B'], ['B']])
+})
+
+test('used before anyone was stopped, then unreadable: out for as long as a refusal since says, not for as long as the reading from before the reset did', async (t) => {
+  const w = world(t, { stopped: [], accounts: { B: { resets: null } } })
+  await w.minute()
+  assert.deepEqual(w.spent, ['A'])
+  Object.assign(w.accounts.A, { erroring: true, five: 100, fiveAt: w.t + 30 * MIN })
+  for (const a of w.agents) w.request(a)
+  await w.run(5 * MIN)
+  assert.equal(w.state(), 'paused')
+  await w.run(30 * MIN)
+  w.accounts.B.resets = resets()
+  await w.run(5 * MIN)
+  assert.deepEqual([w.spent, moves(w)], [['A'], []])
+})
+
+test('the week ended by itself and reads as unused, with no end; the refusal named none: unreadable after that, it stays over', async (t) => {
+  const w = world(t, { stopped: [], accounts: { A: { five: 0, week: 100, weekIn: 10 * MIN, unnamed: true, resets: null }, B: { resets: null } }, answer: () => 5 * MIN })
+  for (const a of w.agents) w.request(a)
+  await w.run(11 * MIN)
+  assert.equal(w.state(), 'running')
+  w.accounts.B.resets = resets()
+  w.accounts.A.erroring = true
+  await w.run(15 * MIN)
+  assert.deepEqual([w.spent, moves(w)], [[], []])
+  assert.ok(works(w))
+})
+
 test('nor does an old reading move them: not to an account that is reset by itself, nor off for a pace from before', async (t) => {
   const w = world(t, { shows: 8 * MIN, accounts: { B: { fiveIn: 3 * MIN } } })
   await w.run(H)

@@ -459,6 +459,11 @@ const RESET_DROP = 5 // usage never falls within a window: this many points less
 const WINDOW_MS = { fiveHour: 5 * 3600e3, weekly: 7 * 24 * 3600e3 }
 /** The window a harness limit string names: 'weekly', 'fiveHour', or null when it names none. */
 const limitWindow = (text) => (/\bweekly\b/i.test(text) ? 'weekly' : /\b(session|5-hour|five-hour)\b/i.test(text) ? 'fiveHour' : null)
+/** Reading `x` with those `windows` that read as used up taken as unused: a free reset has cleared them since. Pure. */
+const refilled = (x, windows) => {
+  const old = windows.filter((k) => x?.[k]?.used >= RESET_OUT_AT)
+  return old.length ? { ...x, ...Object.fromEntries(old.map((k) => [k, { ...x[k], used: 0, resetsAt: null }])) } : x
+}
 /**
  * When the window that refused agent `a` was reset on the active account since (ms), so its stop says nothing any more; 0:
  * it wasn't. `u`: a good reading of that account; `seen`: { fiveHour, weekly }, when its usage was last seen dropping. The
@@ -1224,6 +1229,9 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     const loginExpired = loginDead(u) || tokenDead || authLate.length > 0
     if (loginExpired) latest.loginExpired = true // the dead-login notice (afterTick) sees every kind of evidence
     const authHit = loginExpired ? authStops.map((a) => a.id) : []
+    // A free reset refilled this account a moment ago: a window it cleared that still reads as used up is one from before it. What is refused since counts (`limited`).
+    const late = lateReset(at), cleared = late?.outcome === 'used' && late.id === u.id ? late.cleared || Object.keys(WINDOW_MS) : []
+    const sinceReset = (x) => refilled(x, cleared)
     // The active account's good readings while it is out or a job is stopped: usage dropping between two of them is a reset
     // (its own or a free one). Persisted, so a restart in between still sees it. `since`: only ever this stay on the account.
     if (readGood && u.id) {
@@ -1232,22 +1240,19 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
       const dropped = Object.keys(WINDOW_MS).filter((k) => !u[k]?.none && before?.[k]?.used - u[k]?.used >= RESET_DROP) // `none`: the reply left the window out
       // `early`: the week started again before its own end, so it was a free reset, which lifts one model's limit too.
       if (dropped.length) state.resetSeen = { ...seen, ...Object.fromEntries(dropped.map((k) => [k, at])), ...(dropped.includes('weekly') && before.weekly.resetsAt > at && { early: at }) }
-      lastGood = { id: u.id, since, fiveHour: u.fiveHour, weekly: u.weekly }
+      lastGood = sinceReset({ id: u.id, since, fiveHour: u.fiveHour, weekly: u.weekly })
       const next = state.stuck || stops.length || refused.length ? lastGood : undefined
       if (JSON.stringify(next) !== JSON.stringify(state.outRead)) { state.outRead = next; await save() }
     }
-    // A free reset refilled this account a moment ago: a window it cleared that still reads as used up is one from before it. What is refused since counts (`limited`).
-    const late = lateReset(at), cleared = late?.outcome === 'used' && late.id === u.id ? late.cleared || Object.keys(WINDOW_MS) : []
-    const sinceReset = (x) => { const old = cleared.filter((k) => x?.[k]?.used >= RESET_OUT_AT); return old.length ? { ...x, ...Object.fromEntries(old.map((k) => [k, { ...x[k], used: 0, resetsAt: null }])) } : x }
     // An active account that can't be read (see the top of this file). `held`: what its last good reading says now.
     const outNow = (x) => Boolean(hardOut(reserveFor(x, u.id, lowOf(list), company, reservesOf(list)), false, tuning))
     const held = kept && !loginExpired ? fresh(kept, at) : null
     const stillOut = Boolean(held && outNow(held))
-    const passed = held && !stillOut ? Object.keys(WINDOW_MS).filter((k) => kept[k]?.resetsAt <= at).map((k) => [k, kept[k].resetsAt]) : []
+    const passed = held && !stillOut ? Object.keys(WINDOW_MS).filter((k) => kept[k]?.resetsAt && kept[k].resetsAt <= at).map((k) => [k, kept[k].resetsAt]) : []
     // When what refused an agent was reset: by the refusal's own word, by the readings, or by the reset the last good one named.
     // One model's limit is no window of the reading: only a free reset can end it early, not the week's own end.
     const seen = { ...(state.resetSeen?.id === u.id && state.resetSeen), ...Object.fromEntries(passed) }
-    const good = readGood ? sinceReset(u) : held && !outNow(sinceReset(held)) ? sinceReset(held) : null
+    const good = readGood ? sinceReset(u) : held && !stillOut ? held : null
     const resetAt = (a) => {
       if (a.refusedReset && a.refusedReset <= at) return a.refusedReset
       const t = refusedAt(a)
@@ -1601,6 +1606,9 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
         // drops, and the week can keep its end.
         const done = now()
         state.resetSeen = { ...(state.resetSeen?.id === from && state.resetSeen), id: from, ...Object.fromEntries(cleared.map((k) => [k, done])) }
+        // Nor may the last good reading, from before the reset, say that it is out, however long none follows.
+        lastGood = refilled(lastGood, cleared)
+        state.outRead = refilled(state.outRead, cleared)
         state.last = { at, from, to: from, fromLabel: label, toLabel: label, why: 'free_reset', note: `free reset used on ${label || 'this account'}` }
         await save()
         return { action: 'none', why: 'free reset used', result: state.last }
