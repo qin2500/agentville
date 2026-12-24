@@ -117,6 +117,8 @@ const POOL_ERRORS = [
   ['admin', says('Gateway upstream account authentication failed')],
   ['wait', says('Service temporarily unavailable')],
   ['wait', says('Gateway timeout')],
+  ['wait', /^API Error: (504|524|530) \{.*"status":\1\b/is], // a server behind it didn't answer, as the one in front of it words that
+  ['wait', says(String.raw`\{"error":"Member authorization unavailable"`)],
   ['wait', says(String.raw`(?:Repeated )?529 Overloaded\b`)],
   ['wait', /^API Error: Connection dropped \(ECONNRESET\)/i], // "Check the gateway set in ANTHROPIC_BASE_URL"
 ]

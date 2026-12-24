@@ -129,6 +129,11 @@ test('poolError: each wording, on its own', () => {
     ['API Error: 529 Overloaded. This is a server-side issue, usually temporary', wait(null)],
     ['API Error: 503 [example/cc/claude-opus-0-0] Service temporarily unavailable (reset after 26s). This is a server-side issue, usually temporary', wait(26_000)],
     ['API Error: 504 [example/cc/claude-opus-0-0] Gateway timeout (reset after 1m 35s). This is a server-side issue', wait(95_000)],
+    ['API Error: 504 [example/cc/claude-opus-0-0] [example/cc/claude-opus-0-0] Gateway timeout (reset after 1m 35s). This is a server-side issue', wait(95_000)],
+    ['API Error: 504 {"type":"https://example.com/errors/504: Gateway time-out","status":504,"detail":"The origin web server did not respond in time"}', wait(null)],
+    ['API Error: 524 {"type":"https://example.com/errors/524: A timeout occurred","status":524,"detail":"The origin web server did not return a complete response"}', wait(null)],
+    ['API Error: 530 {"type":"https://example.com/errors/530","status":530}', wait(null)],
+    ['API Error: 503 {"error":"Member authorization unavailable"}. This is a server-side issue, usually temporary', wait(null)],
     ['API Error: Connection dropped (ECONNRESET). Check the gateway set in ANTHROPIC_BASE_URL, then try again.', wait(null)],
     ['API Error: 503 [example/cc/claude-opus-0-0] [503]: {"error":{"message":"Gateway upstream account authentication failed. A pool administrator must reconnect the affected provider accounts; try later"}}', { kind: 'admin' }],
     ['API Error: 503 Gateway upstream account authentication failed. A pool administrator must reconnect the accounts (reset after 1m 44s). This is a server-side issue', { kind: 'admin' }], // waiting doesn't help, whatever it says
@@ -140,7 +145,7 @@ test('poolError: each wording, on its own', () => {
   for (const [reset, ms] of [['1h13m24s', OUT_MS], ['2h', 120 * MIN], ['1h 5s', 3605_000], ['300ms', null], ['soon', null]]) {
     assert.equal(cc.poolError(`${R429}Rate limit exceeded (reset after ${reset})`).resetMs, ms, reset)
   }
-  for (const text of ['API Error: 500 {"type":"error"}', 'API Error: Request rejected (400)', 'I saw "API Error: Request rejected (429)" in the log', 'The build says Quota exhausted for opus',
+  for (const text of ['API Error: 500 {"type":"error"}', 'API Error: 504 {"type":"error","status":500}', 'API Error: 400 {"detail":"\\"status\\":504"}', 'API Error: Request rejected (400)', 'I saw "API Error: Request rejected (429)" in the log', 'The build says Quota exhausted for opus',
     'Fixed the "Gateway timeout" on the page', 'It said this is not your usage limit', "You've hit your weekly limit", '', null, undefined, 429, {}]) assert.equal(cc.poolError(text), null, String(text))
 })
 
