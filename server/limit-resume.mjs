@@ -185,6 +185,10 @@ export function createLimitResume({ dataDir, agents, canRequest, readingAt = () 
   const namesLater = (a) => state.enabled && stopReset(a) > now()
     && stoppedAgents([a], { told: state.told, now: now(), selfId, ended: true, known: state.gone }).some((x) => !(state.left[x.id] >= x.stopAt) && ownerOf(x.id, x.stopAt) === 'pause')
 
+  /** Does `a` wait without a process? `settled`: only if it was seen like that for ANSWER_MS (else maybe in the middle of a restart), or named since. */
+  const stranded = (a, settled = false) => stoppedAgents([a], { told: state.told, now: now(), selfId, ended: true, known: state.gone })
+    .some((x) => (!settled || state.left[x.id] >= x.stopAt || now() - state.gone[x.id]?.at >= ANSWER_MS) && ownerOf(x.id, x.stopAt) === 'pause')
+
   /** Of these agents, the ones that may get an automatic "continue" now (see the top of this file). Never throws. */
   async function gate(ids) {
     const t = now(), byId = new Map((await list(true)).map((a) => [a.id, a]))
@@ -350,5 +354,5 @@ export function createLimitResume({ dataDir, agents, canRequest, readingAt = () 
     await save()
     return info()
   }
-  return { tick, gate, count, noteSent, noteLeft, namesLater, unnote, noting, info, setEnabled }
+  return { tick, gate, count, noteSent, noteLeft, namesLater, stranded, unnote, noting, info, setEnabled }
 }

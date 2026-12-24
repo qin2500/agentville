@@ -277,7 +277,7 @@ const refused = (id, at, reset = null, extra = {}) => { const model = extra.repl
 /** The sampler on the pool with these agents; `probed`: whom it asked, `notices`: what it said. */
 function onThePool(agents, extra = {}) {
   const probed = [], notices = []
-  const r = rig({ active: 'pool', profile: 'pool', list: LIST, usage: ALL_OUT, agents, ...extra, sampler: { probe: async (id) => { probed.push(id.slice(12)); return extra.reach?.(id) ?? true }, notice: async (ids, n) => { notices.push({ ids, at: r.env.at, ...n }); return extra.heard?.(ids) ?? ids } } })
+  const r = rig({ active: 'pool', profile: 'pool', list: LIST, usage: ALL_OUT, agents, ...extra, sampler: { probe: async (id) => { probed.push(id.slice(12)); return extra.reach?.(id) ?? true }, notice: async (ids, n) => { notices.push({ ids, at: r.env.at, ...n }); return extra.heard?.(ids) ?? ids }, ...(extra.lost && { lost: extra.lost }) } })
   /** One tick `ms` later. -> [the pool is out, the fleet has nowhere to go] */
   r.tick = async (ms = 0) => { r.env.at += ms; await r.sampler.tick(); return [r.sampler.reading().out, Boolean((await r.sampler.info()).blocked)] }
   return { ...r, probed, notices }
@@ -451,6 +451,27 @@ test('a pool that is out is not entered again before the reset it named, or with
       assert.equal(r.calls.length, 0)
       await r.tick(MIN)
       assert.deepEqual(r.calls.map((c) => c.body.to), ['pool'])
+    } finally { r.done() }
+  }
+})
+
+test('the same once the jobs that it refused have ended: 45 minutes after it could not sign in to its own accounts, as long as before after a quota', async () => {
+  const down = job('j1', { bucket: 'stalled', replyAt: NOW - H, poolDownAt: NOW - 2 * MIN })
+  for (const [name, agents, back] of [
+    ['its own accounts', [down], PROBE_EVERY_MS - 2 * MIN],
+    ['a quota that names no reset', [refused('j1', NOW - 2 * MIN)], POOL_STOP_MS - 2 * MIN],
+    ['its own accounts, then such a quota', [down, refused('j2', NOW - MIN)], POOL_STOP_MS - MIN],
+    ['such a quota, then its own accounts', [{ ...down, poolDownAt: NOW - MIN }, refused('j2', NOW - 2 * MIN)], PROBE_EVERY_MS - MIN],
+  ]) {
+    const r = onThePool(agents, { lost: (a) => !a.live })
+    try {
+      assert.deepEqual((await r.tick())[0], true, name)
+      r.env.agents = agents.map((a) => ({ ...a, live: false, liveSince: 0 }))
+      assert.deepEqual((await r.tick(MIN))[0], true, `${name}: still out for them`)
+      const out = u(w(100, 9 * H), w(OUT_AT, 3 * DAY))
+      Object.assign(r.env, { active: 'A', profile: 'personal', reading: out, changeAt: r.env.at, agents: [job('j3')], usage: new Map([['A', out], ['B', out], ['L', LOW_OUT]]) })
+      while (!r.calls.length && r.env.at < NOW + 6 * H) await r.tick(MIN)
+      assert.deepEqual([(r.env.at - NOW) / MIN, r.calls.map((c) => c.body.to)], [back / MIN, ['pool']], name)
     } finally { r.done() }
   }
 })

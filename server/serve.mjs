@@ -546,7 +546,7 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
     // The scan's agents plus, privately, when each job's scheduler record last said the harness limit (claude-code.mjs).
     agents: async () => agentsOf('claude'),
     // A stale-login nudge skips agents in a non-terminal handoff (§3.6).
-    nudge: (ids, opts) => nudgeAgents(ids.filter((id) => !handoffs?.inFlight(id)), opts), holding: () => usagePause.holding(), paused: (id) => usagePause.has(id), lost: (a) => usagePause.lost(a),
+    nudge: (ids, opts) => nudgeAgents(ids.filter((id) => !handoffs?.inFlight(id)), opts), holding: () => usagePause.holding(), paused: (id) => usagePause.has(id), lost: (a) => usagePause.lost(a), stranded: (a, settled) => limitResume.stranded(a, settled),
     nobody: (agents) => tellLeft(agents, { nobody: true }),
     // Nobody works who could show that requests work again: one agent is asked to go on, also during a pause.
     probe: async (id) => {
