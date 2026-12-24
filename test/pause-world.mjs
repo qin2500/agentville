@@ -12,7 +12,7 @@ import path from 'node:path'
 import { createAccount } from '../server/account.mjs'
 import { createSampler, limitModel, roomNow } from '../server/autoswitch.mjs'
 import { netError } from '../server/claude-code.mjs'
-import { createUsagePause, RESUME_TEXT } from '../server/usage-pause.mjs'
+import { createUsagePause, quietOnly, RESUME_TEXT } from '../server/usage-pause.mjs'
 import { createLimitResume, stoppedAgents } from '../server/limit-resume.mjs'
 
 export const NOW = 1_800_000_000_000
@@ -163,13 +163,15 @@ export function createWorld({ accounts, active = 'A', pool = 'none', poolBackIn 
   const loginOf = (a) => (a.env === 'pool' ? 'pool' : w.before && t < w.before.at + CRED_CACHE_MS && a.liveSince < w.before.at ? w.before.login : w.login)
   /** Quiet for long, it rests (the server's own classify.mjs says when), and nobody tells it to go on. */
   const rests = (a) => {
-    const { bucket, reason } = classify({ ...a, lifecycle: 'idle', lastActivityAt: Math.max(a.turnEnds || 0, a.recordAt || 0, a.replyAt || 0, a.liveSince || 0) }, t)
-    return bucket === 'resting' && { bucket, reason }
+    const fact = { ...a, lifecycle: a.done ? 'done' : 'idle', lastActivityAt: Math.max(a.turnEnds || 0, a.recordAt || 0, a.replyAt || 0, a.liveSince || 0) }, { bucket, reason } = classify(fact, t)
+    return bucket === 'resting' && { bucket, reason, quietOnly: quietOnly(fact, t) }
   }
   /** As claude-code.mjs shows a job: no stop while a turn runs, also one that is about to be refused; its refusals stand. */
   const shown = (a) => ({ ...Object.fromEntries(Object.entries(a).filter(([k]) => !SECRET.has(k))), refusals: [...a.refusals], ...(a.poolDownAt && { refusedModel: '', refusedReset: null }), ...rests(a),
     ...(a.answering && { bucket: 'building', limitStopAt: 0, limitText: '', authStopAt: 0, tempStop: null, poolDownAt: 0, netStopAt: 0 }) })
   const scan = async () => w.agents.map(shown)
+  /** The jobs as the server sees them now. */
+  w.scan = scan
   /** The scheduler parked it: a limit, a refused login, a throttled request or a pool that is disconnected. */
   const parked = (a) => Boolean(a.limitStopAt || a.authStopAt || a.tempStop || a.poolDownAt)
   /**
@@ -373,7 +375,7 @@ export function createWorld({ accounts, active = 'A', pool = 'none', poolBackIn 
     const gate = async (ids) => (w.lr.gate ? w.lr.gate(ids) : ids)
     w.sampler = createSampler({ dataDir, account, network: null, agents: agentsNow, now, sleep,
       freeReset: freeReset && { spend: ask(async (id) => { const r = await freeReset(w, id); if (r.outcome === 'used' && id === w.login) for (const a of w.agents) a.clearedAt = t; return r }) },
-      holding: () => w.pause.holding(), notice: ask((ids, input) => { w.notices.push({ type: 'agents', ids: [...ids], ...input, at: t }); for (const id of ids) w.shown.set(id, input); return ids }),
+      holding: () => w.pause.holding(), paused: (id) => w.pause.has(id), notice: ask((ids, input) => { w.notices.push({ type: 'agents', ids: [...ids], ...input, at: t }); for (const id of ids) w.shown.set(id, input); return ids }),
       unnotice: ask((ids, message) => ids.filter((id) => w.shown.get(id)?.message === message && w.shown.delete(id)).length), waits: (list) => stoppedAgents(list, { told: w.lr.info().told }),
       nudge: async (ids, { restarted = [] } = {}) => {
         if (w.pause.holding()) return []

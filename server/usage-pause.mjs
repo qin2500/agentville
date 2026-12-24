@@ -41,6 +41,7 @@ import fs from 'node:fs'
 import fsp from 'node:fs/promises'
 import path from 'node:path'
 import { writeAtomic } from './accounts.mjs'
+import { classify } from './classify.mjs'
 import { providerOfAgent } from './providers/contract.mjs'
 
 export const STAGGER_MS = 2000
@@ -77,6 +78,9 @@ export function problem(a, selfId, provider = 'claude') {
   if (a.bucket === 'resting' || a.bucket === 'done' || a.done) return 'resting'
   return ''
 }
+
+/** Does the scan's fact `a` rest only because it has been quiet for a day (classify.mjs asks for that first)? Not finished, stopped, closed or replaced, nor a teammate, which rests sooner. */
+export const quietOnly = (a, now = Date.now()) => a.kind !== 'teammate' && classify(a, now).bucket === 'resting' && classify({ ...a, lastActivityAt: now }, now).bucket !== 'resting'
 
 /** Top-level live agents to tell to pause: `[{ id, name }]`. Pure. */
 export function pauseTargets(agents, selfId = null, provider = 'claude') {
@@ -333,6 +337,8 @@ export function createUsagePause({ dataDir, provider = 'claude', file: fileName 
   }
   /** True while the fleet is paused (or being resumed): automated nudgers must do nothing. */
   const holding = () => state.enabled && state.state !== 'running'
+  /** Does this agent wait for the end of a pause: on the list of the one that is on now, or kept waiting after it (`deferred`)? From the saved state, so also after a restart. */
+  const has = (id) => (state.state !== 'running' && state.agents.some((a) => a.id === id)) || state.deferred.some((d) => d.id === id)
 
-  return { tick, info, setEnabled, holding }
+  return { tick, info, setEnabled, holding, has }
 }

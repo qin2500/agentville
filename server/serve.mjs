@@ -57,7 +57,7 @@ import { agyDir as agyDirOf, defaultHome as agyHome } from './gemini/scan.mjs'
 import { createSampler, roomNow } from './autoswitch.mjs'
 import { onLoginFrom } from './login-evidence.mjs'
 import { createSubLimitNudger } from './sub-limit.mjs'
-import { createUsagePause, RESUME_TEXT } from './usage-pause.mjs'
+import { createUsagePause, quietOnly, RESUME_TEXT } from './usage-pause.mjs'
 import { createLimitResume, stoppedAgents } from './limit-resume.mjs'
 import { loadActedStops } from './acted-stops.mjs'
 import { loadPoolPressure } from './pool-pressure.mjs'
@@ -539,7 +539,7 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
     // The scan's agents plus, privately, when each job's scheduler record last said the harness limit (claude-code.mjs).
     agents: async () => agentsOf('claude'),
     // A stale-login nudge skips agents in a non-terminal handoff (§3.6).
-    nudge: (ids, opts) => nudgeAgents(ids.filter((id) => !handoffs?.inFlight(id)), opts), holding: () => usagePause.holding(),
+    nudge: (ids, opts) => nudgeAgents(ids.filter((id) => !handoffs?.inFlight(id)), opts), holding: () => usagePause.holding(), paused: (id) => usagePause.has(id),
     // Nobody works who could show that requests work again: one agent is asked to go on, also during a pause.
     probe: async (id) => {
       if (sendingBlocked() || dryRun() || handoffs?.inFlight(id) || !(await limitResume.gate([id])).length) return false
@@ -571,7 +571,7 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
     const f = privateFacts.get(a.id) || {}
     return { ...a, limitStopAt: limitStops.get(a.id)?.at || 0, limitText: limitStops.get(a.id)?.text || '', authStopAt: authStops.get(a.id) || 0,
       ...(f.limitStop && !a.limitStop && { limitStop: f.limitStop }), ...(f.handoffId && { handoffId: f.handoffId }),
-      ...f.evidence, ...(f.runId && { runId: f.runId }), ...(f.sessionId && { sessionId: f.sessionId }), ...(f.transcriptFile && { transcriptFile: f.transcriptFile }), ...(f.liveSince && { liveSince: f.liveSince }) }
+      ...f.evidence, ...(f.runId && { runId: f.runId }), ...(f.sessionId && { sessionId: f.sessionId }), ...(f.transcriptFile && { transcriptFile: f.transcriptFile }), ...(f.liveSince && { liveSince: f.liveSince }), ...(f.quietOnly && { quietOnly: true }) }
   }
   // ---- the browser panel: agents' own browsers (agent-browsers.mjs), their live view (browser-relay.mjs), and URLs agents open (browser-open.mjs) ----
   /** The agent a CLI session id belongs to, as the gateway resolves callers: its id, a fork's session, or its run/session id. */
@@ -841,7 +841,7 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
     limitStops = new Map(facts.filter((f) => f.limitStopAt).map((f) => [f.id, { at: f.limitStopAt, text: f.limitDetail || '' }]))
     authStops = new Map(facts.filter((f) => f.authStopAt).map((f) => [f.id, f.authStopAt]))
     privateFacts = new Map(facts.map((f) => [f.id, { limitStop: f.limitStop && f.limitStopAt ? f.limitStop : null, handoffId: f.handoffId || null,
-      runId: f.runId || null, sessionId: f.sessionId || null, transcriptFile: f.transcriptFile || null, liveSince: f.liveSince || 0,
+      runId: f.runId || null, sessionId: f.sessionId || null, transcriptFile: f.transcriptFile || null, liveSince: f.liveSince || 0, quietOnly: quietOnly(f, now),
       // Its last reply and its refusals since, for judging a login (login-evidence.mjs). Absent where no transcript is read.
       ...(f.replyAt !== undefined && { evidence: { replyAt: f.replyAt, replyModel: f.replyModel, refusals: f.refusals, refusedModel: f.refusedModel, refusedReset: f.refusedReset, tempStop: f.tempStop, poolDownAt: f.poolDownAt, netStopAt: f.netStopAt } }) }]))
     const keptIds = new Set(facts.map((f) => f.id))

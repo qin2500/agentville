@@ -725,12 +725,13 @@ export function blockedUntil({ active, activeUsage, saved, usage, now, onWork = 
  * `account`: createAccount(); `agents()`: the current scan's agents; `nudge(ids, { restarted })`: send "continue" to those jobs (serve.mjs;
  * `restarted`: agent ids just restarted on a compacted session, nudged even if their limit stop is no longer recorded);
  * `holding()`: true while the fleet is paused for usage (usage-pause.mjs): no "continue" nudge and no stale-login respawn then.
+ * `paused(id)`: true while that agent waits for the end of such a pause: it counts here then, however long it has been quiet;
  * `probe(id)`: send that one agent "continue", also while the fleet is paused; resolves true when it was delivered;
  * `notice(ids, { title, message })`: raise the agent notice (notify.mjs) on those agents (a dead login, nowhere to go);
  * `unnotice(ids, message)`: clear it from those that still show that message (the account was signed in again);
  * `waits(agents)`: those of them that stopped and nobody has told to go on since, `[{ stopAt }]` (limit-resume.mjs stoppedAgents).
  */
-export function createSampler({ dataDir, provider = 'claude', file: fileName = 'autoswitch.json', tuning = {}, account, agents, network, nudge = null, probe = null, notice = null, unnotice = null, waits = () => [], freeReset = null, holding = () => false, now = Date.now, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) }) {
+export function createSampler({ dataDir, provider = 'claude', file: fileName = 'autoswitch.json', tuning = {}, account, agents, network, nudge = null, probe = null, notice = null, unnotice = null, waits = () => [], freeReset = null, holding = () => false, paused = () => false, now = Date.now, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) }) {
   const file = path.join(dataDir, fileName)
   const T = { SWITCH_AT, ...tuning }
   const decideT = (o) => decide({ ...o, tuning })
@@ -743,6 +744,13 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
   let view = null // the login the last tick looked at, and when what refused an agent on it was reset (over)
   let lastGood = null // the last good reading of the active account, as state.outRead
   const isHolding = () => { try { return Boolean(holding()) } catch { return false } }
+  /**
+   * The agents of a scan that take part in what is decided here: live and not resting. An agent told to wait is quiet until the
+   * pause ends, and after a day it rests (classify.mjs) although it still waits. While the pause has it on its list (`paused(id)`,
+   * usage-pause.mjs) it goes on to count: the user hears of the outage, one is asked after the reset, and the account to move to
+   * has the models they use. Not one that rests for another reason too, such as a finished one (`quietOnly`).
+   */
+  const present = (scan) => (scan || []).filter((a) => a?.live).map((a) => (a.bucket === 'resting' && a.quietOnly && paused(a.id) ? { ...a, bucket: 'waiting' } : a)).filter((a) => a.bucket !== 'resting')
 
   async function load() {
     if (state) return state
@@ -1043,7 +1051,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     // With a model out only those refused one are, until they get a reply, also when the network or a throttle stopped them since;
     // not those that something else stopped: they work all the time, and a switch lifts it until the refused ones are refused again.
     // One from the future is none (the clock was set back).
-    const live = (await scanned()).filter((a) => a.live && a.bucket !== 'resting'), stops = stuck ? live.filter(state.stuck ? isStopped : (a) => isStopped(a) && refusedAt(a) > 0 && refusedFor(a)) : [], was = state.stuckNotice?.at <= at ? state.stuckNotice : null
+    const live = present(await scanned()), stops = stuck ? live.filter(state.stuck ? isStopped : (a) => isStopped(a) && refusedAt(a) > 0 && refusedFor(a)) : [], was = state.stuckNotice?.at <= at ? state.stuckNotice : null
     const again = state.stuck && was?.free > 0 && live.some((a) => a.replyAt > was.free)
     if (was && (stuck ? was.free && !again : !was.free)) { was.free = stuck ? 0 : at; changed = true }
     if (was && stops.length && at - was.at < STUCK_JOIN_MS) { Object.assign(was, { to: at, ids: [...new Set([...was.ids, ...stops.map((a) => a.id)])] }); changed = true }
@@ -1167,7 +1175,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     if (state.tooBig && (since > (state.tooBig.at || 0) || (await headroomLeft()) > 0)) { delete state.tooBig; await save() } // a manual switch or room again: try again
     if (state.waitUntil && since >= (state.waitSetAt || 0)) { delete state.waitUntil; delete state.waitSetAt } // the account changed: the wait is moot
     const scan = await agents()
-    const up = scan.filter((a) => a.live && a.bucket !== 'resting')
+    const up = present(scan)
     // Stopped since the account changed, on either login; and refused on this one (login-evidence.mjs), which alone counts.
     const stops = up.filter((a) => (a.limitStopAt || 0) > since)
     const refused = up.filter((a) => stateOn(a, login) === 'stopped')
@@ -1176,7 +1184,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     // of the previous login (a refusal sooner went out on that one), and only while the active reading isn't a fresh
     // good one (a good reading means this login works). A process restarted since then counts only once its restart
     // has settled (a respawn can carry the old stop forward with a fresh time). The rest are the old
-    // login's, handled like stale limit stops.
+    // login's, handled like stale limit stops. Not `present`: an old one lapses when its job rests, and only then, or nobody would be asked after the reset.
     const authStops = scan.filter((a) => a.live && a.bucket !== 'resting' && (a.authStopAt || 0) > since)
     const readGood = !u.error && !u.stale
     const settled = (a) => !(a.liveSince > since) || a.authStopAt > a.liveSince + RESTART_SETTLE_MS
@@ -1433,7 +1441,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     const list = await account.accounts.load(), saved = list.map((a) => a.id)
     const company = companyOf(list, provider)
     const net = network ? (await network.status()).current : { work: false }
-    const up = (await agents()).filter((a) => a.live && a.bucket !== 'resting'), login = loginOf(await account.lastChangeAt(), await lastChange())
+    const up = present(await agents()), login = loginOf(await account.lastChangeAt(), await lastChange())
     const poolOut = await poolIsOut(up, login, at)
     latest = { id: 'pool', pool: true, at, out: poolOut }
     // A reset the pool names can't be checked. Refused again after one: the agent may go on after the next, but it doesn't start
@@ -1641,9 +1649,10 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
   async function raiseNotice(text, stoppedIds, scan) {
     const live = (scan || []).filter((a) => a && a.live)
     let ids = [...new Set([...stoppedIds, ...live.filter((a) => a.self).map((a) => a.id)])]
+    const there = present(live)
     for (const role of ['boss', 'lead', 'solo']) {
       if (ids.length) break
-      ids = live.filter((a) => a.role === role && a.bucket !== 'resting').map((a) => a.id)
+      ids = there.filter((a) => a.role === role).map((a) => a.id)
     }
     if (!ids.length) return []
     try { return (await notice(ids, text)) || [] } catch { return [] }
@@ -1681,7 +1690,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
       d = decideOn(all.accounts)
     }
     // By choice (not off the work Wi-Fi's ban) never to an account that is out for most of the agents.
-    if (d.why === 'prefer' && d.action === 'switch' && mostOut(d.to, all.accounts.find((x) => x.id === d.to), (await agents()).filter((a) => a.live && a.bucket !== 'resting'), at)) return { action: 'none', why: 'its models are out' }
+    if (d.why === 'prefer' && d.action === 'switch' && mostOut(d.to, all.accounts.find((x) => x.id === d.to), present(await agents()), at)) return { action: 'none', why: 'its models are out' }
     const mine = all.accounts.find((x) => x.id === active)
     return d.action === 'switch' ? autoSwitch(d, active, at, { active: { id: active, fiveHour: mine?.fiveHour?.used ?? null, weekly: mine?.weekly?.used ?? null, ageMs: null }, limitHit: [] }, all) : d
   }
