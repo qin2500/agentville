@@ -37,6 +37,12 @@
  * exit. After the switch each job stopped by the refusal gets the one "continue" limit stops get, and the agent notice
  * says "Login for <account> expired; switched to <other>. Sign in again to use it."
  *
+ * A free limit reset that ends within a day is used up, not left to expire (reset-burn.mjs, burnTick; only while auto-switch is
+ * on): the fleet goes to such an account although others have room, runs it to its limit, moves on to the next one, and then the reset is spent on
+ * the one it left. On such an account none of the rules below that leave early applies (SWITCH_AT, the projection, OUT_AT, a rebalance,
+ * `prefer`); a dead login, the company rule, the ban on the work Wi-Fi and a refusal still do. An account picked by hand after
+ * this began stays until it is out; then this goes on. It moves nobody while no agent works.
+ *
  * A sign-in about to end (it can end within ENDING_SOON_MS: `signInBy` on the reading, login-ends.mjs): the account that
  * would be picked gives way to one that also has room and whose sign-in lasts. The user's own settings win: quarantine and
  * low priority come before the date, which only chooses between accounts they treat alike. In the last resort the most room
@@ -170,6 +176,7 @@ import { pickReset, refills } from './free-reset.mjs'
 import { CRED_CACHE_MS, lastAnswerOn, lastReplyOn, onLoginFrom, refusalsOf, refusedAt, stateOn } from './login-evidence.mjs'
 import { REST_MS, stopReset } from './classify.mjs'
 import { ANSWER_MS, isStopped, problem } from './usage-pause.mjs'
+import { burnGrant, burnNotice, burnOver, ordinary, outcomeOf, planBurn, spent, triedNow } from './reset-burn.mjs'
 import { project, projectWeekly, weeklyPerFive, binding, RATIO_PRIOR } from './projection.mjs'
 
 export const OUT_AT = 99 // % used: the account is really out (the only thing that moves us off a manual pick)
@@ -199,6 +206,10 @@ export const REBALANCE_MAX_FIVE = 80 // 5-hour % it may have used (no 5-hour lim
 export const REBALANCE_CHECK_MS = 15 * 60e3 // how often the sampler re-reads the other accounts for it
 export const STALE_LOGIN_MS = 10 * 60e3 // a limit stop this soon after a switch, with room left, means the job is still on the old login
 export { CRED_CACHE_MS }
+/** Claude Code answers within about 75 s, and two readings of the usage come on top. Nobody would move the agents meanwhile, so no tick waits longer for it. */
+export const BURN_SPEND_MS = 150e3
+export const BURN_LOOK_MS = 5 * 60e3
+const RESET_NOTICE_ID = 'agentville:free-reset' // free-reset-web.mjs NOTICE_ID: a notice that belongs to no agent
 /** Nudges after an account switch wait until this long after it: the cache plus a margin. */
 export const NUDGE_AFTER_SWITCH_MS = CRED_CACHE_MS + 5e3
 export const MODEL_HOP_MS = 3600e3 // a model-specific limit ("hit your Opus limit") moves accounts at most once per hour
@@ -492,6 +503,7 @@ export function roomNow({ profile, reading: r, changedAt }) {
   if (!r?.at || r.at < changedAt) return false
   if (r.replied) return true // unreadable, but an agent got a reply since its reset
   if (r.error || r.stale) return false
+  if (r.toLimit) return true // run to its limit for its free reset (reset-burn.mjs): the last percents are there to be used
   if (r.held) return false // a low-priority account down to its reserve (withReserve)
   if (r.companyBlock) return false // a company seat that may not be used (companyBlock) is never room
   return !(r.fiveHour?.used >= OUT_AT) && !(r.weekly?.used >= OUT_AT)
@@ -759,6 +771,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
   let latest = null // the latest reading { id, saved, at, fiveHour, weekly, error? }
   let running = null
   let lastTickAt = 0
+  let burnAt = null // the first look for free resets that end soon (burnTick)
   let asking = null // this tick found nobody who could show that requests work again: whom to ask (askOne)
   let away = false // this tick couldn't reach Anthropic, so it knows nothing new of the usage
   let view = null // the login the last tick looked at, and when what refused an agent on it was reset (over)
@@ -819,6 +832,8 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     const own = up.filter((a) => !a.live || !problem(a)) // one without a process: see needOf
     return own.filter((a) => { const m = modelOf(a); return m && !except.includes(m) && modelOutOn(id, x, m, at) }).length * 2 > own.length
   }
+  /** The jobs with a process, also those between two turns. */
+  const withProcess = (scan) => (scan || []).filter((a) => a?.live && ['', 'resting'].includes(problem(a)))
   /** The accounts to move to, for the agents `up`: without those that are out for most of them, or lack all of `need`; one that lacks some model is marked for decide. */
   const targetsOf = (usage, up, at, need = []) => new Map([...usage].filter(([id, x]) => !mostOut(id, x, up, at) && !(need.length && need.every((m) => modelOutOn(id, x, m, at))))
     .map(([id, x]) => [id, inUse(up).some((m) => modelOutOn(id, x, m, at)) ? { ...x, lacks: true } : x]))
@@ -1198,7 +1213,8 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     const list = await account.accounts.load(), saved = list.map((a) => a.id)
     const company = companyOf(list, provider)
     // `held`: a low-priority account down to its reserve: no room for anything automated (serve.mjs subLimitRoom).
-    latest = { ...u, at, held: Boolean(hardOut(reserveFor(u, u.id, lowOf(list), company, reservesOf(list)), false, tuning)) && (lowOf(list).has(u.id) && !company.has(u.id) || reservesOf(list).has(u.id)) }
+    latest = { ...u, at, held: Boolean(hardOut(reserveFor(u, u.id, lowOf(list), company, reservesOf(list)), false, tuning)) && (lowOf(list).has(u.id) && !company.has(u.id) || reservesOf(list).has(u.id)),
+      ...(state.enabled && state.burn?.stays === u.id && !u.resets?.atLimit && { toLimit: true }) }
     if (!u.error && !u.stale) { // a held-over reading (while rate-limited) is not a new sample
       const past = samples.get(key) || []
       past.push({ at, five: u.fiveHour, week: u.weekly })
@@ -1385,6 +1401,12 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     if (!u.saved) return { action: 'none', why: 'not a saved account' }
     if (state.tooBig) return { action: 'none', why: 'login entry too big' }
     // Not out, or a guard says no: nothing else to check.
+    // A free reset that ends within a day is used up first (reset-burn.mjs): that comes before every rule that leaves an account early.
+    if (!blind && !loginExpired && !account.isBusy()) {
+      const whole = limited.filter((a) => !refusedFor(a))
+      const d = await burnTick({ at, reading: u, list, company, up, jobs: withProcess(scan), waits: whole.length > 0 || isHolding(), refusedFrom: whole.length ? Math.min(...whole.map(refusedAt)) : 0, byHand: manual && since > state.burn?.at, out: byReading, ended: ended.length > 0, info })
+      if (d) return d
+    }
     const pre = decideT({ ...base, usage: new Map() })
     if (pre.waitUntil && state.waitUntil !== pre.waitUntil) { state.waitUntil = pre.waitUntil; state.waitSetAt = at; await save() }
     // With no usage known, an out account lands on NO_TARGET_WHY ("out, check the others"); any other "none" is a guard.
@@ -1525,6 +1547,10 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     await poolDown(up, login)
     const base = { enabled: state.enabled, active: 'pool', saved: need === up ? saved : saved.filter((id) => !company.has(id)), activeUsage: null, poolOut, limitHit: false, busy: account.isBusy(), lastAutoAt: state.lastAutoAt, retryAt: state.retryAt || 0,
       poolAvailable: true, now: at, onWork: net.work, quarantine: new Set(list.filter((a) => a.quarantine).map((a) => a.id)), lowPriority: lowOf(list), reserves: reservesOf(list), company, activeCompany: false }
+    if (!base.busy) {
+      const d = await burnTick({ at, reading: null, list, company, up, jobs: withProcess(scan), waits: poolOut || isHolding(), info: { active: { id: 'pool' }, limitHit: [] } })
+      if (d) return d
+    }
     let usage = targets((await account.accounts.usage()).accounts)
     let d = decideT({ ...base, usage })
     if (d.action === 'switch') {
@@ -1615,7 +1641,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
   }
 
   /** Accounts a free reset is never spent on: company seats (their own last-resort rules), quarantine ones on the work Wi-Fi. */
-  const resetSkip = (company, base) => new Set([...company, ...(base.onWork && base.quarantine ? base.quarantine : [])])
+  const resetSkip = (company, base) => new Set([...company, ...Object.keys(state.burn?.tried || {}).filter((id) => spent(state.burn.tried[id], state.resetProven === true)), ...(base.onWork && base.quarantine ? base.quarantine : [])])
   /** The last automatic free reset, if it was used (or may have been: 'unconfirmed') less than RESET_SHOWS_MS ago: the usage may not show it yet. */
   const lateReset = (at) => { const l = state.lastReset; return l && ['used', 'unconfirmed'].includes(l.outcome) && at >= l.at && at - l.at < RESET_SHOWS_MS ? l : null }
   const resetTried = new Map() // account id -> when an automatic attempt there used nothing, or lifted a model's limit (free-reset.mjs RESET_RETRY_MS)
@@ -1631,7 +1657,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
    * `state.lastReset` records the latest attempt for the menu.
    */
   async function resetFirst({ at, from, info, all, why, skip, up }) {
-    if (!freeReset || provider !== 'claude') return null
+    if (!freeReset || provider !== 'claude' || state.burn?.off === 'wrong') return null // Claude Code used another reset than the one meant: none is spent any more
     const labels = new Map((await account.accounts.load()).map((a) => [a.id, a.label]))
     if (state.lastReset?.models || state.lastReset?.outcome === 'unconfirmed') resetTried.set(state.lastReset.id, state.lastReset.at) // also after a restart
     // Not while the usage may still have to show the last one, or they would go one after the other. For one used on this login
@@ -1639,13 +1665,16 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     const late = lateReset(at)
     if (late && !(late.outcome === 'used' && late.id === from)) return null
     for (let n = 0; n < 2; n++) {
-      const pick = pickReset({ accounts: (all?.accounts || []).map((x) => (mostOut(x.id, x, up, at) ? { ...x, modelsOut: inUse(up).filter((m) => modelOutOn(x.id, x, m, at)) } : x)), skip, tried: resetTried, now: at })
+      const rows = (all?.accounts || []).map((x) => (mostOut(x.id, x, up, at) ? { ...x, modelsOut: inUse(up).filter((m) => modelOutOn(x.id, x, m, at)) } : x)), pickOf = (accounts) => pickReset({ accounts, skip, tried: resetTried, now: at })
+      const pick = (state.burn && !state.resetProven && pickOf(rows.filter((x) => { const g = burnGrant(x, at); return g && ordinary(x, g) }))) || pickOf(rows)
       if (!pick) return null
       let r
       try { r = await freeReset.spend(pick.id, pick.grant.id) } catch (e) { r = { outcome: 'failed', message: e?.message || 'Failed' } }
       const label = labels.get(pick.id) || ''
       const cleared = Object.keys(WINDOW_MS).filter((k) => refills(pick.grant, [k]))
+      if (state.burn?.seen?.[pick.id] && (['used', 'unconfirmed'].includes(r.outcome) || all.accounts.find((x) => x.id === pick.id)?.resets?.atLimit)) state.burn.tried = { ...state.burn.tried, [pick.id]: triedNow(all.accounts.find((x) => x.id === pick.id), pick.grant, at, outcomeOf(r, all.accounts.find((x) => x.id === pick.id), pick.grant, at), (state.burn.tried?.[pick.id]?.tries || 0) + 1) }
       state.lastReset = { at, id: pick.id, label, grant: pick.grant.label, outcome: r.outcome, message: r.message, auto: true, ...(r.outcome === 'used' && { cleared }) }
+      if (outcomeOf(r, all?.accounts?.find((x) => x.id === pick.id), pick.grant, at) === 'used') state.resetProven = true
       if (r.outcome !== 'used') {
         resetTried.set(pick.id, at)
         await save()
@@ -1675,6 +1704,75 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
       return autoSwitch({ action: 'switch', to: pick.id, why, note: `free reset used on ${label || 'that account'}` }, from, at, info, fresh)
     }
     return null
+  }
+
+  /**
+   * Free resets that end within a day (reset-burn.mjs says what to do): move the fleet on, keep it where it is, or spend one.
+   * `reading`: the active account's (null on the pool). The state is in `state.burn`; a reset counts as tried there before
+   * Claude Code starts, so nothing that stops this midway leads to a second one. -> the tick's result, or null: today's rules decide.
+   * They also spend it when the fleet can't work where it is (`waits`, `out`, the pool), as they then go straight to that account (resetFirst).
+   */
+  async function burnTick({ at, reading, list, company, up, jobs, waits, refusedFrom = 0, byHand = false, out = false, ended = false, info }) {
+    if (!freeReset || provider !== 'claude' || !state.enabled) return null
+    if (burnOver(state.burn, at)) { delete state.burn; await save() }
+    const from = reading ? reading.id : 'pool'
+    const rows = (all) => {
+      const usage = usageMap(all.accounts, company, at)
+      return list.map((a) => {
+        const u = a.id === from ? { receivedAt: reading.stale ? 0 : at, ...reading } : usage.get(a.id)
+        const skip = company.has(a.id) ? 'a company account' : a.quarantine ? 'a quarantine account' : a.lowPriority ? 'low priority' : a.weeklyReserve > 0 ? 'it keeps a weekly reserve' : ''
+        const cant = (agents) => agents.filter((x) => modelOf(x) && modelOutOn(a.id, u, modelOf(x), at)).length, n = cant(jobs)
+        return { ...(u || { error: 'not read' }), id: a.id, label: a.label, skip, lacks: n > 0 && (n * 2 >= jobs.length || (a.id !== from && up.length > 0 && cant(up) === up.length)), short: n > 0, held: cant(up) > 0 }
+      })
+    }
+    const works = up.some((a) => a.bucket === 'building')
+    const plan = (accounts) => planBurn({ burn: state.burn, accounts, active: from, now: at, works, waits: waits && jobs.length > 0, refusedFrom, byHand, proven: state.resetProven === true })
+    const keep = async (burn, stays) => {
+      if (state.burn?.heldAt && burn.aside[from] === at) delete state.lastModelHopAt // they have waited for their model long enough (HELD_MS): not for the next hop as well
+      const next = Object.keys(burn.seen).length ? { ...burn, stays: stays ? from : null } : undefined
+      if (JSON.stringify(next) !== JSON.stringify(state.burn)) { state.burn = next; if (burn.proven) state.resetProven = true; await save() }
+    }
+    // Without such a grant anywhere, as far as is known, nothing is read for this. Only the active account is read at start, so the others are BURN_LOOK_MS later.
+    const known = typeof account.accounts.cachedUsage === 'function' ? account.accounts.cachedUsage() : new Map()
+    burnAt ??= at
+    if (!state.burn && ![...known.values(), reading].some((x) => burnGrant(x, at)) && (list.every((a) => known.has(a.id)) || at - burnAt < BURN_LOOK_MS)) return null
+    const act = (x) => !away && (x.act === 'spend' ? reading && !waits && (x.stays || !out) : x.act === 'go' && !(state.retryAt && at < state.retryAt))
+    let all = await account.accounts.usage(), accounts = rows(all), p = plan(accounts)
+    if (act(p)) { // the cached readings can be minutes old, and it may have been used on claude.ai since
+      all = await account.accounts.usage({ fresh: true })
+      accounts = rows(all); p = plan(accounts)
+    }
+    const stays = p.stays && !ended // nobody uses it up, and one that has ended was refused here for its model: today's rules find it another account
+    await keep(p.burn, stays)
+    if (latest) { if (stays) latest.toLimit = true; else delete latest.toLimit }
+    const due = state.burn && notice && burnNotice({ burn: state.burn, accounts, now: at })
+    if (due) { state.burn.told = { ...state.burn.told, [due.kind]: at }; await save(); await Promise.resolve(notice([RESET_NOTICE_ID], { title: due.title, message: due.message })).catch(() => {}) }
+    if (act(p) && p.act === 'go') {
+      const r = await autoSwitch({ action: 'switch', to: p.id, why: 'free_reset', optional: !info.limitHit.length, note: 'its free reset ends soon: run to its limit, then reset' }, from, at, info, all)
+      if (switched(r)) return r
+      state.burn.aside = { ...state.burn.aside, [p.id]: at } // another one next time; now today's rules
+      await save()
+      return null
+    }
+    if (act(p) && p.act === 'spend') await burnSpend(p, accounts.find((a) => a.id === p.id), at)
+    return stays ? { action: 'none', why: 'running this account to its limit for its free reset' } : null
+  }
+
+  /** Spend `grant` on account `u`, which the fleet has left. One line in the account log, whatever came of it. */
+  async function burnSpend({ id, grant }, u, at) {
+    const tries = (state.burn.tried?.[id]?.tries || 0) + 1
+    const note = async (outcome) => { state.burn.tried = { ...state.burn.tried, [id]: triedNow(u, grant, now(), outcome, tries) }; await save() }
+    await note('unconfirmed')
+    let r, timer
+    const late = new Promise((done) => { timer = setTimeout(done, BURN_SPEND_MS, { outcome: 'unconfirmed', message: 'Claude Code took too long; the usage will show whether the reset was used' }); timer.unref?.() })
+    try { r = await Promise.race([freeReset.spend(id, grant.id), late]) } catch (e) { r = { outcome: 'failed', message: e?.message || 'Failed' } } finally { clearTimeout(timer) }
+    const outcome = outcomeOf(r, u, grant, now())
+    await note(outcome)
+    if (outcome !== 'used') resetTried.set(id, at)
+    else state.resetProven = true
+    state.lastReset = { at, id, label: u.label || '', grant: grant.label, outcome: { gone: 'unavailable', wrong: 'unconfirmed' }[outcome] || outcome, message: r.outcome === 'used' && outcome !== 'used' ? 'The usage does not show this reset as used yet' : r.message, auto: true, ...(outcome === 'used' && { cleared: Object.keys(WINDOW_MS).filter((k) => refills(grant, [k])) }) }
+    await save()
+    await fsp.appendFile(path.join(dataDir, 'account-log.jsonl'), JSON.stringify({ at: now(), action: 'free_reset', account: id, auto: true, outcome }) + '\n', { mode: 0o600 }).catch(() => {})
   }
 
   /** Audit reason for the switch: 'projected' | 'out' | 'limit' | 'rebalance' (the 10 s network rule: 'quarantine' | 'prefer'). */
@@ -1707,7 +1805,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
       // The switch's own check refused the target's login and put everything back: skip it, try the next one.
       // Only a revoked login: any other failed check may pass, and skipping a healthy account would push the fleet on.
       if (failed && out.verified === false && out.revoked && d.to !== 'pool') targetFailed = { expired: true }
-      if (!failed) { state.lastAutoAt = at; if (d.optional) state.lastRebalanceAt = at; if (info.model && d.why === 'limit') state.lastModelHopAt = at } // the cooldown starts with a switch that worked; retryAt governs failures
+      if (!failed) { state.lastAutoAt = at; if (d.optional) state.lastRebalanceAt = at; if (info.model && d.why === 'limit') { state.lastModelHopAt = at; if (state.burn) state.burn.aside = { ...state.burn.aside, [from]: at } } } // the cooldown starts with a switch that worked; retryAt governs failures
       const compacted = (out.compaction || []).filter((c) => c.status === 'compacted').length
       state.last = { at, from, to: d.to, ...names, why: d.why, ...(d.note && { note: d.note }), restored: out.restored, respawned: out.results.filter((r) => r.status === 'respawned').length, ...(compacted && { compacted }) }
       const stopped = [...new Set([...info.limitHit, ...authHit])]
@@ -1794,6 +1892,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     const active = (await account.accounts.list()).active
     if (!list.some((a) => a.id === active)) return { action: 'none', why: 'not a saved account' }
     if (st.current.work !== quarantine.has(active)) return { action: 'none', why: 'right kind of account' }
+    if (!st.current.work && state.burn?.stays === active && state.enabled) return { action: 'none', why: 'its free reset ends soon' } // burnTick; the ban on the work Wi-Fi stands
     if (!st.current.work && !list.some((a) => a.quarantine && a.id !== active)) return { action: 'none', why: 'no quarantine account' }
     const company = companyOf(list, provider)
     // A company seat is watched by the sampler's company rule (it leaves or parks, with a fresh read): not from here.
@@ -1897,5 +1996,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     if (!a.live || onLoginFrom(a, l) === Infinity) return Boolean(a.jobId && account.restartDue?.(a.jobId)) // not running: maybe in the middle of it
     return Boolean(latest?.pool && !a.refusedReset && stateOn(a, l) === 'stopped' && now() - refusedAt(a) < POOL_DOUBT_MS)
   }
-  return { sample, tick, enforce, park, projection, info, setEnabled, samples, reading, login, over, early }
+  /** The user's own "Use free reset…" went through Claude Code: that way works on this computer (reset-burn.mjs `proven`). */
+  async function resetWorked() { await load(); if (!state.resetProven) { state.resetProven = true; await save() } }
+  return { sample, tick, enforce, park, projection, info, setEnabled, resetWorked, samples, reading, login, over, early }
 }

@@ -11,7 +11,8 @@ const out = (s) => process.stdout.write(s)
 out('\x1b[2J Claude Code v0.0.0\r\n❯ ')
 let line = '', stage = 'prompt'
 const log = (k) => { if (keysFile) fs.appendFileSync(keysFile, JSON.stringify({ stage, k }) + '\n') }
-const confirmScreen = () => { stage = 'confirm'; out('\r\n Use a full reset?\r\n Refills your 5-hour and weekly limits now\r\n ❯ 1. Yes, use my full reset\r\n   2. No, keep it\r\n') }
+const ASKS = { full: 'Refills your 5-hour and weekly limits now', weekly: 'Refills your weekly limit now', '5-hour': 'Refills your 5-hour limit now', fable: 'Returns what Fable used to your weekly limit', 'model-full': 'Returns what Fable used to your weekly limit' }
+const confirmScreen = (kind = process.env.FAKE_RESET_ASKS || 'full') => { stage = 'confirm'; const name = kind.replace('model-', '').replace('fable', 'Fable'); out(`\r\n Use a ${name} reset?\r\n ${ASKS[kind]} · your weekly reset day stays Monday\r\n ❯ 1. Yes, use my ${name} reset\r\n   2. No, keep it\r\n`) }
 if (process.stdin.isTTY) process.stdin.setRawMode(true) // keys one at a time, Enter as \r: as Claude Code reads them
 process.stdin.setEncoding('utf8')
 process.stdin.on('data', (d) => {
@@ -26,7 +27,7 @@ process.stdin.on('data', (d) => {
       if (script === 'picker-confirm-used' || script === 'rotate') { stage = 'picker'; out('\r\n Which reset do you want to use?\r\n ❯ 1. Use a weekly reset (1 left, until Mar 9)\r\n   2. Use a full reset (1 left, until Dec 25)\r\n'); continue }
       confirmScreen(); continue
     }
-    if (stage === 'picker') { if (k === '2') confirmScreen(); else if (k === '1') confirmScreen(); continue }
+    if (stage === 'picker') { if (k === '2') confirmScreen(); else if (k === '1') confirmScreen('weekly'); else if (k === '\x1b') stage = 'done'; continue }
     if (stage === 'confirm') {
       if (k === '1') {
         if (script === 'yes-silent') { stage = 'done'; continue }

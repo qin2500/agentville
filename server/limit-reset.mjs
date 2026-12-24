@@ -41,6 +41,42 @@ export function outcomeOf(screen) {
   return unavailable ? 'unavailable' : ''
 }
 
+const WORDS = { full: /full/, weekly: /week/, '5-hour': /5-hour|five-hour|session/, fable: /fable/ }
+const wordsIn = (t) => Object.keys(WORDS).filter((k) => WORDS[k].test(t))
+/** What a grant (accounts.mjs resetsOf) is, by the windows it refills: its `type` alone can say "full" of one that only gives back what one model used. `word`: how Claude Code is asked for it. */
+function kindOf({ word = '', clears = [] }) {
+  const is = clears.includes('seven_day') ? (clears.includes('five_hour') ? 'full' : 'weekly') : clears.includes('five_hour') ? '5-hour' : clears.length ? 'fable' : word
+  return { is, may: [is, word] }
+}
+/**
+ * Is the reset that Claude Code asks about the one meant? In doubt it isn't. Its name, in "Use a …?" and in "Yes, use my …", has to fit.
+ * What "Refills your …" says speaks against it when that is a model's or the 5-hour limit without the week. On an account that
+ * holds others too (not `only`) it must name the week, and the question no model at all.
+ */
+export function fits(screen, want) {
+  const t = squash(screen), yes = t.lastIndexOf(CONFIRM_YES), { is, may } = kindOf(want)
+  if (yes < 0 || !is) return false
+  const asks = t.slice(0, yes), from = [...asks.matchAll(/(?<!beca)use(?:a|your)/g)].at(-1)?.index ?? yes, question = asks.slice(from)
+  const name = `${question.split('?')[0]} ${t.slice(yes + CONFIRM_YES.length).split('no,keepit')[0]}`, named = wordsIn(name)
+  if (!named.every((k) => may.includes(k))) return false
+  const says = question.slice(question.indexOf('?') + 1).replace(/(?:your)?weeklyresetday.*/, ''), refills = /refills?your(.*?)(?:now|·|$)/.exec(says)?.[1] || ''
+  const week = WORDS.weekly.test(refills), five = WORDS['5-hour'].test(refills), model = WORDS.fable.test(name + says)
+  if (is === 'fable') return named.includes('fable') || (named.length > 0 && model && !week && !five)
+  if (named.includes('fable') || (model && !week && !(refills && !WORDS.fable.test(refills)))) return false
+  if (is === '5-hour') return named.length > 0 && !model && !week
+  if ((five && !week) || (!named.length && !week)) return false
+  return Boolean(want.only) || (week && !model)
+}
+/** The number of the one offer in the list ("Use a … (1 left, until …)") that is the reset meant, or 0: none, or more than one. */
+export function offerOf(screen, want) {
+  const { is, may } = kindOf(want), all = new Set()
+  for (const m of squash(screen).matchAll(/(\d)[.)]usea([^(]*)/g)) {
+    const named = wordsIn(m[2])
+    if (named.length && named.every((k) => may.includes(k)) && named.includes('fable') === (is === 'fable')) all.add(Number(m[1]))
+  }
+  return all.size === 1 ? [...all][0] : 0
+}
+
 /** The 1-based number of the menu line containing `want` (squashed), or 0; also whether the ❯ pointer sits on it. */
 export function optionOf(screen, want) {
   const lines = plain(screen).split('\n')
@@ -55,11 +91,12 @@ export function optionOf(screen, want) {
 
 /**
  * Run `/limit-reset [kind]` under `oauth` (a slot's claudeAiOauth). `kind`: 'full' | 'weekly' | '5-hour' | 'fable' | ''.
+ * `clears`: the windows that reset refills, `only`: the account holds no other. "Yes" only when what Claude Code asks about is that one (`fits`).
  * `confirm: false` answers "No, keep it" (a dry run). `spawnPty(bin, args, opts)` defaults to node-pty.
  * -> `{ outcome: 'used' | 'unconfirmed' | 'unavailable' | 'failed', message, oauth (renewed login or null), screen }`.
  * 'failed' only while nothing can have been used: without a clear answer after "Yes" it is 'unconfirmed'.
  */
-export async function useLimitReset({ oauth, kind = '', confirm = true, bin, spawnPty, timeoutMs = 60_000, startupMs = 8_000, tmpRoot = os.tmpdir() } = {}) {
+export async function useLimitReset({ oauth, kind = '', clears = [], only = false, confirm = true, bin, spawnPty, timeoutMs = 60_000, startupMs = 8_000, tmpRoot = os.tmpdir() } = {}) {
   if (!oauth?.accessToken) return { outcome: 'failed', message: 'No saved login for this account', oauth: null, screen: '' }
   if (!bin) return { outcome: 'failed', message: "Claude Code isn't installed where Agentville can find it", oauth: null, screen: '' }
   let spawn = spawnPty
@@ -89,16 +126,21 @@ export async function useLimitReset({ oauth, kind = '', confirm = true, bin, spa
     await wait(600)
     screen = '' // the outcome is read only from what follows the command
     child.write('\r')
-    let picked = false, answered = false, outcome = ''
+    const want = { word: kind, clears, only }
+    const seenBefore = [] // the list and the question, which `screen` forgets
+    let picked = false, answered = false, outcome = '', other = false, seen = ''
     const end = Date.now() + timeoutMs
     while (Date.now() < end && !exited) {
       await wait(250)
-      const sq = squash(screen)
-      if (!answered && sq.includes(CONFIRM_YES)) {
+      const sq = squash(screen), shows = answered ? '' : sq.includes(CONFIRM_YES) ? 'question' : !picked && sq.includes(PICKER) ? 'list' : ''
+      if (shows && shows !== seen) { seen = shows; continue } // it may still be drawing: read it once more
+      if (shows === 'question') {
         answered = true
         const yes = optionOf(screen, CONFIRM_YES), no = optionOf(screen, 'no,keepit')
-        if (!confirm) { child.write(no?.n ? String(no.n) : '\x1b'); outcome = 'unavailable'; break }
+        other = !fits(screen, want)
+        if (!confirm || other) { child.write(no?.n ? String(no.n) : '\x1b'); outcome = 'unavailable'; break }
         saidYes = true
+        seenBefore.push(screen)
         if (yes?.n) child.write(String(yes.n))
         else if (yes?.pointed) child.write('\r')
         else if (no?.pointed) { child.write('\x1b[A'); await wait(150); child.write('\r') } // Yes is listed above No
@@ -106,18 +148,20 @@ export async function useLimitReset({ oauth, kind = '', confirm = true, bin, spa
         screen = ''
         continue
       }
-      if (!picked && !answered && sq.includes(PICKER)) {
+      if (shows === 'list') {
         picked = true
-        const want = kind ? `usea${kind === '5-hour' ? '5-hour' : kind}` : 'usea'
-        const opt = optionOf(screen, want) || optionOf(screen, 'usea')
-        if (opt?.n) child.write(String(opt.n))
-        else child.write('\r') // the pointer starts on the first offer
+        const n = offerOf(screen, want)
+        if (!n) { other = true; child.write('\x1b'); outcome = 'unavailable'; break }
+        seenBefore.push(screen)
+        screen = '' // the question that follows is read without the other offers
+        child.write(String(n))
         continue
       }
       outcome = outcomeOf(screen)
       if (outcome) break
     }
-    const shown = plain(screen).replace(/[ \t]+/g, ' ').replace(/\n{2,}/g, '\n').trim().slice(-1500)
+    const shown = [...seenBefore, screen].map((x) => plain(x).replace(/[ \t]+/g, ' ').replace(/\n\s*\n/g, '\n').trim().slice(-1500)).filter(Boolean).join('\n---\n')
+    if (other) return { outcome, message: 'Claude Code offered another reset than this one; nothing was used', oauth: (await renewed(cred, oauth)) || null, screen: shown }
     if (!confirm && outcome === 'unavailable') return { outcome, message: 'Not confirmed: nothing was used', oauth: await renewed(cred, oauth), screen: shown }
     const login = await renewed(cred, oauth)
     // After a "Yes" also when the login file is gone: on macOS Claude Code removes it once it has stored a login it renewed in the

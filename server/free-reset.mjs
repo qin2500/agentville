@@ -9,6 +9,8 @@
  * needs one that clears `seven_day`; one that is out for most of the agents' models needs one that names their windows),
  * preferring the account whose own limit is furthest from resetting by itself.
  */
+import fsp from 'node:fs/promises'
+import path from 'node:path'
 
 /** The window keys a grant must clear for an account that is out on that window. */
 const CLEARS = { fiveHour: 'five_hour', weekly: 'seven_day' }
@@ -91,7 +93,7 @@ export async function spendReset({ id, grantId = '', accounts, use, bin, now = D
   try {
     const path = await bin()
     if (!path) return { outcome: 'failed', message: "Claude Code isn't installed where Agentville can find it", grant }
-    r = await use({ oauth, kind: kindArg(grant.type), confirm: true, bin: path })
+    r = await use({ oauth, kind: kindArg(grant.type), clears: grant.clears, only: grants.length === 1, confirm: true, bin: path })
   } catch (e) {
     return { outcome: 'failed', message: e?.message ? `Couldn't run Claude Code: ${e.message}` : "Couldn't run Claude Code", grant }
   }
@@ -103,5 +105,19 @@ export async function spendReset({ id, grantId = '', accounts, use, bin, now = D
   const message = ok ? `Free reset used on ${acct.label || 'this account'}: its limits are refilled`
     : outcome === 'unconfirmed' && r.outcome === 'used' ? 'Claude Code ran the reset, but Anthropic does not show it yet; check again in a minute'
       : r?.message || 'No reset was used'
-  return { outcome, message, grant, before, after, at: now() }
+  return { outcome, message, grant, before, after, at: now(), screen: cleanScreen(r?.screen, [acct.label, acct.email, acct.orgName]) }
+}
+
+/** Screen text that may be kept: without links and long codes, and without any line that holds an address or one of `names`. */
+export function cleanScreen(text, names = []) {
+  const flat = (x) => String(x || '').toLowerCase().replace(/\s+/g, ''), known = names.map(flat).filter((x) => x.length > 2)
+  return String(text || '').split('\n').filter((l) => !/@|welcome/i.test(l) && !known.some((n) => flat(l).includes(n))).join('\n')
+    .replace(/https?:\S+/gi, '[link]').replace(/sk-ant\S+/gi, '[code]').replace(/(?=\S*\d)(?=\S*[a-z])(?=\S*[A-Z])[\w+/=-]{40,}/g, '[code]')
+}
+
+/** Keep what Claude Code showed when a reset wasn't used, for whoever has to find out why: the latest ones, in a file that only this user can read. */
+export async function keepScreen(dataDir, r) {
+  if (!r?.screen || r.outcome === 'used') return
+  const file = path.join(dataDir, 'free-reset-screens.log'), old = await fsp.readFile(file, 'utf8').catch(() => '')
+  await fsp.writeFile(file, `${old}${new Date(r.at).toISOString()} ${r.outcome}\n${r.screen}\n\n`.slice(-40_000), { mode: 0o600 })
 }

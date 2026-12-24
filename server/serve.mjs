@@ -41,8 +41,9 @@ import { createPrPoll } from './prpoll.mjs'
 import crypto from 'node:crypto'
 import { createProjectStore } from './projects.mjs'
 import { createAccount, claudeBin } from './account.mjs'
-import { spendReset } from './free-reset.mjs'
+import { keepScreen, spendReset } from './free-reset.mjs'
 import { createResetWeb } from './free-reset-web.mjs'
+import { outcomeOf } from './reset-burn.mjs'
 import { createSignInNotices, accountNotice } from './login-ends.mjs'
 import { useLimitReset } from './limit-reset.mjs'
 import { createPermSwitch } from './permmode.mjs'
@@ -528,7 +529,11 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
   // One at a time: each runs Claude Code under that account's login for up to a minute.
   let resetChain = Promise.resolve()
   const spendFreeReset = (id, grantId = '') => {
-    const run = resetChain.then(() => spendReset({ id, grantId, accounts: account.accounts, use: useLimitReset, bin: claudeBin }))
+    const run = resetChain.then(async () => {
+      const r = await spendReset({ id, grantId, accounts: account.accounts, use: useLimitReset, bin: claudeBin })
+      await keepScreen(dataDir, r).catch(() => {})
+      return r
+    })
     resetChain = run.catch(() => {})
     return run
   }
@@ -1670,6 +1675,7 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
           if (req.headers['x-agentville-ui'] !== '1') return send(res, 403, { error: 'Only the Agentville page can use a free reset' })
           if (typeof body?.id !== 'string' || !body.id) return send(res, 400, { error: 'id is required' })
           const r = await spendFreeReset(body.id, typeof body.grant === 'string' ? body.grant : '')
+          if (r.grant && outcomeOf(r, r.before, r.grant, Date.now()) === 'used') await sampler.resetWorked()
           return send(res, 200, { outcome: r.outcome, message: r.message, ...(r.grant && { grant: { id: r.grant.id, label: r.grant.label } }) })
         }
         if (req.method === 'POST' && what === 'free-reset-web') { // reads that one account until the website's reset shows

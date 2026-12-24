@@ -1,6 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { pickReset, confirmed, spendReset, kindArg, outWindows, RESET_RETRY_MS } from '../server/free-reset.mjs'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { cleanScreen, keepScreen, pickReset, confirmed, spendReset, kindArg, outWindows, RESET_RETRY_MS } from '../server/free-reset.mjs'
 import { resetsOf } from '../server/accounts.mjs'
 
 const NOW = Date.parse('2026-12-22T16:00:00Z')
@@ -120,6 +123,7 @@ test('spendReset: runs Claude Code for the soonest grant and confirms from a fre
   assert.equal(calls.length, 1)
   assert.equal(calls[0].kind, 'full', 'the December grant ends first')
   assert.equal(calls[0].confirm, true)
+  assert.deepEqual([calls[0].clears, calls[0].only], [grant().clears, false], 'Claude Code is only told Yes for that one')
   assert.equal(calls[0].bin, '/bin/claude')
   assert.deepEqual(accounts.saved, [{ id: 'a', oauth: { accessToken: 'at2', refreshToken: 'rt2' } }], 'a renewed login is saved back')
 })
@@ -161,4 +165,30 @@ test('spendReset: no grant, no login, unknown account or no claude: nothing is r
   assert.equal((await spendReset({ id: 'zz', accounts: fakeAccounts({ readings: [acct('a', 10, 99)] }), use, bin: async () => '/c' })).outcome, 'failed')
   assert.equal((await spendReset({ id: 'a', accounts: fakeAccounts({ readings: [acct('a', 10, 99)] }), use, bin: async () => null })).outcome, 'failed')
   assert.equal(ran, 0)
+})
+
+test('spendReset: tells whether the account holds no other reset, and hands back the screen without what names the account', async () => {
+  const accounts = fakeAccounts({ readings: [acct('a', 10, 99), acct('a', 10, 99)] }), calls = []
+  const r = await spendReset({ id: 'a', accounts, use: async (o) => { calls.push(o); return { outcome: 'unavailable', message: 'No', screen: 'Main\'s Organization\nUse a full reset?' } }, bin: async () => '/bin/claude', now: () => NOW })
+  assert.equal(calls[0].only, true)
+  assert.equal(r.screen, 'Use a full reset?')
+})
+
+test('cleanScreen: no address, name, link or code; the question stays, also without spaces', () => {
+  const says = 'Useafullreset?\nRefillsyour5-hourandweeklylimitsnow\u00b7yourweeklyresetdaystaysMonday\n1.Yes,usemyfullreset'
+  assert.equal(cleanScreen(`Welcome back Sam!\nMax \u00b7 sam@example.com's Organization\nSam Example Inc\n${says}`, ['Sam Example', '', null]), says)
+  assert.equal(cleanScreen(`open https://example.com/x?state=abc\nkey sk-ant-oat01-abc_def\n${'aB3_'.repeat(12)}`), 'open [link]\nkey [code]\n[code]')
+  assert.equal(cleanScreen(undefined), '')
+})
+
+test('keepScreen: only when nothing was used for certain, only for this user, and never more than the latest ones', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agv-screens-')), file = path.join(dir, 'free-reset-screens.log')
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  await keepScreen(dir, { outcome: 'used', screen: 'x', at: NOW }); await keepScreen(dir, { outcome: 'failed', screen: '', at: NOW }); await keepScreen(dir, undefined)
+  assert.equal(fs.existsSync(file), false)
+  await keepScreen(dir, { outcome: 'unavailable', screen: 'Use a full reset?', at: NOW }); await keepScreen(dir, { outcome: 'unconfirmed', screen: 'second', at: NOW })
+  assert.equal(fs.readFileSync(file, 'utf8'), '2026-12-22T16:00:00.000Z unavailable\nUse a full reset?\n\n2026-12-22T16:00:00.000Z unconfirmed\nsecond\n\n')
+  if (process.platform !== 'win32') assert.equal(fs.statSync(file).mode & 0o777, 0o600)
+  for (let i = 0; i < 20; i++) await keepScreen(dir, { outcome: 'failed', screen: 'y'.repeat(4000), at: NOW })
+  assert.ok(fs.statSync(file).size <= 40_000)
 })

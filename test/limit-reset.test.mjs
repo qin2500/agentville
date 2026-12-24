@@ -8,7 +8,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { useLimitReset, outcomeOf, optionOf, squash } from '../server/limit-reset.mjs'
+import { useLimitReset, outcomeOf, optionOf, squash, fits, offerOf } from '../server/limit-reset.mjs'
 import { loadPty } from '../server/pty.mjs'
 
 const FAKE = fileURLToPath(new URL('./fixtures/fake-limit-reset-cli.mjs', import.meta.url))
@@ -18,7 +18,7 @@ const LOGIN = { accessToken: 'at-1', refreshToken: 'rt-1', expiresAt: Date.now()
 function run(script, opts = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'reset-test-'))
   const keys = path.join(dir, 'keys.jsonl'), envFile = path.join(dir, 'env.json')
-  const spawnPty = (file, args, o) => pty.spawn(process.execPath, [FAKE], { ...o, env: { ...o.env, FAKE_RESET_SCRIPT: script, FAKE_RESET_KEYS: keys, FAKE_RESET_ENV: envFile } })
+  const spawnPty = (file, args, o) => pty.spawn(process.execPath, [FAKE], { ...o, env: { ...o.env, FAKE_RESET_SCRIPT: script, FAKE_RESET_KEYS: keys, FAKE_RESET_ENV: envFile, ...(opts.asks && { FAKE_RESET_ASKS: opts.asks }) } })
   return useLimitReset({ oauth: LOGIN, kind: 'full', bin: '/fake/claude', spawnPty, startupMs: 2000, timeoutMs: 4000, tmpRoot: dir, ...opts }).then((r) => {
     const sent = fs.existsSync(keys) ? fs.readFileSync(keys, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []
     const env = fs.existsSync(envFile) ? JSON.parse(fs.readFileSync(envFile, 'utf8')) : []
@@ -46,6 +46,69 @@ test('optionOf finds a numbered line and the pointer', () => {
   assert.deepEqual(optionOf(s, 'yes,usemy'), { n: 1, pointed: true })
   assert.deepEqual(optionOf(s, 'no,keepit'), { n: 2, pointed: false })
   assert.equal(optionOf(s, 'nothing'), null)
+})
+
+// Two shapes of account: one whose reset refills both windows; and one without a 5-hour limit, whose reset is called weekly, while another
+// one, which only gives back what one model used, is called full.
+const BOTH = { word: 'full', clears: ['five_hour', 'seven_day', 'seven_day_overage_included'] }
+const WEEK = { word: 'weekly', clears: ['seven_day', 'seven_day_overage_included'] }, MODEL = { word: 'full', clears: ['seven_day_overage_included'] }
+const ask = (name, says = '') => `Use a ${name}?\n ${says}\n ❯ 1. Yes, use my ${name}\n   2. No, keep it\n`
+
+test('fits: only the reset that is meant; in doubt it is not', () => {
+  const both = 'Refills your 5-hour and weekly limits now · your weekly reset day stays Monday', week = 'Refills your weekly limit now', five = 'Refills your 5-hour limit now · your weekly reset day stays Monday', model = 'Returns what Fable used to your weekly limit'
+  // [meant, asked about, on an account that holds no other, next to another one]
+  for (const [want, screen, alone, among] of [
+    // The right question, in the words it may have
+    [BOTH, ask('full reset', both), true, true], [BOTH, ask('full limit reset', both), true, true], [BOTH, ask('reset', both), true, true],
+    [BOTH, ask('full reset', 'Refills your limits now'), true, false], [BOTH, ask('full reset', 'Refills your usage limits now · your weekly reset day stays Monday'), true, false], [BOTH, ask('full reset'), true, false],
+    [BOTH, ask('full reset', 'Refills your 5-hour, weekly and Fable limits now'), true, false], [BOTH, ask('full reset', 'Refills your limits now · Fable included'), true, false],
+    [BOTH, ask('full reset', 'Refills your session and weekly limits now'), true, true], [BOTH, ask('full reset', 'Refills your 5-hour limit and your weekly limit now · returns Monday'), true, true],
+    [WEEK, ask('weekly reset', week), true, true], [WEEK, ask('weekly reset', 'Refills your limits now'), true, false], [WEEK, ask('weekly reset', 'Refills your weekly and Fable limits now'), true, false],
+    [MODEL, ask('Fable reset', model), true, true], [MODEL, ask('full reset', model), true, true], [MODEL, ask('Fable reset', 'Refills your Fable weekly limit now'), true, true],
+    // Another one
+    [BOTH, ask('Fable reset', model)], [BOTH, ask('Fable reset', both)], [BOTH, ask('full reset', model)], [BOTH, ask('full reset', 'Refills your Fable limit now')],
+    [BOTH, ask('5-hour reset', five)], [BOTH, ask('5-hour reset')], [BOTH, ask('five-hour reset', both)], [BOTH, ask('full reset', five)], [BOTH, ask('weekly reset', week)],
+    [BOTH, ask('full reset', 'Refills your 5-hour limit. Your weekly reset day stays Monday')],
+    [WEEK, ask('full reset', model)], [WEEK, ask('full reset', both)], [WEEK, ask('Fable reset', model)], [WEEK, ask('weekly reset', five)], [WEEK, ask('5-hour reset', week)],
+    [MODEL, ask('full reset', both)], [MODEL, ask('full reset', 'Refills your 5-hour, weekly and Fable limits now')], [MODEL, ask('5-hour reset', five)],
+    // Nobody can tell
+    [BOTH, ask('reset')], [BOTH, ask('reset', 'Refills your limits now')], [{ word: '' }, ask('full reset', both)], [BOTH, 'Which reset do you want to use?'], [BOTH, '❯ 1. Yes, use my enabled plugins\n2. No, keep it'],
+  ]) {
+    assert.equal(fits(screen, { ...want, only: true }), alone ?? false, `alone, ${want.word}: ${screen}`)
+    assert.equal(fits(screen, want), among ?? false, `among others, ${want.word}: ${screen}`)
+  }
+  assert.equal(fits('You still have 60% of your weekly limit left · use your full reset anyway?\n❯ 1. Yes, use my full reset\n2. No, keep it', { ...BOTH, only: true }), true)
+  assert.equal(fits(squash(ask('full reset', both)), BOTH), true, 'without spaces and lines too')
+  assert.equal(fits(`${ask('full reset', both)}${ask('Fable reset', model)}`, { ...BOTH, only: true }), false, 'the last question counts')
+})
+
+test('offerOf: the one offer that is meant, or none', () => {
+  const offers = (...names) => names.map((n, i) => ` ${i ? ' ' : '❯'} ${i + 1}. Use a ${n} (1 left, until Mar 9)`).join('\n')
+  assert.equal(offerOf(offers('Fable reset', 'full reset'), BOTH), 2)
+  assert.equal(offerOf(offers('full reset', 'weekly reset'), WEEK), 2)
+  assert.equal(offerOf(offers('Fable reset', '5-hour reset'), BOTH), 0, 'never another kind')
+  assert.equal(offerOf(offers('full reset', 'full reset'), BOTH), 0, 'two alike: nobody knows which')
+  assert.equal(offerOf(offers('full reset', 'weekly reset') + offers('full reset', 'weekly reset'), WEEK), 2, 'drawn twice')
+})
+
+for (const [name, kind, clears, asks] of [['a model\'s reset instead of the full one', 'full', BOTH.clears, 'fable'], ['a model\'s reset that is called full, instead of the weekly one', 'weekly', WEEK.clears, 'model-full'], ['the 5-hour one instead', 'full', BOTH.clears, '5-hour']]) test(`Claude Code asks about ${name}: No, nothing is used`, { skip }, async () => {
+  const { r, sent } = await run('confirm-used', { kind, clears, asks })
+  assert.equal(r.outcome, 'unavailable', r.screen)
+  assert.match(r.message, /another reset/)
+  assert.deepEqual(sent.filter((x) => x.stage === 'confirm').map((x) => x.k), ['2'])
+})
+
+test('the list has none of the kind that is meant: nothing is picked', { skip }, async () => {
+  const { r, sent } = await run('picker-confirm-used', { kind: 'full', clears: MODEL.clears })
+  assert.equal(r.outcome, 'unavailable')
+  assert.deepEqual(sent.filter((x) => ['picker', 'confirm'].includes(x.stage) && /\d|\r/.test(x.k)), [])
+})
+
+test('the weekly one is picked from the list and confirmed', { skip }, async () => {
+  const { r, sent } = await run('picker-confirm-used', { kind: 'weekly', clears: WEEK.clears })
+  assert.equal(r.outcome, 'used', r.screen)
+  assert.deepEqual(sent.filter((x) => ['picker', 'confirm'].includes(x.stage)).map((x) => x.k), ['1', '1'])
+  assert.match(r.screen, /Which reset[^]*---[^]*Use a weekly reset\?[^]*---/, 'what it asked is kept with its answer')
 })
 
 test('picker then confirm: the full reset is picked, Yes chosen exactly once, reported used', { skip }, async () => {
@@ -96,7 +159,7 @@ const asks = (onYes) => () => {
 }
 
 test('an error after "Yes": unconfirmed too; before it, failed', async () => {
-  const boom = () => { throw new Error('EIO') }, o = { oauth: LOGIN, kind: 'full', bin: '/fake/claude', startupMs: 500, timeoutMs: 1500 }
+  const boom = () => { throw new Error('EIO') }, o = { oauth: LOGIN, kind: 'full', only: true, bin: '/fake/claude', startupMs: 500, timeoutMs: 1500 }
   assert.equal((await useLimitReset({ ...o, spawnPty: asks(boom) })).outcome, 'unconfirmed')
   assert.equal((await useLimitReset({ ...o, spawnPty: boom })).outcome, 'failed')
 })
