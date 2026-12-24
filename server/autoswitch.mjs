@@ -168,7 +168,7 @@ import path from 'node:path'
 import { writeAtomic } from './accounts.mjs'
 import { pickReset } from './free-reset.mjs'
 import { CRED_CACHE_MS, lastAnswerOn, lastReplyOn, onLoginFrom, refusalsOf, refusedAt, stateOn } from './login-evidence.mjs'
-import { stopReset } from './classify.mjs'
+import { REST_MS, stopReset } from './classify.mjs'
 import { isStopped, problem } from './usage-pause.mjs'
 import { project, projectWeekly, weeklyPerFive, binding, RATIO_PRIOR } from './projection.mjs'
 
@@ -1233,6 +1233,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     const resetAt = (a) => {
       if (a.refusedReset && a.refusedReset <= at) return a.refusedReset
       const t = refusedAt(a)
+      if (!a.refusedReset && at - t >= REST_MS) return t + REST_MS // no word of a reset, so nobody knows it: a day at most, as long as its agent used to count
       if (a.refusedReset && refusedFor(a)) return seen.early >= t ? seen.early : 0
       if (good) return limitResetAt(a, good, seen, at)
       const end = t + WINDOW_MS[limitWindow(a.limitText || '') || 'fiveHour'] // no reading and no word of a reset: its window at most

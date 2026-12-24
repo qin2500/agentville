@@ -93,6 +93,22 @@ for (const restarts of [false, true]) scene(`the only agent is told to wait, and
   assert.ok(w.agents[0].replyAt > NOW + OUT)
 })
 
+scene('stopped while the server is off, by a refusal that names no reset, on an account that can\'t be read since: one is asked after a day, not after the week it speaks of, and then at the reset, which the account named meanwhile', {
+  accounts: { A: acct({ five: 10, week: 40, weekIn: OUT, unnamed: true, tokenIn: 30 * MIN }) } }, async (w) => {
+  await until(w, H)
+  w.stop()
+  w.accounts.A.week = 100
+  await until(w, 11 * H)
+  assert.ok(w.accounts.A.tokenAt < w.t && w.agents.every((a) => a.limitStopAt && !a.refusedReset))
+  w.start()
+  await until(w, 24 * H)
+  assert.deepEqual([w.state(), told(w)], ['paused', [0, 0, 0, 0]])
+  await until(w, OUT + 30 * MIN)
+  assert.deepEqual(w.by('probe').map((m) => Math.round((m.at - NOW) / H)), [25, 57])
+  assert.equal(w.state(), 'running')
+  assert.ok(w.agents.every((a) => a.replyAt > NOW + OUT))
+})
+
 scene('a login refused once, long before the reset, doesn\'t count for longer than its job does elsewhere: one is asked after the reset all the same', {
   accounts: { A: acct({ five: 10, week: 40, weekIn: OUT, tokenIn: 8 * H }) } }, async (w) => {
   await until(w, H)

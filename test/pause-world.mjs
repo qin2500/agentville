@@ -53,7 +53,7 @@ const REPLIED = { refusals: [], refusedModel: '', refusedReset: null, refusedOn:
  * `says(text)`: what the harness writes for a limit. `spawnMs`: what one `claude respawn` takes; `carryMs`: how long after
  * it the scheduler writes its record of an old stop again (its time, not the refusal's). `vpnMs`: what the VPN change takes
  * in a switch to or from the pool, before any restart.
- * `tokenIn`: the active login's token expires then. `pool`: 'none' | 'up' | 'out' (for every model; `w.poolRefuses`: for one).
+ * `unnamed`: a refusal for the week names no reset that can be read. `tokenIn`: the active login's token expires then. `pool`: 'none' | 'up' | 'out' (for every model; `w.poolRefuses`: for one).
  * `poolBackIn`: it works again after that, and its refusals say when; without it they say nothing. `stopped`: agents that
  * start stopped, with `text` on an account.
  * `lastChange`: the account log's last line, in the old format (no `restart`) unless it has one; jobs started 6 h ago.
@@ -192,7 +192,7 @@ export function createWorld({ accounts, active = 'A', pool = 'none', poolBackIn 
     if (x.tokenAt <= t) x.tokenAt = t + TOKEN_MS // Claude Code renews it with the request
     const own = Object.fromEntries(Object.keys(MODEL_TEXT).map((m) => [m, w.modelReset(on, m)])) // before a new week starts
     if (x.weekAt <= t) Object.assign(x, { week: 0, weekAt: t + 7 * DAY })
-    if (x.week >= x.limitAt) return { text: WEEKLY, reset: x.weekAt }
+    if (x.week >= x.limitAt) return { text: WEEKLY, reset: x.unnamed ? null : x.weekAt }
     if (x.fiveAt <= t) Object.assign(x, { five: 0, fiveAt: t + 5 * H })
     if (x.five >= x.limitAt) return { text: SESSION, reset: x.fiveAt }
     if (own[a.model]) return { text: MODEL_TEXT[a.model], reset: own[a.model] }
