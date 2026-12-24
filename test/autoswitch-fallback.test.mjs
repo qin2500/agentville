@@ -29,7 +29,7 @@ test('constants: the last-resort floors sit well under the normal target room', 
   assert.deepEqual([TARGET_MIN_ROOM, FALLBACK_MIN_ROOM, FALLBACK_MIN_FIVE_ROOM], [20, 3, 10])
 })
 
-test('incident numbers: really out with no 20% target goes to C (most weekly room among accounts not out)', () => {
+test('incident numbers: really out with no 20% target goes to C (it lasts longest of the accounts that are not out)', () => {
   assert.deepEqual(decide(INCIDENT), { action: 'switch', to: 'C', why: 'five_hour', fallback: true })
   assert.deepEqual(decide({ ...INCIDENT, activeUsage: { fiveHour: w(90, 20 * MIN), weekly: w(27, 5 * DAY) } }), { action: 'switch', to: 'C', why: 'limit', fallback: true }, 'a limit stop alone')
   assert.deepEqual(decide({ ...INCIDENT, limitHit: false }), { action: 'switch', to: 'C', why: 'five_hour', fallback: true }, 'OUT_AT alone, no limit stop yet')
@@ -37,10 +37,11 @@ test('incident numbers: really out with no 20% target goes to C (most weekly roo
   // Before the fix this was { action: 'none', why: 'every account is out and the pool is not available' }.
 })
 
-test('last resort: ranked by weekly room, then soonest weekly reset; floors are inclusive', () => {
+test('last resort: the one that lasts longest, then the soonest weekly reset; floors are inclusive', () => {
   const two = (b, c) => decide({ ...INCIDENT, usage: new Map([['B', b], ['C', c]]) }).to
   assert.equal(two({ fiveHour: w(0), weekly: w(90) }, { fiveHour: w(0), weekly: w(85) }), 'C')
   assert.equal(two({ fiveHour: w(0), weekly: w(90, 1 * DAY) }, { fiveHour: w(0), weekly: w(90, 2 * DAY) }), 'B', 'same room: the week that resets sooner')
+  assert.equal(two({ fiveHour: w(83), weekly: w(20) }, { fiveHour: w(30), weekly: w(85) }), 'C', '17 % of a 5-hour window left, against a week that lasts for 48 % of one')
   assert.equal(two({ fiveHour: w(0), weekly: w(97) }, { fiveHour: w(0), weekly: w(97.5) }), 'B', 'exactly 3% of the week is enough')
   assert.equal(two({ fiveHour: w(90), weekly: w(50) }, { fiveHour: w(91), weekly: w(10) }), 'B', 'exactly 10% of the 5-hour window is enough')
   assert.equal(two({ fiveHour: { used: 0, resetsAt: null, none: true }, weekly: w(96) }, { fiveHour: w(95), weekly: w(10) }), 'B', 'no 5-hour limit always has room')
@@ -57,10 +58,14 @@ test('last resort comes before the pool, and a real target before both', () => {
   assert.equal(decide({ ...INCIDENT, usage: dead, poolAvailable: false }).action, 'none')
 })
 
-test('proactive switching still needs 20% room: no hop onto a nearly-used account early', () => {
-  const soft = { ...INCIDENT, manual: false, limitHit: false }
-  assert.deepEqual(decide({ ...soft, activeUsage: { fiveHour: w(96, 2 * H), weekly: w(27, 5 * DAY) } }), { action: 'none', why: 'every account is out and the pool is not available' }, 'at SWITCH_AT, not OUT_AT')
-  assert.deepEqual(decide({ ...soft, activeUsage: { fiveHour: w(80, 2 * H), weekly: w(27, 5 * DAY) }, projectedMs: 2 * MIN }), { action: 'none', why: 'every account is out and the pool is not available' }, 'projected to fill')
+test('early, for a 5-hour reason: only to an account that lasts as long as one with 20% room; for a week never', () => {
+  const soft = { ...INCIDENT, manual: false, limitHit: false }, NONE = { action: 'none', why: 'every account is out and the pool is not available' }
+  const short = new Map([...INCIDENT.usage].filter(([id]) => id !== 'C')) // B's week ends after 8 % of a 5-hour window
+  assert.deepEqual(decide({ ...soft, activeUsage: { fiveHour: w(96, 2 * H), weekly: w(27, 5 * DAY) } }), { action: 'switch', to: 'C', why: 'five_hour', fallback: true }, 'at SWITCH_AT, not OUT_AT')
+  assert.deepEqual(decide({ ...soft, usage: short, activeUsage: { fiveHour: w(96, 2 * H), weekly: w(27, 5 * DAY) } }), NONE, 'no hop onto a nearly used-up account')
+  assert.deepEqual(decide({ ...soft, activeUsage: { fiveHour: w(40, 2 * H), weekly: w(96, 5 * DAY) } }), NONE, 'its week is spent to the end first')
+  assert.deepEqual(decide({ ...soft, activeUsage: { fiveHour: w(80, 2 * H), weekly: w(96, 5 * DAY) }, projectedMs: MIN }), { action: 'switch', to: 'C', why: 'projected', fallback: true }, 'but not while the 5-hour window fills')
+  assert.deepEqual(decide({ ...soft, activeUsage: { fiveHour: w(80, 2 * H), weekly: w(27, 5 * DAY) }, projectedMs: 2 * MIN }), { action: 'switch', to: 'C', why: 'projected', fallback: true }, 'projected to fill')
   assert.deepEqual(decide({ ...soft, activeUsage: { fiveHour: w(80, 2 * H), weekly: w(27, 5 * DAY) }, rebalance: true }), { action: 'none', why: 'not out' }, 'rebalance')
 })
 

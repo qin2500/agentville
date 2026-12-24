@@ -2,7 +2,7 @@
  * How full an account was when the fleet last worked on it, and whose limit a refusal was (autoswitch.mjs).
  *
  * An account that isn't in use is read now and then, and while Anthropic limits the usage checks not at all. Its last reading
- * can then be from before the fleet left it: it still says 40 %, the agents have used it up since, and the fleet would go back
+ * can then be from before the fleet left it: it still says that half is left, the agents have used it up since, and the fleet would go back
  * to a full account and stand there. So the sampler notes at every tick what it knows of the active account, and an older
  * reading of it counts as at least that, until the window resets. A newer good reading always wins, also a lower one: the user
  * may have reset the account on claude.ai. The active account itself is judged by its own reading, never by this.

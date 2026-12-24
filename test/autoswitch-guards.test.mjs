@@ -60,7 +60,8 @@ test('target: needs 20% room in both windows; the 90%-weekly / 113 h account is 
     ['D', { fiveHour: w(10), weekly: w(20, 90 * H) }],
   ])
   assert.equal(decide({ ...base, activeUsage: act, usage }).to, 'C', 'most weekly headroom when no week resets within 36 h')
-  const edge = (five, week) => decide({ ...base, activeUsage: act, usage: new Map([['B', { fiveHour: w(five), weekly: w(week) }]]) }).to
+  // A nearly full week, not a nearly full 5-hour window: with the latter an account that lasts is taken early (autoswitch-fallback.test.mjs).
+  const edge = (five, week) => decide({ ...base, activeUsage: { fiveHour: w(30), weekly: w(96, 4 * DAY) }, usage: new Map([['B', { fiveHour: w(five), weekly: w(week) }]]) }).to
   assert.equal(edge(80, 80), 'B', 'exactly 20% room is enough')
   assert.equal(edge(80.5, 10), undefined, 'under 20% of the 5-hour window')
   assert.equal(edge(10, 80.5), undefined, 'under 20% of the week')

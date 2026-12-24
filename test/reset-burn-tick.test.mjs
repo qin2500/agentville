@@ -91,6 +91,20 @@ test('nowhere to work, and an account at its limit holds one: spent and straight
   }
 })
 
+test('what was known of an account before its reset is gone with it, and says nothing about what to do with a reset', async (t) => {
+  const full = { at: NOW - H, fiveHour: { used: 100, resetsAt: NOW + 4 * H, at: NOW - MIN }, weekly: { used: 60, resetsAt: NOW + 90 * H, at: NOW - MIN } }, state = { enabled: true, resetProven: true, levels: { A: full } }
+  let w = rig(t, { usage: { X: plain(100), A: u(100) }, state })
+  await w.tick()
+  assert.deepEqual([w.went, w.asked.length, w.state().levels.A], [['A'], 1, undefined], 'spent on the way there')
+  w = rig(t, { usage: { X: plain(20), A: u(100) }, state })
+  await w.tick()
+  assert.deepEqual([w.went, w.asked.length, w.state().levels.A], [[], 1, undefined], 'spent while the fleet is elsewhere')
+  // A reset for the week alone: the reading says that nothing else is full, and that decides, as ever.
+  w = rig(t, { usage: { X: plain(20), A: u(100, 40, { receivedAt: NOW - 20 * MIN, resets: { atLimit: true, grants: [grant({ clears: ['seven_day'] })] } }) }, state })
+  await w.tick()
+  assert.equal(w.asked.length, 1, 'the plan goes by the readings alone')
+})
+
 test('one that nobody uses is at its limit already: spent while the fleet goes on at 99 %, but not while agents are refused', async (t) => {
   const w = rig(t, { active: 'A', usage: { X: plain(20), A: u(99), B: u(100) } }), at = NOW - MIN
   w.agents = [{ ...w.agents[0], replyAt: at - MIN, limitStopAt: at, limitText: "You've hit your weekly limit" }]

@@ -435,7 +435,9 @@ Gemini as out for a cautious 5 hours and hands work off to Claude as described a
   within an hour of each other count as a tie). If none has room it stays put: the pool is never
   chosen automatically (a fixed rule), so you can switch to it by hand. The idea: an account's weekly
   allowance is lost when it resets, so spend the one that expires first. At most once every 15
-  minutes, and never from the pool back to an account.
+  minutes, unless the 5-hour window is about to fill, and never from the pool back to an account.
+  When every account is low, the one that lasts longest comes first. An account whose usage can't be
+  read counts as at least as full as it was when the agents left it.
 - **Rebalancing.** Once a switch has left you on an account with a later weekly reset, Agentville
   moves back to the earlier-expiring account when it has room again (its week resets at least 6 hours
   sooner, at least 10 % of its week is left, and it has used under 80 % of its 5-hour window). It

@@ -20,11 +20,21 @@
  * windows (leaving the pool needs POOL_LEAVE_MIN_ROOM %, a company seat that much below COMPANY_OUT_AT); among accounts whose week resets within SOON_WEEK_MS the soonest reset wins, otherwise the one
  * with the most weekly room. When the active account is really out and no account has that much room, the
  * last resort is the best account that is not out itself (FALLBACK_MIN_ROOM % of the week and
- * FALLBACK_MIN_FIVE_ROOM % of the 5-hour window left), most weekly room first: a nearly-used account beats
- * a stalled fleet. A proactive switch (not yet out) never takes one. The pool is only a gap filler (AUTO_POOL)
+ * FALLBACK_MIN_FIVE_ROOM % of the 5-hour window left): a nearly-used account beats a stalled fleet. First comes the one that
+ * lasts longest: the smaller of what is left of its 5-hour window and of what its week still pays for (the measured weekly cost
+ * of one 5-hour %). An empty 5-hour window with little of the week left can last longer than a nearly full one with most of
+ * the week left, since the move itself also uses some of it. When the 5-hour window is about to fill (not the week), such an account is
+ * taken before the agents are cut off, if it lasts for TARGET_MIN_ROOM % and isn't low priority. The pool is only a gap filler
  * (AUTO_POOL): with nowhere at all to go it stays put, and `info().blocked` says so ({ why, until }) and the account log gets one line. It uses the normal switch (backups, canary,
  * rollback, audit log, running jobs only). Guards: a persisted toggle (default on), one automatic
- * switch per COOLDOWN_MS unless the account is really out (OUT_AT % or a limit hit), never during another switch. Leaving the pool ignores the cooldown and a hand pick (see AUTO_POOL).
+ * switch per COOLDOWN_MS unless the account is really out (OUT_AT % or a limit hit) or its 5-hour window is at the wall (SWITCH_AT %, or
+ * projected to fill within WALL_MS; not for an account picked by hand), never during another switch. Leaving the pool ignores the cooldown and a hand pick (see AUTO_POOL).
+ *
+ * The right account (account-levels.mjs). An account that isn't in use may not have been read since the fleet used it up, so an older
+ * reading of it counts as at least the level the fleet left it at, however it was left (a switch, by hand, for the pool, the network
+ * rule), until the window resets or a newer reading comes. And when the fleet stands on a full account all the same, a refusal that
+ * names that account's own reset counts at once. For STALE_LOGIN_MS after a change any other refusal is taken for one on the login
+ * before, also when the account before resets at the same time or isn't known.
  *
  * A dead login (2026-12-23: a saved account's login "reached its time limit and cannot be renewed", and auto-switch sat
  * on it for 7 hours because an unreadable reading meant "no action") counts as really out: why 'login_expired'. The
@@ -715,11 +725,12 @@ export function decide({ enabled, active, saved, activeUsage, usage, limitHit, l
   }
   // The 5-hour window is about to fill and nothing has TARGET_MIN_ROOM in both windows: before the agents are cut off, to an
   // account that lasts as long as such a one would, though little is left of its week. Not for a week that is nearly used up
-  // (that is spent to its end first), and not to a low-priority account.
-  if (!hard && !banned && (soft === 'five_hour' || soft === 'projected')) {
+  // (that is spent to its end first), unless this is due as well, and not to a low-priority account.
+  const fills = five >= T.SWITCH_AT ? 'five_hour' : projectedMs != null && projectedMs <= PROJECT_WITHIN_MS ? 'projected' : ''
+  if (soft && fills && !hard && !banned) {
     const fb = hold(saved.filter((id) => personalRoom(id) && !lowPriority.has(id) && lasts(id) >= T.TARGET_MIN_ROOM), (id) => usage.get(id), fbOrder)
     const next = fb.kept.sort(fbOrder)[0]
-    if (next) return go(next, { fallback: true }, fb.alone)
+    if (next) return go(next, { why: fills, fallback: true }, fb.alone)
   }
   // Really out and nothing with TARGET_MIN_ROOM: the best account that can still run, not a stalled fleet.
   if (hard && !banned) {
@@ -1392,7 +1403,9 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     const eff = sinceReset(read)
     const projectedMs = eff === read ? pace.fiveEtaMs : null
     if (u.id) { // for when the fleet has left it (usageMap)
-      const was = state.levels?.[u.id], level = noteLevel(was, { usage: u.error ? null : eff, read: readAt(u) ?? at, now: at, refusals: limited.filter((a) => !refusedFor(a)).map((a) => ({ at: refusedAt(a), resetsAt: a.refusedReset })) })
+      // Soon after a change a refusal may be the login before's, when both accounts reset then.
+      const sure = limited.filter((a) => !refusedFor(a) && (own(a) || change?.viaPool || refusedAt(a) - since > STALE_LOGIN_MS))
+      const was = state.levels?.[u.id], level = noteLevel(was, { usage: u.error ? null : eff, read: readAt(u) ?? at, now: at, refusals: sure.map((a) => ({ at: refusedAt(a), resetsAt: a.refusedReset })) })
       state.levels = { ...Object.fromEntries(Object.entries(state.levels || {}).filter(([, l]) => at - l.at < WINDOW_MS.weekly)), [u.id]: level }
       if (!sameLevel(was, level)) await save()
     }

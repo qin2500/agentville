@@ -11,7 +11,7 @@ import os from 'node:os'
 import path from 'node:path'
 import {
   decide, createSampler, urgency, mustDrain, COOLDOWN_MS, OUT_AT, REBALANCE_CHECK_MS,
-  LOW_PRIORITY_WEIGHT, LOW_PRIORITY_MARGIN, LOW_PRIORITY_DRAIN_PER_HOUR, FLAT_OUT_WEEK_PER_HOUR, URGENCY_MIN_HOURS,
+  LOW_PRIORITY_WEIGHT, LOW_PRIORITY_MARGIN, LOW_PRIORITY_DRAIN_PER_HOUR, FLAT_OUT_WEEK_PER_HOUR, NO_TARGET_WHY, URGENCY_MIN_HOURS,
 } from '../server/autoswitch.mjs'
 import { NO_LIMIT } from '../server/accounts.mjs'
 import { decideBefore } from './fixtures/autoswitch-decide-before-lowprio.mjs'
@@ -176,6 +176,7 @@ test('regular-only: the same decisions as before, on the existing fixtures and o
       quarantine: new Set(ids.filter(() => rnd() < 0.3).concat(rnd() < 0.15 ? ['A'] : [])), projectedMs: pick([null, 60e3, 3600e3]),
     })
   }
+  const lasts = (x) => Math.min(x.fiveHour.none ? Infinity : 100 - x.fiveHour.used, (97 - x.weekly.used) / 0.25)
   for (const f of fixtures) {
     const args = { enabled: true, active: 'A', saved: ['A', 'B', 'C', 'D'], limitHit: false, busy: false, lastAutoAt: 0, poolAvailable: false, now: NOW, ...f } // the pool rule: pool-gap.test.mjs
     // Optional rebalances changed on purpose (2026-12-03, REBALANCE_MIN_ROOM / SOON_WEEK_MS / REBALANCE_GAP_MS): compare the rest.
@@ -183,9 +184,12 @@ test('regular-only: the same decisions as before, on the existing fixtures and o
     if (before.why === 'rebalance' && before.action === 'switch') continue
     const now_ = decide(args)
     if (now_.why === 'rebalance' || (now_.action === 'none' && args.rebalance && before.why === 'not out')) { if (now_.why === 'rebalance') delete now_.optional }
-    assert.deepEqual(now_, before)
+    // So did the last resort (the account that lasts longest, and early for a 5-hour reason: autoswitch-fallback.test.mjs). Nothing else.
+    if (now_.fallback && before.fallback) assert.ok(args.quarantine?.size || lasts(args.usage.get(now_.to)) >= lasts(args.usage.get(before.to)))
+    else if (now_.fallback) assert.ok(before.why === NO_TARGET_WHY && ['five_hour', 'projected'].includes(now_.why) && lasts(args.usage.get(now_.to)) >= 20)
+    else assert.deepEqual(now_, before)
     const z = decide({ ...args, lowPriority: new Set(['Z']) }); delete z.optional
-    assert.deepEqual(z, before, 'a low-priority id that is not in play changes nothing')
+    assert.deepEqual(z, now_, 'a low-priority id that is not in play changes nothing')
   }
 })
 

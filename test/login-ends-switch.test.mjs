@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { createSampler, decide, ENDING_SOON_MS } from '../server/autoswitch.mjs'
+import { createSampler, decide, ENDING_SOON_MS, withReserve } from '../server/autoswitch.mjs'
 
 const H = 3600e3, DAY = 24 * H, NOW = 1_800_000_000_000
 const u = (five, week, { by, weekIn = 5 * DAY } = {}) => ({ fiveHour: { used: five, resetsAt: NOW + 3 * H }, weekly: { used: week, resetsAt: NOW + weekIn }, ...(by != null && { signInBy: NOW + by }) })
@@ -29,7 +29,7 @@ test('never without an account because of it', () => {
   assert.equal(ask({ B: u(5, 97, SOON) }).to, 'B', 'the last one that can run')
 })
 
-test('the last few percent: most room first, the date only breaks a tie', () => {
+test('the last few percent: the one that lasts longest first, the date only breaks a tie', () => {
   // C would run out at once, and the fleet would move twice.
   assert.deepEqual(ask({ B: u(5, 81, SOON), C: u(5, 97) }), { action: 'switch', to: 'B', why: 'five_hour', fallback: true })
   assert.equal(ask({ B: u(5, 94, SOON), C: u(5, 95) }).to, 'B')
@@ -131,6 +131,7 @@ test('random fleets: a date only swaps the pick for a like one that lasts, or ca
     if (d.action === without.action && d.to === without.to) { seen.same++; continue }
     assert.equal(without.action, 'switch', say())
     assert.ok(soon(without.to), say())
+    const lasts = (id) => { const x = withReserve(usage.get(id), 0, lowPriority.has(id)); return Math.min(100 - x.fiveHour.used, (97 - x.weekly.used) / 0.25) } // what the last resort goes by
     const like = (id) => company.has(id) === company.has(without.to) && (company.has(id) || lowPriority.has(id) === lowPriority.has(without.to)) // low priority doesn't count on a company seat
     if (d.action === 'switch') {
       seen.swapped++
@@ -138,7 +139,7 @@ test('random fleets: a date only swaps the pick for a like one that lasts, or ca
       assert.ok(onWork || quarantine.has(d.to) === quarantine.has(without.to), say())
       assert.equal(d.why, without.why, say())
       assert.equal(Boolean(d.fallback), Boolean(without.fallback), say())
-      if (d.fallback && !company.has(d.to)) { seen.tied++; assert.equal(usage.get(d.to).weekly.used, usage.get(without.to).weekly.used, say()) }
+      if (d.fallback && !company.has(d.to)) { seen.tied++; assert.equal(lasts(d.to), lasts(without.to), say()) }
     } else {
       seen.stayed++
       assert.ok(['prefer', 'rebalance'].includes(without.why) && !company.has('A') && like('A') && !soon('A'), say())

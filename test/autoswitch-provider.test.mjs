@@ -11,7 +11,9 @@ import { createUsagePause, pauseTargets, resumeTargets, PAUSE_TEXT, RESUME_TEXT 
 const NOW = 1_800_000_000_000
 // 972 decisions on a fixed grid, pool not available (the pool rule: pool-gap.test.mjs). 2026-12-03: re-hashed when the
 // pool became a gap filler, then for the stricter optional rebalance (only rebalance switches became 'not out').
-const GOLDEN = 'b8551cb44ddc3a39bb925fa6e39fe85db0ae48092443c112f15c64c501268f91'
+// 2026-12-24: all four re-hashed for the switch in time (at most 27 of 972 each): the cooldown at the wall, and the last resort by how
+// long an account lasts, early for a 5-hour reason. Compared one by one with the module before: nothing else changed.
+const GOLDEN = 'ba744a7dfb7421408c9964924915fdb67f5375d46690dae787f698827e77fa7d'
 
 function* grid(NOW) {
   const used = [0, 10, 50, 80, 94, 95, 98, 99, 100]
@@ -40,11 +42,11 @@ const hash = (tuning, extra = {}) => {
 // 2026-11-30: Claude's WAIT_RESET_MS went 15 min -> 0 (always switch). The original 972-case golden still holds
 // with the old wait passed as tuning; the new default has its own golden.
 const OLD_WAIT = { WAIT_RESET_MS: 15 * 60e3 }
-const GOLDEN_NO_WAIT = '27698c8b31bf126e2ee50d725a17197079585675ac54e0cdc65fb6f026b1d5a1'
+const GOLDEN_NO_WAIT = 'b77126c53a73ce7fb8f7298a6a56fb7709092582d1c42f54ad323899683f7040'
 // 2026-12-03: the low-priority reserve changed the two goldens above (the grid has a low-priority account). Without one,
-// every decision is still the pre-reserve module's: these two hashes were taken from it.
-const GOLDEN_NO_LOW = '319ee0ce6f43766a38a8aa239c129f645f81db89c91dcac2a1b0fc8558a63201'
-const GOLDEN_NO_LOW_NO_WAIT = 'af5a608be9f971d3168a4ff58be2c41fca7f75bdd2f4e0815ec1302b4de6aca8'
+// every decision was still the pre-reserve module's (these two were taken from it, until 2026-12-24).
+const GOLDEN_NO_LOW = '7ad73c2c2d58888fbf958f8d5534baaaabffc30eddb8257e895689dae1a4e109'
+const GOLDEN_NO_LOW_NO_WAIT = '12d5a4ec2e43731fa1f4188f745390b3e2378d132b16a1ff5d46bd80d878c57e'
 test('decide: with no low-priority account the reserve changes nothing', () => {
   assert.equal(hash(OLD_WAIT, { lowPriority: new Set() }), GOLDEN_NO_LOW)
   assert.equal(hash({}, { lowPriority: new Set() }), GOLDEN_NO_LOW_NO_WAIT)
