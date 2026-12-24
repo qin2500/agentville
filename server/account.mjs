@@ -681,21 +681,25 @@ export function createAccount({
       let there = profile === to // the stored login alone may have changed: not in use on the pool
       // Off the pool the stash is written before the settings, and a rollback removes it before it puts them back.
       if (moved && to === 'personal' && !fs.existsSync(stashFile)) there = false
+      // The account whose login is stored: '' for none, null when it can't be told.
+      const stored = () => accounts.readLive().then((text) => (text ? accounts.identify(text, { network: true }) : '')).catch(() => null)
       if (there && id) {
-        const live = await accounts.readLive().then((text) => (text ? accounts.identify(text, { network: true }) : '')).catch(() => null)
+        const live = await stored()
         if (live === null) { leaveOpen(cut, "the stored login can't be told"); return before }
         there = live === id
       }
       const dir = path.join(backupRoot, path.basename(String(cut.backup)))
+      const meta = await fsp.readFile(path.join(dir, 'meta.json'), 'utf8').then(JSON.parse).catch(() => ({ changed: [] }))
       if (!there) {
         if (latest.cuts.length === 1) change = before // else the one under it is looked into next
         // Not the login: a rollback puts it back first, and the user may have signed in since.
         const skip = ['credential.json', 'oauth-account.json', ...(profile === from ? ['settings.json'] : [])]
         const back = await safeRestore(dir, { skip })
-        await audit({ ...line, restart: undefined, restored: back.ok || profile === from, ...back.extra, reason: 'Agentville stopped in the middle of the switch', results: [] }).catch(unlogged)
+        const live = await stored(), was = meta.credentialAccount
+        const other = was && live !== null && live !== was && live !== id ? '. The stored login is neither the one from before nor the one asked for: it was changed since, and left as it is' : ''
+        await audit({ ...line, restart: undefined, restored: back.ok || profile === from, ...back.extra, reason: `Agentville stopped in the middle of the switch${other}`, results: [] }).catch(unlogged)
         return change || before
       }
-      const meta = await fsp.readFile(path.join(dir, 'meta.json'), 'utf8').then(JSON.parse).catch(() => ({ changed: [] }))
       const at = meta.touchedAt || cut.at, record = toucher(dir, meta, () => at)
       const touch = (...names) => record(...names).catch(() => {}) // the set may be gone: only an Undo needs it
       const jobs = await activeJobs(new Set(line.restart.jobs))

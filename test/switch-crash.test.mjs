@@ -1165,3 +1165,28 @@ test('settings that can\'t be read keep a switch open too: a notice after 10 min
   await looks(w, 15)
   assert.deepEqual(calls, [[J1, J2]])
 })
+
+test('the reason says when the stored login was changed by hand since the crash', async (t) => {
+  const PLAIN = 'Agentville stopped in the middle of the switch', CHANGED = /^Agentville stopped in the middle of the switch\. .*neither the one from before nor the one asked for/
+  const reason = async (at, live, { to = 'B', gone, ...options } = {}) => {
+    const w = world(t, options)
+    await w.dieDuring(to, at(w))
+    if (live !== undefined) w.live = live
+    if (live === 'offline') w.identify = () => { throw new Error('offline') }
+    if (gone) fs.rmSync(path.join(w.dataDir, 'account-backups'), { recursive: true })
+    await w.account.lastChangeAt()
+    assert.equal(switchLine(w).restored, true)
+    return switchLine(w).reason
+  }
+  const early = (w) => atFile(w, 'settings.json')
+  for (const live of ['C', null]) { // another account, signed out
+    assert.match(await reason(atLine, live), CHANGED)
+    assert.match(await reason(atLine, live, { pool: false }), CHANGED)
+    assert.match(await reason(early, live), CHANGED)
+    assert.match(await reason((w) => inRollback(w, atFile(w, 'settings.json')), live, { to: 'personal' }), CHANGED)
+  }
+  assert.equal(await reason(early), PLAIN, 'B, asked for')
+  assert.equal(await reason((w) => (stop) => { w.onActivate = stop }), PLAIN, 'A, from before')
+  assert.equal(await reason(early, 'offline'), PLAIN)
+  assert.equal(await reason(early, 'C', { gone: true }), PLAIN, 'the one from before is not known')
+})
