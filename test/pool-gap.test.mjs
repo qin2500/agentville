@@ -767,7 +767,7 @@ test('every agent on opus, moved for it to an account that turns out to lack it 
   }
 })
 
-test('stopped on a model\'s limit with nowhere to go: the user is told once an hour, and nobody is paused', async () => {
+test('stopped on a model\'s limit with nowhere to go: the user is told once, not every hour, and nobody is paused', async () => {
   for (const [name, agents, extra, title] of [['half of them', [opusOut('j1', NOW - MIN), sonnet('s1')], {}, 'Agents stopped'], ['most of them, no pool', [opusOut('j1', NOW - MIN)], { poolAvailable: false }, 'Agents stopped'],
     ['most of them, the switch to the pool fails', [opusOut('j1', NOW - MIN)], { switchFails: true }, 'Agents stopped'], ['nobody is stopped on it', [job('j1'), sonnet('s1')], {}],
     ['one has it, but the switch there fails', [opusOut('j1', NOW - MIN), sonnet('s1')], { out: { L: known({ opus: NOW + DAY }) }, switchFails: true }]]) {
@@ -775,14 +775,14 @@ test('stopped on a model\'s limit with nowhere to go: the user is told once an h
     const r = opusOutEverywhere(agents, { ...extra, sampler: { notice: async (ids, n) => { notices.push([r.env.at - NOW, n.title]); return ids } } })
     try {
       for (let i = 0; i < 12; i++) { await r.tick(i && 10 * MIN); assert.equal((await r.sampler.info()).blocked, null, `${name}, ${i}`) }
-      assert.deepEqual(notices, title ? [[0, title], [H, title]] : [], name)
+      assert.deepEqual(notices, title ? [[0, title]] : [], name)
       if (!title) continue
       r.env.agents = [job('j1', { replyAt: r.env.at }), sonnet('s1')]
       await r.tick(MIN)
       r.env.agents = [opusOut('j1', r.env.at), sonnet('s1')]
       r.env.switchFails = true
       await r.tick(MIN)
-      assert.equal(notices.length, 3, `${name}: it worked in between`)
+      assert.equal(notices.length, 2, `${name}: it worked in between`)
     } finally { r.done() }
   }
 })

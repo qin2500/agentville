@@ -19,7 +19,7 @@ under [Privacy & safety](#privacy--safety).
 | **Building** | It's actively working right now. | A live session mid-turn, a background job the scheduler reports active. |
 
 Agents quiet for 24 hours, or that finished cleanly, are **resting**: tucked away by default but
-searchable. The window title shows how many are stalled, and Settings can turn on desktop
+searchable. One that waits for its usage limit to reset stays in view until then. The window title shows how many are stalled, and Settings can turn on desktop
 notifications. The exact rules are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#how-agents-are-sorted-into-buckets).
 
 **Hierarchy.** If you run orchestrators, Agentville shows the structure: a **boss** with its

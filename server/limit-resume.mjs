@@ -13,17 +13,18 @@
  * - it is a live, top-level Claude Code agent (usage-pause's own filter: never a sub-agent, a hidden agent,
  *   Agentville's own session, another provider, or a resting one) whose scheduler record says the harness limit
  *   (`limitStopAt`), newer than the last "continue" it got from any path (`told`, see `noteSent`) and under
- *   MAX_AGE_MS old (NET_MAX_AGE_MS when the network cut it off);
+ *   MAX_AGE_MS old (NET_MAX_AGE_MS when the network cut it off), counted from the reset its refusal named if that is later;
  * - usage is back: not holding (usage-pause paused or resuming, or fleet sending off), auto-switch not blocked,
  *   `canRequest()` true, a usage reading taken AFTER the stop, and Claude's credential cache past the last
  *   account change (SETTLE_MS); and not before the reset its own refusal named, unless that refusal is history
  *   (`over(agent)`: it was on the login before, or its limit was reset early). A pool that couldn't sign in to its own
  *   accounts names none: only once somebody gets a reply there, or the agent is on another login;
  * - when the network cut it off (`netStopAt`): the network works again. That has to be known: from a reply any agent got since the
- *   last such error, else from `online()`, and in two ticks in a row since it was cut off, as a moment of network would only
- *   cost each a try. Only while auto-switch is on (`auto()`), unlike the other stops. On the pool (`pool()`) `online()` asks
- *   another host than the agents do, which alone may stay blocked: there one agent, the one stopped longest, is told anyway
- *   PROBE_HOLD_MS after the last cut-off or "continue" of any, and one reply shows for FAR_FRESH_MS that the others can go on;
+ *   last such error, or the pool's answer that it is too busy, else from `online()`, and in two ticks in a row since it was cut
+ *   off, as a moment of network would only cost each a try. Only while auto-switch is on (`auto()`), unlike the other stops. On
+ *   the pool (`pool()`) `online()` asks another host than the agents do, which alone may stay blocked: there one agent, the
+ *   one stopped longest, is told anyway PROBE_HOLD_MS after the last cut-off or "continue" of any, and one answer shows for
+ *   FAR_FRESH_MS that the others can go on;
  * - no handoff owns it (`owner(id, stopAt)` is 'pause': a non-terminal or done handoff, or a hand-back that
  *   already resumed it, means the handoff flow resumes it, never this module);
  * - it did not get a "continue" in the last REPEAT_MS: an agent that stops again right after one is left to the
@@ -37,19 +38,24 @@
  *
  * `told[id]` is saved before each send, so a restart never sends twice; a failed delivery is retried on later
  * ticks, at most MAX_TRIES times per stop. Every other path that sends a "continue" calls `noteSent(ids)`, so an
- * agent is never told twice for one stop. Ids and statuses only in logs. State: `<dataDir>/limit-resume.json`.
+ * agent is never told twice for one stop. One that stopped on a limit and wasn't told in time is named to the user once
+ * (`onLeft`). Ids and statuses only in logs. State: `<dataDir>/limit-resume.json`.
  */
 import fs from 'node:fs'
 import fsp from 'node:fs/promises'
 import path from 'node:path'
 import { writeAtomic } from './accounts.mjs'
+import { AFTER_RESET_MS, RESET_MAX_MS, REASONS, stopReset } from './classify.mjs'
 import { NUDGE_AFTER_SWITCH_MS, PROBE_HOLD_MS } from './autoswitch.mjs'
+import { busyAt } from './login-evidence.mjs'
 import { problem, shouldPause, RESUME_TEXT } from './usage-pause.mjs'
 
-/** Stops older than this are history: never resumed from here (e.g. right after a fresh install). */
-export const MAX_AGE_MS = 12 * 3600e3
+/** Stops older than this are history: never resumed from here (e.g. right after a fresh install). One whose refusal named a reset: this long after it. */
+export const MAX_AGE_MS = AFTER_RESET_MS
 /** Longer for one the network cut off: an outage of a night and a morning, with one question in two hours on the pool, ends after that. An agent quiet for 24 h rests (classify.mjs REST_MS). */
 export const NET_MAX_AGE_MS = 24 * 3600e3
+/** What was told or said about a stop is kept for longer than any stop counts. */
+const KEEP_MS = RESET_MAX_MS + 3 * MAX_AGE_MS
 /** An agent that got a "continue" (from any path) is not told again for this long. */
 export const REPEAT_MS = 30 * 60e3
 /** After an account change, wait out Claude's credential cache before any "continue" (autoswitch.mjs). */
@@ -70,15 +76,19 @@ export const STAGGER_MS = 2000
  * The agents stopped on the limit that this module may resume, ignoring usage: `[{ id, name, stopAt }]`. Pure. Also those
  * the pool throttled or a gateway failed (`tempStop`), or that it refused because it can't sign in to its own accounts
  * (`poolDownAt`), or whose last request the network cut off (`netStopAt`): they too stay stopped until someone tells them.
- * `told`: id -> when it last got a "continue".
+ * `told`: id -> when it last got a "continue". `left`: instead, the ones that stopped on a limit and have been too old for
+ * that for less than MAX_AGE_MS: nobody tells them any more.
  */
-export function stoppedAgents(agents, { told = {}, now = Date.now(), selfId = null } = {}) {
+export function stoppedAgents(agents, { told = {}, now = Date.now(), selfId = null, left = false } = {}) {
   const seen = new Set()
   const out = []
   for (const a of agents || []) {
     const stopAt = Number(a?.poolDownAt) || Number(a?.limitStopAt) || Number(a?.tempStop?.at) || Number(a?.netStopAt) || 0
-    if (!(stopAt > 0) || seen.has(a.id) || problem(a, selfId)) continue
-    if (now - stopAt > (stopAt === a.netStopAt ? NET_MAX_AGE_MS : MAX_AGE_MS) || stopAt <= (told[a.id] || 0)) continue
+    const limit = stopAt > 0 && Number(a.limitStopAt) === stopAt
+    // One that is left may rest by now, as it has been quiet for long.
+    if (!(stopAt > 0) || seen.has(a.id) || (left && !limit) || problem(left && a.reason === REASONS.quiet ? { ...a, bucket: '' } : a, selfId)) continue
+    const age = now - (limit && stopReset(a) || stopAt), max = stopAt === a.netStopAt ? NET_MAX_AGE_MS : MAX_AGE_MS // it can't go on before its reset
+    if ((left ? age <= max || age > 2 * max : age > max) || stopAt <= (told[a.id] || 0)) continue
     seen.add(a.id)
     out.push({ id: a.id, name: typeof a.name === 'string' ? a.name : '', stopAt })
   }
@@ -95,10 +105,11 @@ export function stoppedAgents(agents, { told = {}, now = Date.now(), selfId = nu
  * before, others get replies), which doesn't clear its tries, or 0 while the refusal stands;
  * `early(agent)`: a "continue" now would be lost or refused (autoswitch.mjs has both); `online()`: the network works, by a plain
  * request to the API; `pool()`: the agents' requests go to the pool, not to the host `online()` asks; `auto()`: auto-switch is on;
- * `onLimit(id, { tries, retryAt })`: that agent reached TRIES_MAX, once until its count starts again.
+ * `onLimit(id, { tries, retryAt })`: that agent reached TRIES_MAX, once until its count starts again;
+ * `onLeft(agents)`: these stopped on a limit and nobody will tell them any more, once per stop. -> the ids that got the notice.
  */
 export function createLimitResume({ dataDir, agents, canRequest, readingAt = () => 0, changedAt = () => 0, blocked = () => null,
-  holding = () => false, owner = () => 'pause', over = () => 0, early = () => false, online = () => false, pool = () => false, auto = () => true, onLimit = () => {}, deliverTo, selfId = null, log = () => {}, now = Date.now,
+  holding = () => false, owner = () => 'pause', over = () => 0, early = () => false, online = () => false, pool = () => false, auto = () => true, onLimit = () => {}, onLeft = () => [], deliverTo, selfId = null, log = () => {}, now = Date.now,
   sleep = (ms) => new Promise((r) => setTimeout(r, ms)), repeatMs = REPEAT_MS, settleMs = SETTLE_MS, maxTries = MAX_TRIES,
   staggerMs = STAGGER_MS, text = RESUME_TEXT }) {
   const file = path.join(dataDir, 'limit-resume.json')
@@ -110,12 +121,12 @@ export function createLimitResume({ dataDir, agents, canRequest, readingAt = () 
   function loadSync() {
     let s = null
     try { s = JSON.parse(fs.readFileSync(file, 'utf8')) } catch { s = null }
-    const out = { enabled: true, told: {}, tries: {}, asked: {}, limited: {}, net: {} }
+    const out = { enabled: true, told: {}, tries: {}, asked: {}, limited: {}, net: {}, left: {} }
     if (!s || typeof s !== 'object' || Array.isArray(s)) return out
     if (typeof s.enabled === 'boolean') out.enabled = s.enabled
     const map = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : {})
     for (const [id, at] of Object.entries(map(s.told))) if (Number(at) > 0) out.told[id] = Number(at)
-    for (const [id, at] of Object.entries(map(s.limited))) if (Number(at) > 0) out.limited[id] = Number(at)
+    for (const key of ['limited', 'left']) for (const [id, at] of Object.entries(map(s[key]))) if (Number(at) > 0) out[key][id] = Number(at)
     for (const key of ['asked', 'net']) for (const [id, l] of Object.entries(map(s[key]))) if (Array.isArray(l)) out[key][id] = l.map(Number).filter((at) => at > 0)
     for (const [id, x] of Object.entries(map(s.tries))) if (Number(x?.stop) > 0) out.tries[id] = { stop: Number(x.stop), n: Number(x.n) || 0 }
     return out
@@ -196,8 +207,8 @@ export function createLimitResume({ dataDir, agents, canRequest, readingAt = () 
 
   /** Now, if the network works, else 0. `all`: the scan's agents; `far`: on the pool. */
   async function netWorks(all, far) {
-    const lost = Math.max(0, ...all.map((a) => a.netStopAt || 0)), reply = Math.max(0, ...all.map((a) => a.replyAt || 0))
-    return (reply > lost && now() - reply < (far ? FAR_FRESH_MS : NET_FRESH_MS)) || await safe(online, false) ? now() : 0
+    const lost = Math.max(0, ...all.map((a) => a.netStopAt || 0)), heard = Math.max(0, ...all.map((a) => Math.max(a.replyAt || 0, busyAt(a))))
+    return (heard > lost && now() - heard < (far ? FAR_FRESH_MS : NET_FRESH_MS)) || await safe(online, false) ? now() : 0
   }
 
   async function tickOnce() {
@@ -216,10 +227,15 @@ export function createLimitResume({ dataDir, agents, canRequest, readingAt = () 
         const s = { ...one, net: a.netStopAt === one.stopAt, replyAt: a.replyAt || 0 }
         if (temp) return { ...s, resetsAt: temp.retryAt, over: 0 }
         // The pool's own login names no reset: only a reply there, or another login, ends that one.
-        return { ...s, resetsAt: a.poolDownAt > 0 ? Infinity : a.refusedReset || 0, over: await safe(() => over(a, state.told[a.id] || 0), 0) }
+        return { ...s, resetsAt: a.poolDownAt > 0 ? Infinity : a.limitStopAt > 0 ? stopReset(a) : a.refusedReset || 0, over: await safe(() => over(a, state.told[a.id] || 0), 0) }
       }))
     }
     const first = await stopped(false)
+    const left = stoppedAgents(all, { ...opts(), left: true }).filter((a) => state.left[a.id] !== a.stopAt && ownerOf(a.id, a.stopAt) === 'pause')
+    if (left.length && (await safe(() => onLeft(left), []))?.length) {
+      for (const a of left) state.left[a.id] = a.stopAt
+      await save()
+    }
     if (!first.length) return []
     // Usage must really be back: auto-switch not blocked, room on the active account, the credential cache past the last change.
     if (shouldPause({ blocked: await safe(blocked, null), now: t })) return []
@@ -272,7 +288,8 @@ export function createLimitResume({ dataDir, agents, canRequest, readingAt = () 
     }
     // Forget agents whose stops are long past.
     let pruned = false
-    for (const [id, at] of Object.entries(state.told)) if (t - at > MAX_AGE_MS + NET_MAX_AGE_MS) { delete state.told[id]; delete state.asked[id]; delete state.limited[id]; delete state.net[id]; pruned = true }
+    for (const [id, at] of Object.entries(state.left)) if (t - at > KEEP_MS) { delete state.left[id]; pruned = true }
+    for (const [id, at] of Object.entries(state.told)) if (t - at > KEEP_MS) { delete state.told[id]; delete state.asked[id]; delete state.limited[id]; delete state.net[id]; pruned = true }
     if (pruned) await save()
     if (results.length) safeLog({ at: t, action: 'limit-resume', source: 'limit-resume', results })
     return results

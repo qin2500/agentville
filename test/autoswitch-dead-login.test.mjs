@@ -10,7 +10,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { createSampler, decide, parkTarget, loginExpiredNotice, deadLoginNotice, STUCK_NOTICE, STUCK_NOTICE_EVERY_MS, DEAD_SWEEP_MS, CRED_CACHE_MS, NUDGE_AFTER_SWITCH_MS, NO_TARGET_WHY, TOKEN_DEAD_AFTER_MS, STALE_LOGIN_MS } from '../server/autoswitch.mjs'
+import { createSampler, decide, parkTarget, loginExpiredNotice, deadLoginNotice, STUCK_NOTICE, STUCK_NOTICE_AGAIN_MS, DEAD_SWEEP_MS, CRED_CACHE_MS, NUDGE_AFTER_SWITCH_MS, NO_TARGET_WHY, TOKEN_DEAD_AFTER_MS, STALE_LOGIN_MS } from '../server/autoswitch.mjs'
 import { usageReader, deadReply, createLoginStrikes, LOGIN_DEAD_CONFIRM_MS } from '../server/accounts.mjs'
 import { isAuthFailure } from '../server/claude-code.mjs'
 
@@ -102,7 +102,8 @@ test('an expired login picked by hand is left too, inside the cooldown, and goes
     assert.equal(d.blocked?.why, 'all accounts low')
     assert.equal(n.calls.length, 0)
     // No switch notice; each dead login once, then the loud "nowhere to go" one.
-    assert.deepEqual(n.notices.map((x) => x.message), [deadLoginNotice('acct-a').message, deadLoginNotice('acct-b').message, STUCK_NOTICE.message])
+    assert.deepEqual(n.notices.map((x) => x.message), [deadLoginNotice('acct-a').message, deadLoginNotice('acct-b').message, n.notices.at(-1).message])
+    assert.ok(n.notices.at(-1).message.startsWith(`${STUCK_NOTICE.message} The next limit is reset on `))
   } finally { n.done() }
 })
 
@@ -359,18 +360,19 @@ test('5. any saved account whose login dies, active or not, raises one notice pe
   } finally { q.done() }
 })
 
-test('6. every account out or dead and nowhere to move: a loud notice, repeated at most hourly while it lasts', async () => {
+test('6. every account out or dead and nowhere to move: a loud notice with the next reset, for the same agents again after 12 hours', async () => {
   const out = { fiveHour: w(100, 4 * H), weekly: w(100, 2 * DAY) }
-  const r = rig({ reading: { fiveHour: w(100, 4 * H), weekly: w(40, 3 * DAY) }, agents: [job('boss-1', { role: 'boss' })], usage: [['A', { fiveHour: w(100, 4 * H), weekly: w(40, 3 * DAY) }], ['B', out], ['C', { ...DEAD }]] })
+  const week = { fiveHour: w(10, 4 * H), weekly: w(100, 3 * DAY) } // out for longer than this test runs
+  const r = rig({ reading: week, agents: [job('boss-1', { role: 'boss' })], usage: [['A', week], ['B', out], ['C', { ...DEAD }]] })
   try {
     let d = await r.sampler.tick()
     assert.equal(d.blocked?.why, 'all accounts low')
-    const loud = () => r.notices.filter((x) => x.message === STUCK_NOTICE.message).length
+    const loud = () => r.notices.filter((x) => x.message.startsWith(`${STUCK_NOTICE.message} The next limit is reset on `)).length
     assert.equal(loud(), 1)
-    for (let m = 0; m < 50; m += 10) { r.advance(10 * MIN); await r.sampler.tick() }
-    assert.equal(loud(), 1, 'not more than hourly')
-    r.advance(STUCK_NOTICE_EVERY_MS - 50 * MIN); await r.sampler.tick()
-    assert.equal(loud(), 2, 'again after an hour: never silent all night')
+    for (let m = 0; m < STUCK_NOTICE_AGAIN_MS / MIN - 10; m += 10) { r.advance(10 * MIN); await r.sampler.tick() }
+    assert.equal(loud(), 1, 'the same agents for the same reason: not every hour')
+    r.advance(10 * MIN); await r.sampler.tick()
+    assert.equal(loud(), 2, 'again after 12 hours')
     const log = fs.readFileSync(path.join(r.dataDir, 'account-log.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l))
     assert.equal(log.filter((e) => e.action === 'autoswitch_stuck_notice').length, 2)
     // An account frees up: switched, the episode ends, no more loud notices.
@@ -387,7 +389,7 @@ test('6. every account out or dead and nowhere to move: a loud notice, repeated 
     p.advance(3 * MIN)
     const d = await p.sampler.tick()
     assert.equal(d.blocked?.account, 'pool')
-    assert.ok(p.notices.some((x) => x.message === STUCK_NOTICE.message))
+    assert.ok(p.notices.some((x) => x.message.startsWith(STUCK_NOTICE.message)))
   } finally { p.done() }
 })
 

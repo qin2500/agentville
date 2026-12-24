@@ -108,7 +108,7 @@ test('a model that needs usage credits is neither a refusal nor a reply, and doe
 
 test('poolError: each wording, on its own', () => {
   const out = (model, resetMs) => ({ kind: 'out', model, resetMs })
-  const wait = (resetMs) => ({ kind: 'wait', resetMs })
+  const wait = (resetMs, answered = false) => ({ kind: 'wait', resetMs, answered })
   for (const [text, want] of [
     [OUT, out('opus', OUT_MS)],
     [NESTED, out('sonnet', (2 * 60 + 47) * MIN)], // the model and the reset next to it, not the ones around it
@@ -118,15 +118,15 @@ test('poolError: each wording, on its own', () => {
     ['API Error: Request rejected (429) · [Opus Fans/cc/claude-haiku-0-0] Quota exhausted (reset after 45s)', out('haiku', 45_000)], // never the provider's name
     ['API Error: Request rejected (429) · Quota exhausted for cc/some-model-0', out('', null)],
     ['API Error: 429 {"error":{"message":"Quota exhausted for cc/claude-fable-0-0 (reset after 3h)"}}', out('fable', 180 * MIN)],
-    [BUSY, wait(307_000)],
-    [EXCEED, wait(null)],
-    ['API Error: Request rejected (429)', wait(null)],
-    ['API Error: Request rejected (429) · a wording nobody has seen yet', wait(null)],
+    [BUSY, wait(307_000, true)],
+    [EXCEED, wait(null, true)],
+    ['API Error: Request rejected (429)', wait(null, true)],
+    ['API Error: Request rejected (429) · a wording nobody has seen yet', wait(null, true)],
     [DOWN, wait(26_000)],
     [SLOW, wait(95_000)],
-    [LOADED, wait(null)],
-    [`API Error: ${LOADED}`, wait(null)],
-    ['API Error: 529 Overloaded. This is a server-side issue, usually temporary', wait(null)],
+    [LOADED, wait(null, true)],
+    [`API Error: ${LOADED}`, wait(null, true)],
+    ['API Error: 529 Overloaded. This is a server-side issue, usually temporary', wait(null, true)],
     ['API Error: 503 [example/cc/claude-opus-0-0] Service temporarily unavailable (reset after 26s). This is a server-side issue, usually temporary', wait(26_000)],
     ['API Error: 504 [example/cc/claude-opus-0-0] Gateway timeout (reset after 1m 35s). This is a server-side issue', wait(95_000)],
     ['API Error: 504 [example/cc/claude-opus-0-0] [example/cc/claude-opus-0-0] Gateway timeout (reset after 1m 35s). This is a server-side issue', wait(95_000)],
@@ -137,8 +137,8 @@ test('poolError: each wording, on its own', () => {
     ['API Error: Connection dropped (ECONNRESET). Check the gateway set in ANTHROPIC_BASE_URL, then try again.', wait(null)],
     ['API Error: 503 [example/cc/claude-opus-0-0] [503]: {"error":{"message":"Gateway upstream account authentication failed. A pool administrator must reconnect the affected provider accounts; try later"}}', { kind: 'admin' }],
     ['API Error: 503 Gateway upstream account authentication failed. A pool administrator must reconnect the accounts (reset after 1m 44s). This is a server-side issue', { kind: 'admin' }], // waiting doesn't help, whatever it says
-    [THROTTLE, wait(null)],
-    [`${R429}Quota exhausted (not your usage limit)`, wait(null)], // whatever else it says
+    [THROTTLE, wait(null, true)],
+    [`${R429}Quota exhausted (not your usage limit)`, wait(null, true)], // whatever else it says
     [ADMIN, { kind: 'admin' }],
     [`  ${ADMIN}\n`, { kind: 'admin' }],
   ]) assert.deepEqual(cc.poolError(text), want, text)
@@ -182,11 +182,11 @@ test('netStopAt: when the network cut off the last request, in a job as in a ses
 
 test('tempStop: a parked agent whose transcript ends on an error that passes, and when to try again', async () => {
   const at = ago(20)
-  const cases = [[BUSY, 307_000], [EXCEED, 2 * MIN], [DOWN, 2 * MIN], [SLOW, 2 * MIN], [LOADED, 2 * MIN], [THROTTLE, 2 * MIN]] // never sooner than 2 min
-  for (const [text, ms] of cases) {
+  const cases = [[BUSY, 307_000, true], [EXCEED, 2 * MIN, true], [DOWN, 2 * MIN, false], [SLOW, 2 * MIN, false], [LOADED, 2 * MIN, true], [THROTTLE, 2 * MIN, true]] // never sooner than 2 min; did the pool answer
+  for (const [text, ms, answered] of cases) {
     const sid = job(talk([reply(ago(30)), user(ago(21)), failed(at, text)]), 'Working on it', { state: 'working', tempo: 'idle', updatedAt: ago(2) })
     const a = await agentOf(sid)
-    assert.deepEqual([a.tempStop, a.poolDownAt, a.limitStopAt, a.limitDetail], [{ at, retryAt: at + ms }, 0, 0, ''], text)
+    assert.deepEqual([a.tempStop, a.poolDownAt, a.limitStopAt, a.limitDetail], [{ at, retryAt: at + ms, answered }, 0, 0, ''], text)
     append(sid, { type: 'system', subtype: 'turn_duration', timestamp: iso(ago(19)) })
     assert.ok((await agentOf(sid)).tempStop, 'bookkeeping after it changes nothing')
     append(sid, user(ago(1)))
@@ -333,8 +333,9 @@ test('a job parked on a used-up pool quota is stopped on a limit, in our own wor
   const records = [reply(ago(30)), user(ago(21)), failed(ago(20), OUT)]
   const a = await agentOf(job(talk(records), OUT, { updatedAt: ago(2) }))
   assert.deepEqual([a.limitStopAt, a.limitDetail, a.tempStop], [ago(20), 'Quota exhausted for opus', null])
+  assert.equal(a.errorReason, `Usage limit · resets ${new Date(a.refusedReset).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}`)
   const plain = await agentOf(job(talk([reply(ago(30)), failed(ago(20), 'API Error: Request rejected (429) · Quota exhausted')]), ''))
-  assert.deepEqual([plain.limitStopAt, plain.limitDetail], [ago(20), 'Quota exhausted'])
+  assert.deepEqual([plain.limitStopAt, plain.limitDetail, plain.errorReason], [ago(20), 'Quota exhausted', 'Usage limit reached'])
   // The scheduler words it its own way, or a restart cleared it: the end of the transcript still shows the refusal.
   const worded = job(talk(records), 'Waiting for a prompt', { updatedAt: ago(2) })
   assert.deepEqual([(await agentOf(worded)).limitStopAt, (await agentOf(worded)).limitDetail], [ago(20), 'Quota exhausted for opus'])
@@ -371,7 +372,7 @@ test('a plain session, without a job, has the same facts', async () => {
   assert.equal(a.liveSince, ago(1), 'when its process started: it may still be on the login before a pool change')
   assert.deepEqual(Object.fromEntries(FACTS.map((k) => [k, a[k]])), { replyAt: ago(30), replyModel: 'opus', refusals: [ago(20)], refusedModel: 'sonnet', refusedReset: RESET * 1000 })
   const wait = talk([reply(ago(30)), failed(ago(20), BUSY)]), down = talk([reply(ago(30)), failed(ago(20), ADMIN)])
-  assert.deepEqual([(await agentOf(wait)).tempStop, (await agentOf(down)).poolDownAt], [{ at: ago(20), retryAt: ago(20) + 307_000 }, ago(20)])
+  assert.deepEqual([(await agentOf(wait)).tempStop, (await agentOf(down)).poolDownAt], [{ at: ago(20), retryAt: ago(20) + 307_000, answered: true }, ago(20)])
   live(wait, 'busy')
   assert.equal((await agentOf(wait)).tempStop, null, 'not while it works')
 })

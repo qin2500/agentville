@@ -60,7 +60,8 @@ reloads when a server with a new `startedAt` answers.
 The server applies these rules in order and stops at the first match:
 
 1. Quiet for more than 24 h, or done, stopped or closed → **resting**. Resting agents are
-   hidden by default but searchable.
+   hidden by default but searchable. A live agent stopped at a usage limit is waiting instead:
+   it rests 12 h after the reset its refusal named (at most 8 days after the stop) at the earliest.
 2. Needs you → **stalled**. Detected from:
    - the scheduler reporting a background job `blocked` ("Needs your input"), unless its tempo is
      `active` or its process is busy: answering a blocked job starts a turn without clearing `blocked`;

@@ -50,3 +50,12 @@ export function stateOn(a, login) {
 /** The latest reply any of `agents` got on this login (of `model` only, when named), 0 for none. */
 export const lastReplyOn = (agents, login, model = '') => Math.max(0, ...agents
   .filter((a) => a.replyAt > onLoginFrom(a, login) && (!model || a.replyModel === model)).map((a) => a.replyAt))
+
+/** When the pool told agent `a` that it is too busy, if its last request ended so, else 0. No refusal, but it answered. */
+export const busyAt = (a) => (a?.tempStop?.answered && a.tempStop.at) || 0
+
+/** The latest answer any of `agents` got on this login, also a refusal or that it is too busy, 0 for none: it could be reached then. */
+export const lastAnswerOn = (agents, login) => Math.max(lastReplyOn(agents, login), ...agents.map((a) => {
+  const at = Math.max(refusedAt(a), busyAt(a))
+  return at > onLoginFrom(a, login) ? at : 0
+}))

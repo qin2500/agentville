@@ -16,6 +16,12 @@ import { providerOfAgent } from './providers/contract.mjs'
 
 /** Rule 7's "old". One global threshold. */
 export const REST_MS = 24 * 60 * 60 * 1000
+/** An agent stopped at a limit may be told to go on for this long after its reset (limit-resume.mjs), so it doesn't rest before. */
+export const AFTER_RESET_MS = 12 * 60 * 60 * 1000
+/** The longest limit is a week: a reset named for later than this after the stop isn't believed. */
+export const RESET_MAX_MS = 8 * 24 * 60 * 60 * 1000
+/** The reset that the refusal agent `a` is stopped on names, 0 for none that can be believed. */
+export const stopReset = (a) => (a?.limitStopAt > 0 && a.refusedReset > a.limitStopAt && a.refusedReset - a.limitStopAt <= RESET_MAX_MS ? a.refusedReset : 0)
 /** Quiet this long (no transcript write, job update or registry status) and the agent is gone from the app. */
 export const QUIET_REMOVE_DAYS = 10
 export const QUIET_REMOVE_MS = QUIET_REMOVE_DAYS * 24 * 60 * 60 * 1000
@@ -98,8 +104,8 @@ const ROLES = new Set(['boss', 'lead', 'sub', 'solo'])
 /** Rules 1-4, 6, 7 for one agent, ignoring children. Rule 5 is applied in `build`. */
 export function classify(a, now = Date.now()) {
   const r = (bucket, reason, reasonSource, since) => ({ bucket, reason, reasonSource, since: since || a.lastActivityAt || 0 })
-  // Age first: a week-old "blocked" or "failed" record is history, not something to chase.
-  if (now - (a.lastActivityAt || 0) > REST_MS) return r('resting', REASONS.quiet, 'lifecycle')
+  // Age first: a week-old "blocked" or "failed" record is history, not something to chase. Unless it waits for its limit's reset.
+  if (now - (a.lastActivityAt || 0) > REST_MS && !(a.live && now - stopReset(a) <= AFTER_RESET_MS)) return r('resting', REASONS.quiet, 'lifecycle')
   if (['done', 'stopped', 'closed', 'replaced', 'superseded'].includes(a.lifecycle)) return r('resting', REASONS[a.lifecycle], 'lifecycle')
   if (a.needsUser) return { ...r('stalled', PROMPTS[a.prompt] || a.needsUserReason || REASONS.needsUser, a.needsUserSource === 'scheduler' ? 'scheduler' : 'tool'), prompt: PROMPTS[a.prompt] ? a.prompt : null } // 1
   if (a.lifecycle === 'failed') return r('stalled', a.errorReason || REASONS.failed, 'lifecycle') // 2

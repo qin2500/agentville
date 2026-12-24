@@ -106,20 +106,20 @@ export function apiLimitOf(r) {
 /**
  * The errors of the pool's gateway (some of them Claude Code words itself), one line per wording, the first that matches:
  *   out    the quota of a model is used up: the only one that is a usage-limit refusal
- *   wait   passes by itself: a throttle, or the pool busy or down for a moment
+ *   wait   passes by itself: a throttle, or the pool busy or down for a moment (`true`: it did answer, so it can be reached)
  *   admin  the pool's own login is refused: only its administrator can fix that
  */
 const says = (words) => new RegExp(String.raw`^(?:API Error\b.*)?${words}`, 'is') // at the start, or anywhere in an API error
 const POOL_ERRORS = [
-  ['wait', /^API Error\b.*not your usage limit/is], // Anthropic's own throttle, whatever else it says
+  ['wait', /^API Error\b.*not your usage limit/is, true], // Anthropic's own throttle, whatever else it says
   ['out', /^API Error\b.*?\b429\b.*?\bQuota exhausted\b/is], // also quoted inside another error
-  ['wait', /^API Error: Request rejected \(429\)/i], // "Rate limit exceeded", and any other 429
+  ['wait', /^API Error: Request rejected \(429\)/i, true], // "Rate limit exceeded", and any other 429
   ['admin', says('Gateway upstream account authentication failed')],
   ['wait', says('Service temporarily unavailable')],
   ['wait', says('Gateway timeout')],
   ['wait', /^API Error: (504|524|530) \{.*"status":\1\b/is], // a server behind it didn't answer, as the one in front of it words that
   ['wait', says(String.raw`\{"error":"Member authorization unavailable"`)],
-  ['wait', says(String.raw`(?:Repeated )?529 Overloaded\b`)],
+  ['wait', says(String.raw`(?:Repeated )?529 Overloaded\b`), true],
   ['wait', /^API Error: Connection dropped \(ECONNRESET\)/i], // "Check the gateway set in ANTHROPIC_BASE_URL"
 ]
 /** A request the network cut off (it was away, refused the connection or stalled, or the computer slept), as Claude Code words it: nothing is wrong with the login or the API. */
@@ -134,13 +134,13 @@ function resetAfter(text) {
 }
 /**
  * What the pool's gateway says in a failed request's text, or in a parked job's `detail`: `{ kind: 'out', model, resetMs }`
- * (the model family, '' if it names none), `{ kind: 'wait', resetMs }` or `{ kind: 'admin' }`; null for anything else.
+ * (the model family, '' if it names none), `{ kind: 'wait', resetMs, answered }` or `{ kind: 'admin' }`; null for anything else.
  */
 export function poolError(text) {
   const t = typeof text === 'string' ? text.trim() : ''
-  const kind = POOL_ERRORS.find(([, p]) => p.test(t))?.[0]
+  const [kind, , answered = false] = POOL_ERRORS.find(([, p]) => p.test(t)) || []
   if (!kind || kind === 'admin') return kind ? { kind } : null
-  if (kind === 'wait') return { kind, resetMs: resetAfter(t) }
+  if (kind === 'wait') return { kind, resetMs: resetAfter(t), answered }
   // The model and the reset that belong to the quota, which may be a quote; else the model asked for: "[provider/cc/model] ".
   const quota = t.slice(t.search(/\bQuota exhausted\b/i))
   const model = familyOf(/^Quota exhausted for (\S+)/i.exec(quota)?.[1]) || familyOf(/\(429\) · \[[^\]]*\/([^\]/]*)\]/.exec(t)?.[1])
@@ -148,6 +148,8 @@ export function poolError(text) {
 }
 /** Our own words for a used-up pool quota (the gateway's are never kept), '' for any other pool error. */
 const quotaText = (e) => (e?.kind === 'out' ? `Quota exhausted${e.model ? ` for ${e.model}` : ''}` : '')
+/** A pool quota as the list shows it, worded like the harness's own limit (usageLimitReason). */
+const quotaReason = (resetsAt) => (resetsAt > 0 ? `Usage limit · resets ${new Date(resetsAt).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}` : 'Usage limit reached')
 
 /** The model family a model id or a limit's wording names, or ''. */
 const familyOf = (s) => /\b(?:opus|sonnet|haiku|fable|mythos)\b/i.exec(typeof s === 'string' ? s : '')?.[0].toLowerCase() || ''
@@ -253,12 +255,12 @@ const loginFacts = (f) => ({ replyAt: f ? f.replyAt : null, replyModel: f?.reply
 const TEMP_RETRY_MS = 2 * 60_000
 /**
  * Server-private (not in the API): the pool error (no refusal) a `parked` agent's transcript ends on. `tempStop`: one that
- * passes, `{ at, retryAt }` or null; `poolDownAt`: when it was one only the pool's administrator can fix, else 0. That one is
+ * passes, `{ at, retryAt, answered }` or null; `poolDownAt`: when it was one only the pool's administrator can fix, else 0. That one is
  * about no model and names no reset, whatever a limit before it did (loginFacts).
  */
 function poolStop(f, parked) {
   const at = (parked && f?.poolError && f.apiErrorAt) || 0, kind = at ? f.poolError.kind : ''
-  return { tempStop: kind === 'wait' ? { at, retryAt: at + Math.max(f.poolError.resetMs || 0, TEMP_RETRY_MS) } : null, poolDownAt: kind === 'admin' ? at : 0, ...(kind === 'admin' && { refusedModel: '', refusedReset: null }) }
+  return { tempStop: kind === 'wait' ? { at, retryAt: at + Math.max(f.poolError.resetMs || 0, TEMP_RETRY_MS), answered: f.poolError.answered } : null, poolDownAt: kind === 'admin' ? at : 0, ...(kind === 'admin' && { refusedModel: '', refusedReset: null }) }
 }
 
 /** Scheduler PR children plus the PRs the CLI linked in the transcript, each URL once. */
@@ -802,7 +804,7 @@ export async function scan(now = Date.now()) {
       needsUserSource: toolNeedsUser ? 'tool' : 'scheduler',
       needsUserReason: cutOff || (restartedIdle ? REASONS.restarted : schedNeedsUser || toolNeedsUser ? undefined : reg.needsUserReason),
       prompt: (cutOff || restartedIdle) && !toolNeedsUser ? null : (toolNeedsUser && f.evidence.prompt) || reg.prompt || (schedNeedsUser && jobPrompt(j)) || null,
-      errorReason: apiError ? (limit || retrying(reg, schedApiError ? apiErrorReason(j.detail) : f.apiErrorReason))
+      errorReason: apiError ? (limit || (limitDetail && f?.poolError?.kind === 'out' && quotaReason(f.refusedReset)) || retrying(reg, schedApiError ? apiErrorReason(j.detail) : f.apiErrorReason))
         : neverRan ? `Couldn't start: ${String(j.detail || 'the job failed to launch').replace(/\b([0-9a-f]{8})-[0-9a-f-]{27}\b/g, '$1…').slice(0, 120)}` : undefined,
       waitingOn: (isLive && currentWait(f?.evidence, now)) || currentWait(sched, now),
       prs: withLinked((Array.isArray(j.children) ? j.children : [])

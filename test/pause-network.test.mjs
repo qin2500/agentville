@@ -211,11 +211,11 @@ scene('the network is away for hours with every other account out: the fleet nev
 // ---- only Anthropic's host is away (a VPN or its DNS blocks it): the pool's own host works ----
 
 const EVERY = 45 * MIN // one job is asked this long after the last refusal
-const HOLD = 2 * H // and that question waits for the network this long at most
+const HOLD = 2 * H // and that question waits for the network this long at most, once it cut a job off since the pool's last answer
 const quotaOut = (w, out) => { w.pool = out ? 'out' : 'up' }, loginOut = (w, out) => { w.poolAdmin = out }
 // B has room from the third hour on, but nobody can know, and its requests don't get out.
 for (const [what, set, restarts] of [['its quota is used up', quotaOut], ['it can\'t sign in to its own accounts', loginOut], ['its quota is used up, and Agentville restarts before it is asked', quotaOut, true]]) {
-  scene(`Anthropic's host is away all night and one job was cut off, the pool is out and works again while the question is held back (${what}): one job is asked 2 h late at most, then each is told once`,
+  scene(`Anthropic's host is away all night, the pool is out, one job is cut off after its last refusal, and the pool works again while the question is held back (${what}): one job is asked 2 h late at most, then each is told once`,
     { active: 'pool', accounts: { A: acct({ week: 100 }), B: acct({ week: 20, fiveIn: 2 * H }) } }, async (w) => {
       const notices = () => w.notices.filter((n) => n.title === POOL_DOWN_NOTICE.title).length, asked = () => w.by('probe').map((m) => m.at)
       w.apiAway = true
@@ -224,6 +224,11 @@ for (const [what, set, restarts] of [['its quota is used up', quotaOut], ['it ca
       await until(w, 10 * MIN, () => w.state() === 'paused', 'the pause')
       assert.equal(notices(), set === loginOut ? 1 : 0, 'the user hears of a pool that can\'t sign in')
       const refused = Math.max(w.poolStopAt, w.poolAdminAt)
+      w.agents[0].offline = true // its user writes to it, and that request doesn't get out: a refusal would show that the pool can be reached
+      w.message(w.agents[0])
+      await w.minute()
+      assert.equal(cutOff(w), 1)
+      w.agents[0].offline = false
       await w.run(refused + EVERY + H - w.t)
       assert.deepEqual(w.by('probe'), [], 'held back')
       set(w, false)
@@ -254,11 +259,11 @@ const allCut = async (w) => {
   assert.equal(cutOff(w), 4)
   return w.agents[3].failedAt
 }
-/** The notices about it: hourly from an hour after the first job was cut off at `from`, and none is shown any more once a job has replied. */
+/** The notices about it: an hour after the first job was cut off at `from` and every 12 hours from then on, and none is shown any more once a job has replied. */
 const heard = (w, from, n) => {
   const at = w.notices.filter((x) => x.title === CUT_NOTICE.title).map((x) => x.at)
   assert.equal(at.length, n, `notices at ${at.map((x) => (x - from) / MIN)} min`)
-  for (const [i, x] of at.entries()) { const gap = x - (at[i - 1] ?? from); assert.ok(gap >= H && gap <= H + 5 * MIN, `${gap / MIN} min to notice ${i + 1}`) }
+  for (const [i, x] of at.entries()) { const gap = x - (at[i - 1] ?? from); assert.ok(gap >= (i ? 12 * H : H) && gap <= (i ? 12 * H : H) + 5 * MIN, `${gap / MIN} min to notice ${i + 1}`) }
 }
 const shown = (w) => [...w.shown.values()].filter((x) => x.message === CUT_NOTICE.message).length
 for (const [what, restarts, done] of [['', false], [', also when Agentville restarts shortly before', true], [', also when the job that was asked is done after one short answer', false, true]]) {
@@ -310,14 +315,14 @@ scene('the same, but a person stopped the first two and told the third one somet
   assert.deepEqual(told(w), [0, 0, 0, 1])
 })
 
-/** Every question so far came at least 2 h after the one before (the first after `from`), and went to another job. */
-const inTurn = (w, from, least) => {
+/** The first question came `first` after `from` at least, and every other one, as the pool answers, a probe's wait after the one before, and to another job. */
+const inTurn = (w, from, least, first) => {
   const asked = w.sent.filter((m) => m.text === RESUME_TEXT), list = asked.map((m) => `${m.id.slice(12)} at ${((m.at - from) / MIN).toFixed(0)} min (${m.by})`).join(', ')
   assert.ok(asked.length >= least, `${asked.length} questions: ${list}`)
-  for (const [i, m] of asked.entries()) assert.ok(m.at - (asked[i - 1]?.at ?? from) >= HOLD && m.id !== asked[i - 1]?.id, list)
+  for (const [i, m] of asked.entries()) assert.ok(m.at - (asked[i - 1]?.at ?? from) >= (i ? EVERY : first) && m.id !== asked[i - 1]?.id, list)
 }
 for (const [what, out] of [['its quota is used up', (w) => { w.pool = 'out' }], ['its quota for one model is used up', (w) => { w.poolRefuses = 'opus' }]]) {
-  scene(`Anthropic's host is away all night, the pool refuses two jobs (${what}) and the other two are cut off: together they get one question in 2 h, never the same job twice in a row`,
+  scene(`Anthropic's host is away all night, the pool refuses two jobs (${what}) and the other two are cut off: its answers show that it can be reached, so there is one question every 45 min, never to the same job twice in a row`,
     { active: 'pool', accounts: { A: acct({ week: 100 }), B: acct({ week: 100 }) }, models: { j3: 'sonnet', j4: 'sonnet' } }, async (w) => {
       const from = w.t
       w.apiAway = true
@@ -325,18 +330,20 @@ for (const [what, out] of [['its quota is used up', (w) => { w.pool = 'out' }], 
       out(w)
       await until(w, 10 * MIN, () => w.agents.filter((a) => a.limitStopAt).length === 2 && cutOff(w) === 2, 'two refused, two cut off')
       await w.run(11 * H)
-      inTurn(w, from, 3)
+      inTurn(w, from, 10, EVERY)
+      assert.ok(w.most() <= 3, 'and no job gets more than 3 in 5 h')
       assert.deepEqual([w.switches, w.active], [[], 'pool'])
     })
 }
 for (const [what, set] of [['its quota is used up', quotaOut], ['it can\'t sign in to its own accounts', loginOut]]) {
-  scene(`every job is cut off, and nobody sees that the pool is out by then (${what}) until one is asked: the next question comes 2 h later at least, and they take turns`,
+  scene(`every job is cut off, and nobody sees that the pool is out by then (${what}) until one is asked 2 h later: from its answer on one is asked every 45 min, and they take turns`,
     { active: 'pool', accounts: { A: acct({ week: 100 }), B: acct({ week: 100 }) } }, async (w) => {
       const last = await allCut(w)
       await w.run(H)
       set(w, true)
       await w.run(8 * H)
-      inTurn(w, last, 3)
+      inTurn(w, last, 8, HOLD)
+      assert.ok(w.most() <= 3, 'and no job gets more than 3 in 5 h')
       assert.deepEqual(w.sent.filter((m) => m.text === RESUME_TEXT).map((m) => m.id.slice(12)).slice(0, 3), ['j1', 'j2', 'j3'])
       assert.deepEqual([w.switches, w.active], [[], 'pool'])
     })
@@ -360,7 +367,7 @@ scene('Anthropic\'s host is away for a night with the fleet on an account: nobod
   w.apiAway = true
   await w.run(8 * H + 30 * MIN)
   assert.deepEqual([cutOff(w), w.sent, w.switches, w.active], [4, [], [], 'A'])
-  heard(w, from, 8)
+  heard(w, from, 1)
   w.apiAway = false
   await back(w, w.t)
   await quiet(w)

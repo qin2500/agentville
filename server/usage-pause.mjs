@@ -112,7 +112,7 @@ export function resumeTargets(record, agents, selfId = null, provider = 'claude'
 }
 
 /** Stopped on the limit, because its login (or the pool's own) was refused, by a throttle, or cut off by the network (the private facts serve.mjs passes on). */
-const isStopped = (a) => a.limitStopAt > 0 || a.authStopAt > 0 || a.poolDownAt > 0 || a.tempStop?.at > 0 || a.netStopAt > 0
+export const isStopped = (a) => a.limitStopAt > 0 || a.authStopAt > 0 || a.poolDownAt > 0 || a.tempStop?.at > 0 || a.netStopAt > 0
 
 const fresh = () => ({ state: 'running', since: null, until: null, reason: null, agents: [], resumed: [], deferred: [] })
 

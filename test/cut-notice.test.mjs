@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { createSampler, CUT_NOTICE, STUCK_NOTICE_EVERY_MS } from '../server/autoswitch.mjs'
+import { createSampler, CUT_NOTICE, STUCK_NOTICE_AGAIN_MS, STUCK_NOTICE_EVERY_MS } from '../server/autoswitch.mjs'
 import { NET_MAX_AGE_MS, stoppedAgents } from '../server/limit-resume.mjs'
 
 const MIN = 60e3, H = 60 * MIN, NOW = Date.UTC(2026, 0, 5, 22)
@@ -35,10 +35,10 @@ function rig(t, { on = 'pool', reading = { ...ROOM, error: "Couldn't reach Anthr
   w.at = () => w.notices.filter((n) => n.message === CUT_NOTICE.message).map((n) => n.at)
   return w
 }
-const EVERY = STUCK_NOTICE_EVERY_MS / MIN
+const EVERY = STUCK_NOTICE_EVERY_MS / MIN, AGAIN = STUCK_NOTICE_AGAIN_MS / MIN
 
 for (const on of ['pool', 'A']) {
-  test(`${on === 'pool' ? 'on the pool' : 'on an account'}: a notice an hour after the first cut-off, then every hour, also across restarts; the first reply takes it back`, async (t) => {
+  test(`${on === 'pool' ? 'on the pool' : 'on an account'}: a notice an hour after the first cut-off, then every 12 hours, also across restarts; the first reply takes it back`, async (t) => {
     const w = rig(t, { on })
     await w.until(H - MIN)
     assert.deepEqual(w.notices, [])
@@ -47,14 +47,14 @@ for (const on of ['pool', 'A']) {
     assert.deepEqual(w.notices, [{ at: EVERY, ids: ['j1', 'j2'], ...CUT_NOTICE }])
     w.start()
     w.agents[0].netStopAt = w.t + 1 // asked to go on, and cut off again: the hour doesn't start over
-    await w.until(3 * H + 30 * MIN)
-    assert.deepEqual([w.at(), w.taken], [[EVERY, 2 * EVERY, 3 * EVERY], []])
+    await w.until(H + STUCK_NOTICE_AGAIN_MS + 30 * MIN)
+    assert.deepEqual([w.at(), w.taken], [[EVERY, EVERY + AGAIN], []], 'a night offline: one in the evening, one in the morning')
     Object.assign(w.agents[1], { replyAt: w.t + 1, netStopAt: 0, bucket: 'building' })
-    await w.until(6 * H)
-    assert.deepEqual([w.at().length, w.taken], [3, [[['j1', 'j2'], CUT_NOTICE.message]]], 'the others follow its reply')
+    await w.until(16 * H)
+    assert.deepEqual([w.at().length, w.taken], [2, [[['j1', 'j2'], CUT_NOTICE.message]]], 'the others follow its reply')
     for (const a of w.agents) Object.assign(a, { netStopAt: w.t + 1, bucket: 'stalled' })
-    await w.until(7 * H + MIN)
-    assert.deepEqual(w.at().slice(3), [7 * EVERY + 1], 'a new cut-off: its own hour')
+    await w.until(20 * H)
+    assert.deepEqual(w.at().slice(2), [17 * EVERY + 1], 'a new cut-off: its own hour')
   })
 }
 
@@ -71,7 +71,7 @@ test('no notice with auto-switch off, for a job already told to go on, for one a
   assert.deepEqual([off, told, stopped].map((w) => w.at()), [[], [], []])
   const old = rig(t)
   await old.until(NET_MAX_AGE_MS + 3 * H)
-  assert.equal(old.at().at(-1), NET_MAX_AGE_MS / MIN, 'nobody would go on by itself after that')
+  assert.deepEqual(old.at(), [EVERY, EVERY + AGAIN], 'nobody would go on by itself after that')
 })
 
 test('one that reached nobody is tried again on the next tick', async (t) => {
@@ -79,7 +79,7 @@ test('one that reached nobody is tried again on the next tick', async (t) => {
   w.reach = false
   await w.until(H + 5 * MIN)
   w.reach = true
-  await w.until(2 * H + 5 * MIN)
+  await w.until(3 * H)
   assert.deepEqual(w.at(), [EVERY + 6])
 })
 
@@ -92,5 +92,14 @@ test('not over the notice that says who can help, nor next to the one that every
   out.agents[0].limitStopAt = NOW + 2 * MIN
   await out.until(5 * H)
   assert.deepEqual(out.at(), [])
-  assert.ok(out.notices.length >= 4, 'the stuck notice')
+  assert.equal(out.notices.length, 1, 'the stuck notice, for the same agent not every hour')
+})
+
+test('only a model is out, and the network cut the others off: of that too, an hour after the notice about the model', async (t) => {
+  const w = rig(t, { on: 'A', reading: ROOM })
+  Object.assign(w.agents[0], { netStopAt: 0, limitStopAt: NOW, refusals: [NOW], refusedModel: 'opus', refusedReset: NOW + 40 * H, limitText: "You've hit your Opus limit" })
+  await w.until(3 * H + 10 * MIN)
+  const model = w.notices.filter((n) => n.message !== CUT_NOTICE.message).map((n) => n.at)
+  assert.equal(model.length, 1)
+  assert.deepEqual(w.at(), [EVERY + model[0]], 'once')
 })

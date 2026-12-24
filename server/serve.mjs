@@ -750,6 +750,12 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
     holding: () => usagePause.holding() || Boolean(sendingBlocked()) || dryRun() || account.isBusy(),
     over: (a, told) => sampler.over(a, told), early: (a) => sampler.early(a), online: () => account.accounts.reachable(), pool: async () => (await account.profile()) === 'pool', auto: async () => (await sampler.info()).enabled,
     onLimit: (id, { tries, retryAt }) => raiseNotice([id], { title: 'No answer', message: `Told to continue ${tries} times without an answer. It is not asked again before ${new Date(retryAt).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })}; a message from you starts it sooner.` }),
+    // One notice for all of them, where it is seen: on one of the top agents at work, else on the one that has stopped longest.
+    onLeft: async (left) => {
+      const up = (await agentsOf('claude')).filter((a) => a.live && !a.hidden && a.bucket !== 'resting')
+      const top = ['boss', 'lead', 'solo'].map((role) => up.find((a) => a.role === role)).find(Boolean), n = left.length
+      return raiseNotice([(top || [...left].sort((a, b) => a.stopAt - b.stopAt)[0]).id], { title: 'Agents not resumed', message: `${n} agent${n === 1 ? '' : 's'} stopped at a usage limit and ${n === 1 ? 'was' : 'were'} not resumed: ${left.slice(0, 3).map((a) => a.name).join(', ')}${n > 3 ? ` and ${n - 3} more` : ''}. Tell ${n === 1 ? 'it' : 'them'} to continue if you still need ${n === 1 ? 'it' : 'them'}.` })
+    },
     // A handoff in flight, done, or undone after the stop owns the agent: only the hand-back resumes it.
     owner: (id, since) => (handoffs?.inFlight(id) ? 'pending' : handoffs?.resumeOwner ? handoffs.resumeOwner(id, since) : 'pause'),
     deliverTo: async (id, text) => {

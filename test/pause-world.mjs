@@ -3,6 +3,7 @@
 // serve.mjs's order, once a minute, and every switch is account.mjs's own switchTo with its restart queue and audit log,
 // so when a job restarts and when the change is recorded come from there. Only `claude respawn`, the jobs, the stored
 // logins and Anthropic are fake, all on one clock (`Date` too: the audit log and the backups read it).
+import { classify } from '../server/classify.mjs'
 import { mock } from 'node:test'
 import fs from 'node:fs'
 import fsp from 'node:fs/promises'
@@ -160,8 +161,13 @@ export function createWorld({ accounts, active = 'A', pool = 'none', poolBackIn 
   const job = (short) => w.agents.find((a) => a.jobId === short)
   /** What agent `a`'s requests go out on: the profile its process started with, and for an account the login it has read. */
   const loginOf = (a) => (a.env === 'pool' ? 'pool' : w.before && t < w.before.at + CRED_CACHE_MS && a.liveSince < w.before.at ? w.before.login : w.login)
+  /** Quiet for long, it rests (the server's own classify.mjs says when), and nobody tells it to go on. */
+  const rests = (a) => {
+    const { bucket, reason } = classify({ ...a, lifecycle: 'idle', lastActivityAt: Math.max(a.turnEnds || 0, a.recordAt || 0, a.replyAt || 0, a.liveSince || 0) }, t)
+    return bucket === 'resting' && { bucket, reason }
+  }
   /** As claude-code.mjs shows a job: no stop while a turn runs, also one that is about to be refused; its refusals stand. */
-  const shown = (a) => ({ ...Object.fromEntries(Object.entries(a).filter(([k]) => !SECRET.has(k))), refusals: [...a.refusals], ...(a.poolDownAt && { refusedModel: '', refusedReset: null }),
+  const shown = (a) => ({ ...Object.fromEntries(Object.entries(a).filter(([k]) => !SECRET.has(k))), refusals: [...a.refusals], ...(a.poolDownAt && { refusedModel: '', refusedReset: null }), ...rests(a),
     ...(a.answering && { bucket: 'building', limitStopAt: 0, limitText: '', authStopAt: 0, tempStop: null, poolDownAt: 0, netStopAt: 0 }) })
   const scan = async () => w.agents.map(shown)
   /** The scheduler parked it: a limit, a refused login, a throttled request or a pool that is disconnected. */
@@ -212,7 +218,7 @@ export function createWorld({ accounts, active = 'A', pool = 'none', poolBackIn 
     if (on === 'pool' && (!no || no.some)) answered(a, 'reply')
     if (no?.some) Object.assign(a, REPLIED, { replyAt: t - 500, replyModel: a.model, clearedAt: t - 500 }) // what came of the answer is a reply
     if (no?.error || no?.retryIn || no?.admin) {
-      Object.assign(a, { bucket: 'stalled', turnEnds: t, recordAt: t, ...NO_STOP }, no.error ? cutOff(no.error) : no.admin ? { poolDownAt: t } : { tempStop: { at: t, retryAt: t + no.retryIn } })
+      Object.assign(a, { bucket: 'stalled', turnEnds: t, recordAt: t, ...NO_STOP }, no.error ? cutOff(no.error) : no.admin ? { poolDownAt: t } : { tempStop: { at: t, retryAt: t + no.retryIn, answered: true } })
       return false
     }
     if (no) return refuse(a, on, no)
@@ -381,7 +387,8 @@ export function createWorld({ accounts, active = 'A', pool = 'none', poolBackIn 
     w.pause = createUsagePause({ dataDir, agents: agentsNow, blocked, canRequest, now, sleep, toldAt: (id) => w.lr.info().told[id] || 0, early: (a) => w.sampler.early(a),
       deliverTo: (id, body) => (body === RESUME_TEXT ? go('resume')(id) : deliver(id, body, 'pause')) })
     w.lr = createLimitResume({ dataDir, agents: agentsNow, blocked, canRequest, now, sleep, readingAt: () => w.sampler.reading()?.at || 0, changedAt: () => account.lastChangeAt(), online: ask(() => !away()), auto: ask(async () => (await w.sampler.info()).enabled), pool: ask(async () => (await account.profile()) === 'pool'),
-      holding: () => w.pause.holding() || account.isBusy(), over: (a, told) => w.sampler.over(a, told), early: (a) => w.sampler.early(a), onLimit: (id, info) => { if (alive()) { w.notices.push({ type: 'limit', id, ...info, at: t }); w.shown.set(id, { title: 'No answer' }) } },
+      holding: () => w.pause.holding() || account.isBusy(), over: (a, told) => w.sampler.over(a, told), early: (a) => w.sampler.early(a), onLeft: (left) => { if (!alive()) return []; w.notices.push({ type: 'left', ids: left.map((a) => a.id), at: t }); return left.map((a) => a.id) },
+      onLimit: (id, info) => { if (alive()) { w.notices.push({ type: 'limit', id, ...info, at: t }); w.shown.set(id, { title: 'No answer' }) } },
       deliverTo: async (id, body) => !w.pause.holding() && (await agentsNow()).some((a) => a.id === id && (a.limitStopAt || a.tempStop || a.poolDownAt || a.netStopAt)) && deliver(id, body, 'limit-resume') })
   }
   w.start()
