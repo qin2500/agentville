@@ -719,6 +719,46 @@ test('the notice names the next reset of what is out: of the model on this accou
   assert.deepEqual([model, pool].map((r) => r.notices.map((n) => n.message.includes(shownTime(r === model ? NOW + 30 * H : NOW + 40 * MIN)))), [[true], [true]])
 })
 
+test('a model is out on every account for a day, and the fleet moves every 90 minutes while the others work on: the notice, and one 12 hours later', async () => {
+  const room = { fiveHour: win(10, NOW + 40 * H), weekly: win(50, NOW + 5 * DAY) }, full = { fiveHour: win(100, NOW + 80 * MIN), weekly: win(50, NOW + 5 * DAY) }
+  const r = rig({ active: 'A', agents: [], pool: false, reading: room, usage: new Map([['A', room], ['B', room]]) }), opus = new Map()
+  /** The Opus jobs are refused on every login they get to, 10 minutes after the move there; the others get a reply every tick. */
+  const work = () => {
+    const at = r.env.at, since = r.env.changeAt
+    for (const id of ['j1', 'j2']) if (!(opus.get(id)?.on === r.env.active) && at - since >= 10 * MIN) opus.set(id, { on: r.env.active, refusals: [...(opus.get(id)?.refusals || []), at] })
+    r.env.agents = [...['j1', 'j2'].map((id) => { const x = opus.get(id); return x ? job(id, { bucket: 'stalled', liveSince: SINCE - H, replyAt: NOW - H, refusals: x.refusals, limitStopAt: x.refusals.at(-1), refusedReset: NOW + 3 * DAY, refusedModel: 'opus', limitText: "You've hit your Opus limit" }) : job(id, { replyAt: NOW - H }) }),
+      ...['j3', 'j4', 'j5'].map((id) => job(id, { replyModel: 'sonnet', replyAt: at }))]
+  }
+  for (let m = 0; m < 24 * 60; m += 5) {
+    const other = r.env.active === 'A' ? 'B' : 'A', move = m % 90 === 60 // the login in use fills up, and the other one has room again
+    const own = move ? { ...full, fiveHour: win(100, r.env.at + 80 * MIN) } : room
+    Object.assign(r.env, { reading: own, usage: new Map([[r.env.active, own], [other, room]]) })
+    work()
+    await r.tick(5 * MIN)
+  }
+  assert.ok(r.calls.length >= 12, `${r.calls.length} moves`)
+  const at = r.notices.filter((n) => n.message.startsWith(STUCK_NOTICE.message)).map((n) => (n.at - NOW) / MIN)
+  assert.equal(at.length, 2, `${at}`)
+  assert.ok(at[1] - at[0] >= AGAIN && at[1] - at[0] <= AGAIN + 90, `${at}`)
+})
+
+test('every account is out by the refusals, and no reading says so yet: the notice names the reset that they name, not one from a login left since', async () => {
+  const week = (used, ms) => ({ fiveHour: win(10, NOW + 3 * H), weekly: win(used, NOW + ms) }), late = week(100, 4 * DAY), soon = NOW + 2 * H, said = {}, want = {}
+  for (const [name, reading, others, at, named] of [
+    ['one account, whose reading still stands at 97%', week(97, 2 * H), [], NOW - MIN, soon],
+    ['one that can\'t be read', null, [], NOW - MIN, soon],
+    ['three, and the others are out until later', week(97, 2 * H), ['B', 'C'], NOW - MIN, soon],
+    ['refused on the login before, and this one is out until later', late, ['B', 'C'], SINCE - MIN, NOW + 4 * DAY],
+  ]) {
+    const agents = ['j1', 'j2'].map((id) => job(id, { bucket: 'stalled', liveSince: at - H, replyAt: at - MIN, refusals: [at], limitStopAt: at, refusedReset: soon, limitText: WEEK_TEXT }))
+    const r = rig({ active: 'A', agents, pool: false, reading, list: [...PERSONAL, { id: 'C', label: 'c', orgKind: 'personal' }].filter((a) => a.id === 'A' || others.length), usage: new Map([['A', reading ?? { error: 'failed' }], ...others.map((id) => [id, late])]) })
+    for (let i = 0; i < 3; i++) await r.tick()
+    said[name] = r.notices.map((n) => n.message)
+    want[name] = [`${STUCK_NOTICE.message} The next limit is reset on ${shownTime(named)}: agents that wait for it go on by themselves then.`]
+  }
+  assert.deepEqual(said, want)
+})
+
 test('nowhere to go: a notice that reached nobody is tried again on the next tick', async () => {
   const out = { fiveHour: win(10, NOW + 3 * H), weekly: win(100, NOW + 11 * H) }, r = rig({ active: 'A', agents: [job('j1')], pool: false, reading: out, usage: new Map([['A', out], ['B', out]]) })
   r.env.unheard = true
