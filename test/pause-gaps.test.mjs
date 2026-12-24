@@ -1035,6 +1035,100 @@ test('nobody is left to ask: the user hears of it 5 min after the question was d
   }
 })
 
+/**
+ * On the pool, which refused j1 and j2 (opus) at NOW until 30 minutes later; all wait for the end of a pause, and their processes have ended. `told`: [minute, who]
+ * of the notice that nobody is left to ask; `r.until(minute)`; `r.open(id, stop)`: the user opens it and `stop` ends its request; `r.end(id)`: its process ends.
+ */
+async function nobodyLeft({ more = [], reset = NOW + 30 * MIN, ...o } = {}) {
+  const told = [], agents = [...['j1', 'j2'].map((id) => refused(id, NOW, reset)), ...more]
+  const r = rig({ active: 'pool', agents, ...o, hooks: { holding: () => true, paused: () => true, lost: (a) => !a.live, nobody: async (list) => { told.push([Math.round((r.env.at - NOW) / MIN), list.map((a) => a.jobId).join()]); return list.map((a) => a.id) } } })
+  const of = (id) => r.env.agents.find((a) => a.jobId === id)
+  r.until = async (min) => { while (r.env.at < NOW + min * MIN) await r.tick() }
+  r.end = (...ids) => { for (const id of ids) Object.assign(of(id), { live: false, liveSince: 0 }) }
+  r.open = (id, stop) => Object.assign(of(id), { live: true, liveSince: r.env.at, refusals: [], refusedModel: '', refusedReset: null, limitStopAt: 0, netStopAt: 0, ...stop })
+  r.cut = () => ({ netStopAt: r.env.at + 1000 })
+  r.stopped = () => r.notices.filter((n) => n.title === STUCK_NOTICE.title).map((n) => (n.at - NOW) / MIN)
+  await r.until(6) // the outage is known, and the user has heard of it
+  r.end('j1', 'j2')
+  return Object.assign(r, { told })
+}
+
+test('nobody is left to ask, and the user opens one that the network cuts off and that ends too: named again 5 min later, also while the network is away, not 12 hours after the last notice', async () => {
+  for (const restart of [false, true]) {
+    const r = await nobodyLeft()
+    await r.until(60)
+    assert.deepEqual(r.told, [[35, 'j1,j2']])
+    r.env.up = false
+    r.open('j1', r.cut())
+    await r.until(123)
+    r.end('j1')
+    if (restart) r.restart()
+    await r.until(140)
+    r.env.up = true
+    await r.until(12 * 60)
+    assert.deepEqual([r.told.slice(1), r.stopped().length], [[[129, 'j1,j2']], 1], 'one notice for that stop')
+    await r.until(15 * 60)
+    assert.deepEqual(r.told.slice(2), [[129 + 12 * 60, 'j1,j2']], 'and then every 12 hours')
+  }
+})
+
+test('nobody was left to ask, and one that the user opens runs on, cut off by the network for hours: "Agents stopped" about an hour later', async () => {
+  const r = await nobodyLeft()
+  await r.until(60)
+  r.env.up = false
+  r.open('j1', r.cut())
+  await r.until(5 * 60)
+  assert.deepEqual([r.told.length, r.stopped().slice(1)], [1, [126]])
+})
+
+test('a job that the user keeps opening and that ends again within minutes: at most one notice an hour', async () => {
+  for (const up of [true, false]) {
+    const r = await nobodyLeft()
+    for (let min = 40; min < 400; min += 20) { await r.until(min); r.env.up = up; r.open('j1', r.cut()); await r.until(min + 3); r.end('j1') }
+    const at = r.told.map(([min]) => min)
+    assert.ok(at.length >= 5 && at.every((x, i) => !i || x - at[i - 1] >= 60 && x - at[i - 1] <= 80), `${up}: ${at}`)
+  }
+})
+
+test('nobody is left to ask: also one that uses another model than the one that is out is named', async () => {
+  const r = await nobodyLeft({ more: [job('j3', { bucket: 'stalled', replyModel: 'sonnet', netStopAt: NOW - MIN })] })
+  r.end('j3')
+  await r.until(12 * 60)
+  assert.deepEqual(r.told, [[35, 'j1,j2,j3']])
+})
+
+/** The same on account A, whose session limit stopped them, and which can't be read since. `more`: its other jobs. */
+async function nobodyLeftOnA(more = []) {
+  const EXPIRED = { error: 'Token expired' }, BACK = { fiveHour: win(100, NOW + 30 * MIN), weekly: win(20, NOW + 3 * DAY) }
+  const r = await nobodyLeft({ active: 'A', pool: false, reading: BACK, usage: new Map([['A', BACK], ['B', OUT]]), more })
+  for (const a of r.env.agents.slice(0, 2)) Object.assign(a, { refusals: [], refusedModel: '', refusedReset: null, limitText: "You've hit your session limit" })
+  r.env.reading = EXPIRED
+  return r
+}
+
+test('nobody is left to ask, and one that this account refused for its model ends after that notice: named too, an hour after it', async () => {
+  const r = await nobodyLeftOnA([refused('j3', NOW, NOW + 20 * H, { replyModel: 'sonnet', limitText: "You've hit your Sonnet limit" })])
+  await r.until(50)
+  assert.deepEqual(r.told, [[35, 'j1,j2']])
+  r.end('j3')
+  await r.until(12 * 60)
+  assert.deepEqual(r.told.slice(1), [[95, 'j1,j2,j3']])
+})
+
+test('nobody was left to ask, then the account can be read and its week is used up: one that the user opens and that stops there gets "Agents stopped", not 12 hours after the notice before; without one nothing more comes', async () => {
+  for (const [name, stop] of [['refused', (at) => ({ refusals: [at], limitStopAt: at, limitText: "You've hit your weekly limit" })], ['cut off', (at) => ({ netStopAt: at })], ['nobody opened', null]]) {
+    const r = await nobodyLeftOnA()
+    await r.until(60)
+    assert.equal(r.told.length, 1)
+    r.env.reading = { fiveHour: win(10, NOW + 20 * H), weekly: win(100, NOW + 3 * DAY) }
+    await r.until(90)
+    const before = r.stopped().length
+    if (stop) { r.open('j1', stop(r.env.at)); await r.until(150); r.end('j1') }
+    await r.until(12 * 60)
+    assert.deepEqual([r.told.length, r.stopped().slice(before)], [1, stop ? [91] : []], name)
+  }
+})
+
 test('"Agents stopped" isn\'t raised on a hidden agent, where nobody sees it: on the next ones, and with all hidden not at all until one is shown', async () => {
   const w = createWorld({ accounts: { A: acct({ five: 10, week: 100, weekIn: 40 * H }) }, agents: ['b1', 'b2', 'j1'] })
   const on = () => w.notices.map((n) => [(n.at - START) / H, n.ids.map((id) => id.split(':')[1])])
