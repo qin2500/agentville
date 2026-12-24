@@ -17,7 +17,8 @@
  *   again. MAX_FAILS accounts in a row without a reset that the usage shows end it all (`burn.off`). As long as no reset through
  *   Claude Code has ever worked on this computer (`proven`), the first account is the test: no other one is spent until that one
  *   worked, and it all ends when its TEST_TRIES are used up or the usage doesn't show its reset ('untested'). The agents work on
- *   meanwhile. It is an `ordinary` one if there is any. When one works later after all, also by the user's own button, it starts again.
+ *   meanwhile. It is an `ordinary` one if there is any. It doesn't start again when that reset shows as used
+ *   later: the user was told to use it on claude.ai.
  * - An account where half or more of the jobs with a process can't run for a model's limit (`lacks`) is not gone to; one where
  *   fewer can't (`short`) comes after the others that are as near to their limit. Those jobs wait while it runs to its limit
  *   (`held`), HELD_MS at most in one go, or IDLE_MS when nobody else works: then all such accounts are set aside for ASIDE_MS and
@@ -51,6 +52,7 @@ export const TEST_TRIES = 2
 export const RETRY_MS = 10 * MIN
 /** The user hears this long before the end which accounts still hold one. */
 export const LEFT_NOTICE_MS = 6 * HOUR
+const MESSAGE_MAX = 500 // notify.mjs MAX_MESSAGE
 /** % an hour, a rough assumption: only for the order. */
 const PACE = { weekly: 14, fiveHour: 50 }
 const FULL = 99 // readings are whole numbers
@@ -145,13 +147,8 @@ export function planBurn({ burn: was = null, accounts: rows = [], active = null,
   const none = () => ({ act: 'none', stays: false, burn })
   const holds = accounts.map((a) => ({ a, id: a.id, grant: burnGrant(a, now) })).filter((x) => x.grant)
   burn.seen = { ...burn.seen, ...Object.fromEntries(holds.map((x) => [x.id, { ends: x.grant.endsAt, grant: x.grant.id, week: { used: x.a.weekly?.used, resetsAt: x.a.weekly?.resetsAt } }])) }
-  burn.proven = proven || Object.values(burn.tried).some((t) => t.outcome === 'used')
+  burn.proven = proven || (!onWebsite(burn) && Object.values(burn.tried).some((t) => t.outcome === 'used')) // after such an end it was the user, on claude.ai
   if (Object.values(burn.tried).some((t) => t.outcome === 'wrong')) burn.off = 'wrong'
-  if (burn.off === 'untested' && burn.proven) { // what failed before says nothing any more, and the user hears that it goes on
-    delete burn.off
-    burn.told = { ...burn.told, start: undefined, done: undefined }
-    burn.tried = Object.fromEntries(Object.entries(burn.tried).filter(([, t]) => !['failed', 'unavailable'].includes(t.outcome)))
-  }
   if (!burn.off && failsInARow(burn.tried, burn.proven) >= (burn.proven ? MAX_FAILS : 1)) burn.off = burn.proven ? 'failed' : 'untested'
   const usable = holds.filter((x) => !notThis(x.a) && !spent(burn.tried[x.id], burn.proven) && !(now - burn.tried[x.id]?.at < RETRY_MS))
   const mine = usable.find((x) => x.id === active)
@@ -220,8 +217,11 @@ export function burnNotice({ burn, accounts, now }) {
     const used = (x) => accounts.find((a) => a.id === x.id)?.weekly?.used ?? burn.seen[x.id].week?.used ?? 0
     const all = leftOver(burn, accounts, now).filter((x) => x.ends > now).sort((a, b) => used(b) - used(a)), first = Math.min(...all.map((x) => x.ends))
     if (!all.length || (told.website && !(first - now <= LEFT_NOTICE_MS && first - told.website > LEFT_NOTICE_MS))) return null
-    return { kind: 'website', title: `${count(all.length)} to use on claude.ai`,
-      message: `Sign in to claude.ai as each account, then Settings, Usage. ${all.some((x) => x.ends > first) ? 'The first ends' : all.length > 1 ? 'They end' : 'It ends'} at ${clock.format(first)}. Most of the week used first: ${all.map((x) => `${x.label} (${Math.round(used(x))}%)`).join(', ')}`.slice(0, 500) }
+    const head = `Sign in to claude.ai as each account, then Settings, Usage. ${all.some((x) => x.ends > first) ? 'The first ends' : all.length > 1 ? 'They end' : 'It ends'} at ${clock.format(first)}. Most of the week used first: `
+    const names = (n, pct) => all.slice(0, n).map((x) => (pct ? `${x.label} (${Math.round(used(x))}%)` : x.label)).join(', ') + (n < all.length ? ` and ${all.length - n} more` : '')
+    let n = all.length, list = names(n, true)
+    while (head.length + list.length > MESSAGE_MAX && n > 0) list = names(n--, false) // every name counts more than how full it is
+    return { kind: 'website', title: `${count(all.length)} to use on claude.ai`, message: head + list }
   }
   if (!burn || told.done) return null
   const left = leftOver(burn, accounts, now), open = left.filter((x) => x.open)

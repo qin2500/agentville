@@ -16,7 +16,7 @@ const grant = (o) => ({ id: 'dec', type: 'full', label: 'One full limit reset', 
 const u = (week, five = 0, o = {}) => ({ fiveHour: { used: five, resetsAt: NOW + 4 * H }, weekly: { used: week, resetsAt: NOW + 90 * H }, extraUsage: { enabled: false }, resets: { atLimit: week >= 100 || five >= 100, grants: [grant()] }, ...o })
 const plain = (week, five) => u(week, five, { resets: null })
 
-function rig(t, { usage, active = 'X', network = null, meta = {}, spend = () => 'used', switchTo = () => ({ restored: false, results: [] }), pool = true, state = { enabled: true, resetProven: true } }) {
+function rig(t, { usage, active = 'X', network = null, meta = {}, spend = () => 'used', switchTo = () => ({ restored: false, results: [] }), pool = true, reachable, state = { enabled: true, resetProven: true } }) {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'village-reset-burn-')); t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }))
   const log = (o) => fs.appendFileSync(path.join(dataDir, 'account-log.jsonl'), JSON.stringify({ action: 'switch', auto: true, restored: false, ...o }) + '\n')
   log({ at: NOW - 3 * H, account: active })
@@ -27,6 +27,7 @@ function rig(t, { usage, active = 'X', network = null, meta = {}, spend = () => 
     profile: async () => (w.active === 'pool' ? 'pool' : 'acct'), lastChangeAt: async () => w.changeAt, isBusy: () => false, poolAvailable: () => pool,
     async switchTo({ to }) { const r = switchTo(to, w); if (!r.restored) { w.went.push(to); w.active = to; w.changeAt = w.t; log({ at: w.t, account: to }) } return r },
     accounts: {
+      ...(reachable && { reachable }),
       activeUsage: async () => ({ id: w.active, saved: true, ...reading(w.active) }), load: async () => Object.keys(usage).map((id) => ({ id, label: `acct ${id}`, orgKind: 'personal', ...meta[id] })), list: async () => ({ active: w.active }),
       cachedUsage: () => new Map((w.known || Object.keys(w.usage)).map((id) => [id, reading(id)])), usage: async (o) => { w.reads++; if (o?.fresh) w.fresh++; return { accounts: Object.keys(w.usage).map((id) => ({ id, ...reading(id) })) } },
     },
@@ -139,24 +140,26 @@ async function firstReading(t, status) {
   const accounts = createAccounts({ dataDir: root, claudeHome: () => root, exclusive: (fn) => fn(), poolState: async () => ({ active: false, available: false }), store: { read: async () => login, write: async () => {} }, fetch })
   const { error, unreachable } = await accounts.activeUsage().finally(() => { fs.rmSync(root, { recursive: true, force: true }); if (was === undefined) delete process.env.AGENTVILLE_CLAUDE_HOME; else process.env.AGENTVILLE_CLAUDE_HOME = was })
   assert.ok(error)
-  return { error, ...(unreachable && { unreachable }), fiveHour: null, weekly: null }
+  return { X: { error, ...(unreachable && { unreachable }), fiveHour: null, weekly: null }, reachable: accounts.reachable }
 }
 
 test('after a restart the usage check of the account in use is only answered with "too many": the fleet still goes to a free reset', async (t) => {
   for (const [status, went] of [[429, ['A']], [503, []], [0, []]]) {
-    const w = rig(t, { usage: { X: await firstReading(t, status), A: u(97), B: u(30) } })
+    const { X, reachable } = await firstReading(t, status), w = rig(t, { usage: { X, A: u(97), B: u(30) }, reachable })
     for (let i = 0; i < 5; i++) await w.tick()
     assert.deepEqual([w.went, w.asked], [went, []], `HTTP ${status}`)
   }
   // Nothing to go to: it stays where it is, and a reset on an account nobody can read is not used.
-  const w = rig(t, { usage: { X: await firstReading(t, 429), A: plain(30) } })
+  const { X, reachable } = await firstReading(t, 429), w = rig(t, { usage: { X, A: plain(30) }, reachable })
   for (let i = 0; i < 5; i++) await w.tick()
   assert.deepEqual([w.went, w.asked], [[], []])
   // Its jobs are refused: today's rules find them an account at once.
-  const r = rig(t, { usage: { X: await firstReading(t, 429), A: plain(30) } })
-  r.agents = [{ id: 'a', live: true, bucket: 'waiting', role: 'lead', limitStopAt: NOW - MIN, refusedReset: NOW + 3 * H }]
-  await r.tick(); await r.tick()
-  assert.deepEqual(r.went, ['A'])
+  for (const [A, went] of [[plain(30), 'A'], [plain(100), 'pool']]) {
+    const r = rig(t, { usage: { X, A }, reachable })
+    r.agents = [{ id: 'a', live: true, bucket: 'waiting', role: 'lead', limitStopAt: NOW - MIN, refusedReset: NOW + 3 * H }]
+    await r.tick(); await r.tick()
+    assert.deepEqual(r.went, [went])
+  }
 })
 
 test('no reset has ever worked here: two tries on the first account end it, with one notice; one used by hand counts as proof', async (t) => {
@@ -204,6 +207,17 @@ test('an earlier version ended it after two refusals and told so: after the upda
   assert.deepEqual([w.notices.length, w.asked, w.went], [1, [], []])
   while (w.t < NOW + 14 * H) await w.tick(10 * MIN)
   assert.deepEqual([w.notices.length, w.asked, w.went], [2, [], []], 'once more 6 hours before the end')
+})
+
+test('a try that never showed, and the user then uses that reset on claude.ai: no proof for Claude Code, so nothing starts again', async (t) => {
+  const w = rig(t, { usage: { X: plain(20), A: u(100), B: u(97), C: u(100) }, state: { enabled: true }, spend: () => 'late' })
+  for (let i = 0; i < 20; i++) await w.tick()
+  assert.deepEqual([w.asked.map((a) => a[0]), w.state().burn.tried.A.outcome, w.state().burn.off], [['A'], 'not shown', 'untested'])
+  const went = w.went.length
+  w.usage.A = u(0, 0, { resets: null })
+  for (let i = 0; i < 90; i++) await w.tick()
+  assert.deepEqual([w.asked.length, w.went.length, w.state().resetProven], [1, went, undefined])
+  assert.deepEqual(w.notices.map((n) => n.title), ['Using up free resets', '3 free resets to use on claude.ai'])
 })
 
 test('every account out: after that answer the next step follows at once, and Claude Code is asked again a week later', async (t) => {

@@ -128,14 +128,14 @@ test('once one has worked, a No on accounts that are not ordinary ones does not 
   assert.equal(plan({ burn: tried('unavailable', 0), accounts: list, active: 'X', proven: false }).burn.off, 'untested')
 })
 
-test('the reset of the test shows only after 12 minutes: that is the proof all the same, and it goes on', () => {
+test('the reset of the test shows only after 12 minutes: that may have been the user, on claude.ai, so it is no proof and nothing goes on', () => {
   const X = acc('X', 20, 0, { resets: null }), list = [acc('A', 100), acc('B', 97), X], used = acc('A', 0, 0, { resets: { atLimit: false, grants: [MODEL] } })
   const at = (min, burn, accounts) => plan({ burn, accounts: later(accounts, min * MIN), active: 'X', now: NOW + min * MIN, proven: false })
   let p = at(10, { at: NOW, told: { start: 1 }, tried: { A: triedNow(list[0], DEC, NOW) } }, list)
   assert.deepEqual([p.burn.tried.A.outcome, p.burn.off], ['not shown', 'untested'])
   assert.equal(at(12, p.burn, list).burn.off, 'untested')
   const q = at(12, p.burn, [used, list[1], X])
-  assert.deepEqual([brief(q), q.burn.tried.A.outcome, q.burn.proven, q.burn.off], ['go B', 'used', true, undefined])
+  assert.deepEqual([brief(q), q.burn.tried.A.outcome, q.burn.proven, q.burn.off], ['none', 'used', false, 'untested'])
   // Another one of its resets is gone by then: the user's own, which says nothing about this one.
   p = at(12, p.burn, [acc('A', 100, 0, { resets: { atLimit: true, grants: [DEC] } }), list[1], X])
   assert.deepEqual([p.burn.tried.A.outcome, p.burn.off], ['not shown', 'untested'])
@@ -210,18 +210,22 @@ test('no list any more on an account not tried yet: named, unless its week was r
   assert.deepEqual(named(acc('A', 97, 0, { resets: { grants: [MODEL] } })), [], 'the list is there and lacks it')
 })
 
-test('a reset works after all, also one the user asked for: it starts again, says so, and what failed before is forgotten', () => {
-  const list = [acc('A', 100), acc('B', 97), acc('C', 98), acc('X', 20, 0, { resets: null })], tried = { A: triedNow(list[0], DEC, NOW - H, 'failed', 2), B: triedNow(list[1], DEC, NOW - 2 * H, 'unavailable', 1) }
+test('ended without one that worked: nothing starts it again, and what may have been used stays so', () => {
+  const list = [acc('A', 100), acc('B', 97), acc('C', 98), acc('X', 20, 0, { resets: null })], tried = { A: triedNow(list[0], DEC, NOW - H, 'failed', 2) }
   const off = plan({ burn: { at: NOW - 3 * H, told: { start: 1 }, tried }, accounts: list, active: 'X', proven: false }).burn
-  assert.equal(off.off, 'untested'); off.told.done = 1; off.told.left = 1
-  assert.equal(brief(plan({ burn: off, accounts: list, active: 'X', proven: false })), 'none')
-  const p = plan({ burn: off, accounts: list, active: 'X' })
-  assert.deepEqual([brief(p), p.burn.off, p.burn.tried, p.burn.told.left], ['go C', undefined, {}, 1])
-  assert.equal(burnNotice({ burn: p.burn, accounts: list, now: NOW }).kind, 'start')
-  assert.equal(brief(plan({ burn: p.burn, accounts: list, active: 'C' })), 'spend A', 'and A gets its turn')
-  // What may have been used stays so, and the two other ends are for good.
+  for (const proven of [false, true]) for (const why of ['untested', 'website', 'failed', 'wrong']) assert.equal(brief(plan({ burn: { ...off, off: why }, accounts: list, active: 'X', proven })), 'none', why)
   assert.equal(plan({ burn: { ...off, tried: { A: { ...tried.A, outcome: 'not shown' } } }, accounts: list, active: 'X' }).burn.tried.A.outcome, 'not shown')
-  for (const why of ['failed', 'wrong']) assert.equal(brief(plan({ burn: { ...off, off: why }, accounts: list, active: 'X' })), 'none', why)
+})
+
+test('the notice for claude.ai names every account, however long the names are', () => {
+  const names = (label, n) => Array.from({ length: n }, (_, i) => ({ ...acc(`A${i}`, 99 - i), label: label(i) }))
+  const said = (list) => burnNotice({ burn: { ...plan({ accounts: list }).burn, off: 'website' }, accounts: list, now: NOW }).message
+  const long = (i) => `account-${String(i).padStart(2, '0')}-example-com`
+  const m = said(names(long, 15))
+  assert.ok(m.length <= 500, String(m.length)); for (let i = 0; i < 15; i++) assert.ok(m.includes(long(i)), `${i}`)
+  assert.match(said(names((i) => `acct ${i}`, 15)), /acct 0 \(99%\), .*acct 14 \(85%\)$/)
+  const more = said(names(long, 20)), left = Number(/ and (\d+) more$/.exec(more)?.[1])
+  assert.ok(more.length <= 500 && left > 0); assert.equal(more.split('-example-com').length - 1 + left, 20)
 })
 
 test('the test account is one whose only reset refills both windows, if there is any', () => {
