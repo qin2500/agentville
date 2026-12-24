@@ -81,9 +81,9 @@ export async function spendReset({ id, grantId = '', accounts, use, bin, now = D
   const list = await accounts.load()
   const acct = list.find((a) => a.id === id)
   if (!acct) return { outcome: 'failed', message: 'No such saved account' }
-  const oauth = await accounts.slotLogin(id)
-  if (!oauth?.accessToken) return { outcome: 'failed', message: 'This account has no saved login; sign in again' }
   const before = await accounts.readingFor(id, { maxAgeMs: 0 })
+  const oauth = await accounts.slotLogin(id) // after the reading: it renews a login that is about to expire, and the one before is spent then
+  if (!oauth?.accessToken) return { outcome: 'failed', message: 'This account has no saved login; sign in again' }
   const grants = (before?.resets?.grants || []).filter((g) => g.left > 0)
   const grant = grantId ? grants.find((g) => g.id === grantId) : [...grants].sort((a, b) => (a.endsAt || Infinity) - (b.endsAt || Infinity))[0]
   if (!grant) return { outcome: 'unavailable', message: before?.error ? `Couldn't read this account's resets: ${before.error}` : 'This account has no free reset left', before }
