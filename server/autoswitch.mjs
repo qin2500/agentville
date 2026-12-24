@@ -1426,14 +1426,15 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
   async function poolOk(at) {
     if (provider !== 'claude' || typeof account.poolAvailable !== 'function') return false
     try { if (!(await account.poolAvailable())) return false } catch { return false }
-    if (state.poolOut && at < (state.poolOut.until || state.poolOut.at + (state.poolDown ? PROBE_EVERY_MS : POOL_STOP_MS))) return false
+    if (state.poolOut && at < (state.poolOut.until || state.poolOut.at + (state.poolDown || state.poolOut.down ? PROBE_EVERY_MS : POOL_STOP_MS))) return false
     return !(state.poolFailAt && at - state.poolFailAt < POOL_RETRY_MS)
   }
 
   /**
    * On the pool (`login`): is it out? See the top of this file. `state.poolOut` while it is: `at`, its last refusal; `until`,
    * the reset that one named (null: none); `since`, the first one nobody got a reply after, which POOL_DOUBT_MS counts from (an
-   * agent that keeps trying must not restart it); `models`, what was refused ('' in it: everything).
+   * agent that keeps trying must not restart it); `models`, what was refused ('' in it: everything); `down`: that last refusal was the
+   * pool's own login (poolDown), also once the job that showed it has ended.
    */
   async function poolIsOut(up, login, at, gone = []) {
     const on = up.filter((a) => onLoginFrom(a, login) < Infinity) // the others still run on the login before
@@ -1446,7 +1447,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     const since = was?.since ?? Math.min(...unanswered)
     const all = () => on.every((a) => stateOn(a, login) === 'stopped') && !up.some((a) => a.jobId && onLoginFrom(a, login) === Infinity && account.restartDue?.(a.jobId)) // one still to come may use another model
     const out = Boolean(was || (unanswered.length && (at - since >= POOL_DOUBT_MS || all())))
-    const next = !out ? undefined : !stopped.length ? was : { at: refusedAt(stopped[0]), until: stopped[0].refusedReset || null, since, models }
+    const next = !out ? undefined : !stopped.length ? was : { at: refusedAt(stopped[0]), until: stopped[0].refusedReset || null, since, models, ...(stopped[0].poolDownAt === refusedAt(stopped[0]) && { down: true }) }
     if (JSON.stringify(state.poolOut) !== JSON.stringify(next)) { state.poolOut = next; await save() }
     return out
   }
