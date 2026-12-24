@@ -5,13 +5,13 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { POOL_DOWN_NOTICE } from '../server/autoswitch.mjs'
 import { RESUME_TEXT } from '../server/usage-pause.mjs'
-import { acct, createWorld, NOW, MIN, H } from './pause-world.mjs'
+import { acct, createWorld, NOW, PENDING, MIN, H } from './pause-world.mjs'
 
 const JOBS = ['j1', 'j2', 'j3', 'j4']
 const OUT = { A: acct({ week: 100 }), B: acct({ week: 100 }) } // out for days
 const LITTLE = { A: acct({ week: 100 }), B: acct({ five: 80, fiveIn: 3 * H }) } // B has 20 % left: too little to leave a pool that works
 /** Four jobs at work on a pool that works, each at its own second of the minute. */
-const scene = (name, options, body) => test(name, async (t) => {
+const scene = (name, { todo, ...options }, body) => test(name, { todo }, async (t) => {
   t.mock.method(console, 'warn', () => {})
   const w = createWorld({ agents: JOBS, active: 'pool', pool: 'up', stopped: [], burn: 0.1, jitter: (a) => JOBS.indexOf(a.name) * 10_000 + 5000, ...options })
   try {
@@ -78,7 +78,7 @@ scene('one job is refused each time and the others never: it is told 3 times in 
 
 // ---- every job is refused ----
 
-scene('every job is refused: the fleet leaves for an account with little room, each job is told once, and nobody goes back while the pool refuses', { accounts: LITTLE }, async (w) => {
+scene('every job is refused: the fleet leaves for an account with little room and each job is told once; it tries the pool again only 45 min after the last refusal', { accounts: LITTLE }, async (w) => {
   await refuseAll(w)
   await until(w, 10 * MIN, () => w.active === 'B', 'off the pool')
   const [move] = w.moves
@@ -86,11 +86,25 @@ scene('every job is refused: the fleet leaves for an account with little room, e
   assert.deepEqual(told(w), [1, 1, 1, 1])
   assert.ok(w.sent.every((m) => m.at > move), 'after the move')
   assert.ok(w.agents.every((a) => a.env === 'personal'))
-  await until(w, 2 * H, () => w.state() === 'paused', 'the account is out too')
-  await until(w, 2 * H, () => w.state() === 'running', 'its reset')
-  await w.run(10 * MIN)
-  assert.deepEqual([w.switches.map((s) => s.to), w.active, working(w)], [['B'], 'B', 4])
+  await until(w, 2 * H, () => working(w) === 0, 'the account is out too')
+  await w.run(w.accounts.B.fiveAt - w.t + 15 * MIN) // its reset
+  for (const s of w.switches.filter((x) => x.to === 'pool')) assert.ok(s.at - s.poolAdminAt >= 45 * MIN, `back ${(s.at - s.poolAdminAt) / MIN} min after a refusal`)
+  assert.deepEqual([w.active, working(w), w.state()], ['B', 4, 'running'])
   assert.deepEqual([w.tooMany(), w.tooEarly()], [[], []])
+})
+
+scene('the pool works again after 20 min, and by then no account has room: the fleet is back there an hour after it was refused', { accounts: { A: acct({ week: 100 }), B: acct({ five: 87, fiveIn: 4 * H }) }, todo: PENDING }, async (w) => {
+  await refuseAll(w)
+  const at = w.poolAdminAt
+  await until(w, 10 * MIN, () => w.active === 'B', 'off the pool')
+  w.burn = 0.5
+  await w.run(at + 20 * MIN - w.t)
+  w.poolAdmin = false
+  await until(w, 20 * MIN, () => working(w) === 0, 'the account is out too')
+  await w.run(at + H - w.t)
+  assert.deepEqual([w.active, w.switches.map((s) => s.to)], ['pool', ['B', 'pool']])
+  await until(w, 5 * MIN, () => working(w) === 4, 'every job at work again')
+  assert.deepEqual([w.state(), w.tooMany()], ['running', []])
 })
 
 scene('two jobs are refused this way and two for their quota: that is every job too', { accounts: LITTLE, models: { j3: 'sonnet', j4: 'sonnet' } }, async (w) => {
@@ -171,3 +185,12 @@ for (const [what, accounts] of [['an account has room', LITTLE], ['no account ha
     assert.deepEqual([w.sent, w.switches, w.active, refused(w)], [[], [], 'pool', 4])
   })
 }
+
+scene('auto-switch off, one job is refused while the others get replies: it is told once all the same', { accounts: OUT, auto: false }, async (w) => {
+  w.poolAdmin = ['j2']
+  await until(w, 2 * MIN, () => w.agents[1].poolDownAt, 'j2 refused')
+  w.poolAdmin = false
+  await until(w, 10 * MIN, () => w.sent.length, 'told to go on')
+  await stays(w, 'running', H)
+  assert.deepEqual([told(w), pauses(w), w.switches, working(w)], [[0, 1, 0, 0], [], [], 4])
+})

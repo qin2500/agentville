@@ -1,26 +1,31 @@
 // Days of simulated work: accounts filling up and resetting, one model running out, the network and the pool coming and
-// going, requests throttled, tokens expiring, restarts failing, the server stopping (also halfway through a switch), the Mac
-// asleep. Checked every minute, against the world itself and not against what the sampler believes:
+// going, answers cut off (one or all at once), requests throttled, tokens expiring, restarts failing, the server stopping
+// (also halfway through a switch, before or after its line is in the log), the Mac asleep. Nobody helps by hand. Checked
+// every minute, against the world itself and not against what the sampler believes. An account can run the fleet unless more
+// than half of the jobs use a model that is out there:
 //   1. no switch, and no way into the pool, without a real reason: never while the network is down, never for a login
-//      called dead (none is), and into the pool only when no account, company seat included, can run any of the models in use;
-//   2. at most one "continue" per limit stop, and none before that stop's own reset while the job is on the same login;
+//      called dead (none is), into the pool only when no account, company seat included, can run the fleet, and no two
+//      moves for a model within an hour;
+//   2. at most one "continue" per stop, none before a limit's own reset while the job is on the same login, and none to a
+//      job that the network cut off while it is still away;
 //   3. the pool counts as out only once everybody there is stopped, or 5 min after a refusal without a reply to anyone;
 //   4. no pause goes on while an account has room (on the pool: a probe's wait after it works again, as long as a job that
 //      can be asked has a try left; `nobodyLeft` counts the pauses without one), and no job stays stopped then. One stopped on a model limit counts once that limit is over, or when another account has room;
 //   5. with every job stopped on a plain limit and nothing that can run, the fleet is paused, and that pause does not lift;
 //   6. at most 3 "continue" without a reply, a switch or a reset in between, one probe at a time, and no second pause message
 //      to a job that hasn't worked since the first;
-//   7. the fleet doesn't stay on the pool while an account that can run one of their models has room for it, nor on an account
-//      that can run none of them while the pool takes them.
+//   7. the fleet doesn't stay on the pool while an account that can run it has room for it, nor on an account that can't
+//      while the pool takes them;
+//   8. the log names the login that the settings name, every job gets there, and none is restarted twice for one move.
 // Some accounts are a company seat (the last resort), low priority (a reserve is kept) or quarantine (taken first).
 // PAUSE_SIM_SEEDS and PAUSE_SIM_DAYS make it longer, PAUSE_SIM_FIRST is the first seed. A failure names its seed. With
 // PAUSE_SIM_SEEDS the most messages one job got are printed.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { companyBlock, FALLBACK_MIN_ROOM, FALLBACK_MIN_FIVE_ROOM, OUT_AT, POOL_LEAVE_MIN_ROOM, withReserve } from '../server/autoswitch.mjs'
+import { companyBlock, FALLBACK_MIN_ROOM, FALLBACK_MIN_FIVE_ROOM, MODEL_HOP_MS, OUT_AT, POOL_LEAVE_MIN_ROOM, withReserve } from '../server/autoswitch.mjs'
 import { RESUME_TEXT } from '../server/usage-pause.mjs'
 import { MAX_AGE_MS } from '../server/limit-resume.mjs'
-import { acct, createWorld, NOW, MIN, H, DAY } from './pause-world.mjs'
+import { acct, AWAY, createWorld, HALFWAY, NOW, PENDING, SLEPT, MIN, H, DAY } from './pause-world.mjs'
 
 const SEEDS = Number(process.env.PAUSE_SIM_SEEDS) || 2, DAYS = Number(process.env.PAUSE_SIM_DAYS) || 4, FIRST = Number(process.env.PAUSE_SIM_FIRST) || 1
 const PAUSE_SLACK = 5 // minutes a pause may outlast an account having room
@@ -30,6 +35,8 @@ const STOP_SLACK = 40 // minutes a job may stay stopped with room (limit-resume 
 const HOP_SLACK = 60 + 10 // and one stopped on a model limit, with room on another account only (the fleet moves for that once an hour)
 const LIFT_SLACK = 3 // minutes from a reply that shows room to the pause that lifts on it
 const MOVE_SLACK = 15 // minutes to leave the pool, or an account that can run nobody (a refusal just after a switch isn't trusted for 10)
+const LOG_SLACK = 5 // minutes the log may name another login than the settings
+const JOIN_SLACK = 60 // and a job may run on the login from before a move to or from the pool (its turn ends first, a failed restart is tried again)
 const DOUBT = 5 * MIN // without a reply after a refusal on the pool, before it is out
 const PROBE_GAP = 10 * MIN // the least time between two probes on one login
 
@@ -60,7 +67,7 @@ function count(sent, most) {
   for (const by of ['probe', 'nudge', 'limit-resume', 'resume', 'pause']) add(by, sent.filter((m) => m.by === by))
 }
 
-async function simulate(seed, stats, most) {
+async function simulate(seed, stats, counts) {
   const random = randomFrom(seed), between = (lo, hi) => lo + random() * (hi - lo), once = (every) => random() < 1 / every
   const ids = ['A', 'B', 'C'].slice(0, 1 + Math.floor(random() * 3)), names = ['j1', 'j2', 'j3', 'j4']
   const accounts = Object.fromEntries(ids.map((id) => [id, acct({ five: between(0, 100), fiveIn: between(0, 5) * H, week: between(30, 99), weekIn: between(0.1, 6) * DAY, limitAt: between(97, 100), tokenIn: between(0, 8) * H })]))
@@ -72,26 +79,38 @@ async function simulate(seed, stats, most) {
   const seatLeft = new Map(), seatHeld = (id) => seatLeft.get(id) === `${w.accounts[id].fiveAt} ${w.accounts[id].weekAt}`
   /** Can the fleet be moved to account `id`, which uses `u`? */
   const target = (id, u) => (seat(id) ? !seatHeld(id) && !companyBlock({ ...u, windows: [{ key: 'five_hour', ...u.fiveHour }, { key: 'seven_day', ...u.weekly }], extraUsage: { enabled: false }, receivedAt: w.t }, w.t) : canRun(counted(id, u)))
-  const w = createWorld({ accounts, pool: random() < 0.6 ? 'up' : 'none', agents: names, models: Object.fromEntries(names.map((n) => [n, random() < 0.65 ? 'opus' : 'sonnet'])), stopped: [], burn: between(0.1, 0.5),
+  const w = createWorld({ accounts, pool: random() < 0.6 ? 'up' : 'none', agents: names, models: Object.fromEntries(names.map((n, i) => [n, i < [1, 3, 2, 4][seed % 4] ? 'opus' : 'sonnet'])), stopped: [], burn: between(0.1, 0.5),
     turn: () => (random() < 0.3 ? 0 : between(0, 12) * MIN), jitter: () => between(1, 59) * 1000, answer: () => between(1, random() < 0.2 ? 150 : 20) * 1000, vpnMs: between(0, 40) * 1000 })
   const hasPool = w.pool !== 'none', models = [...new Set(w.agents.map((a) => a.model))]
   const poolServes = (a) => hasPool && w.pool === 'up' && w.poolRefuses !== a.model && w.poolAdmin !== true && !(w.poolAdmin && w.poolAdmin.includes(a.name))
   const poolTakes = (model) => w.agents.some((a) => a.model === model && poolServes(a))
   const runs = (id, model) => !w.modelReset(id, model) // the account's own limit of that model isn't hit
+  /** Do more than half of the jobs use one of these models? */
+  const most = (list) => w.agents.filter((a) => list.includes(a.model)).length * 2 > w.agents.length
+  /** Can account `id` run the fleet, as far as its model limits go? */
+  const runsMost = (id) => !most(models.filter((m) => !runs(id, m)))
+  const pick = (list) => list[Math.floor(random() * list.length)], atWork = (a) => a.answering || (a.bucket === 'building' && !a.waiting)
   /** As the pool names them: 2 min to 2 h 47 min, half of them under 48 min. */
   const poolReset = () => (random() < 0.5 ? between(2, 48) : between(48, 167)) * MIN
-  const told = new Set(), stoppedWithRoom = new Map()
+  const told = new Set(), stoppedWithRoom = new Map(), joining = new Map()
   /** The model limits a job has run into: until then nobody can know of one. */
   const known = new Map()
   /** Those the server saw on the login of then: { at, until, weekAt }, for the week it was in and until a reply shows otherwise. */
   const seen = new Map(), sawOut = (id, m, at) => { const e = seen.get(`${id} ${m}`); return e?.until > at && e.weekAt === w.accounts[id].weekAt }
-  let netUntil = 0, adminUntil = 0, adminNotices = 0, seenSent = 0, seenSwitches = 0, seenNotices = 0, lastProbe = 0
-  let pausedWithRoom = 0, stayed = 0, wasPaused = false, wasOut = false, nobodyLeft = false, idle = 0, sinceRoom = 0
+  let lastHop = 0, mislogged = 0, netUntil = 0, adminUntil = 0, adminNotices = 0, seenSent = 0, seenSwitches = 0, seenNotices = 0, lastProbe = 0
+  let pausedWithRoom = 0, stayed = 0, wasPaused = false, wasOut = false, wasUp = true, nobodyLeft = false, idle = 0, sinceRoom = 0
   const fail = (what) => assert.fail(`seed ${seed}, ${((w.t - NOW) / H).toFixed(2)} h: ${what}`)
   try {
     while (w.t < NOW + DAYS * DAY) {
       if (w.offline && w.t >= netUntil) w.offline = false
-      else if (!w.offline && once(400)) { w.offline = true; netUntil = w.t + between(1, 240) * MIN }
+      else if (!w.offline && once(400)) {
+        w.offline = true
+        w.cutOffText = pick(AWAY)
+        netUntil = w.t + between(1, 240) * MIN
+        if (random() < 0.5) for (const a of w.agents.filter(atWork)) w.cutOff(a, pick(HALFWAY)) // the answers under way
+      }
+      if (!w.offline && once(200)) for (const a of random() < 0.3 ? w.agents : [pick(w.agents)]) if (atWork(a)) w.cutOff(a, pick(HALFWAY))
+      for (const a of w.agents) if (a.offline > 0) a.offline--; else if (once(6000)) a.offline = Math.ceil(between(1, 90)) // only this one can't get through
       if (hasPool && w.pool === 'up' && !w.poolRefuses ? once(300) : hasPool && !w.poolBackAt && once(100)) {
         // Out for every model or for one. Most refusals name the reset, a few one that isn't kept, or none.
         if (w.pool === 'out' || w.poolRefuses) Object.assign(w, { pool: 'up', poolRefuses: '' })
@@ -110,11 +129,13 @@ async function simulate(seed, stats, most) {
         // A throttled probe shows nothing, so a pause would last longer than checked here.
         a.throttled = wasPaused ? 0 : w.active === 'pool' && once(700) ? { times: 1 + Math.floor(random() * 2), reset: between(0, 20) * MIN } : a.throttled
       }
-      if (!w.up()) { if (once(8)) w.start() } else if (once(700)) w.start(); else if (once(1500)) w.stopAfterRestarts(Math.floor(random() * 4))
+      if (!w.up()) { if (once(8)) w.start() } else if (once(700)) w.start(); else if (once(400)) { const kind = random(); if (kind < 0.4) w.stopAfterRestarts(Math.floor(random() * 4)); else w.stopInSwitch(kind < 0.8 ? 'log' : 'login') }
       const asleep = once(900)
-      if (asleep) w.t += between(5, 600) * MIN
-      // An API error or a refused token is retried by hand or by the harness; a limit stop and a pause are not.
-      for (const a of w.agents) if (a.failedAt && !a.waiting && (asleep || !w.offline)) w.request(a)
+      if (asleep) {
+        const under = w.agents.filter(atWork)
+        w.t += between(5, 600) * MIN
+        for (const a of under) w.cutOff(a, SLEPT)
+      }
       // What the jobs on the pool got there: since their process started, a refusal stands until a reply.
       const onPool = w.agents.filter((a) => a.env === 'pool'), at = w.t, since = (a) => Math.max(a.liveSince, w.changedAt)
       const refusals = onPool.flatMap((a) => [...(a.refusedOn === 'pool' ? a.refusals : []), a.poolDownAt].filter((x) => x > since(a)))
@@ -131,11 +152,18 @@ async function simulate(seed, stats, most) {
         const from = s.usage[s.from], better = s.unread && s.to !== 'pool' && target(s.to, s.usage[s.to]) // off an account that can't be read, to known room
         if (['out', 'limit', 'projected'].includes(s.why) && from && !better && !s.modelOut[s.from].length && Math.max(from.fiveHour.used, from.weekly.used) < (accounts[s.from].lowPriority ? 70 : 85)) fail(`${line} off an account with room: ${JSON.stringify(from)}`)
         if (s.from !== 'pool' && seat(s.from) && s.why === 'company') seatLeft.set(s.from, `${w.accounts[s.from].fiveAt} ${w.accounts[s.from].weekAt}`)
-        if (s.to === 'pool' && ids.some((id) => target(id, s.usage[id]) && !models.every((m) => s.modelOut[id].includes(m)))) fail(`${line} while an account can run: ${JSON.stringify([s.usage, s.modelOut])}`)
+        if (s.to === 'pool' && ids.some((id) => target(id, s.usage[id]) && !most(s.modelOut[id]))) fail(`${line} while an account can run: ${JSON.stringify([s.usage, s.modelOut])}`)
         // A pool that works is left for a seat with room for it rather than for a personal account with less.
-        if (s.to !== 'pool' && seat(s.to) && ids.some((id) => !seat(id) && id !== s.from && target(id, s.usage[id]) && (s.from !== 'pool' || leavesPool(counted(id, s.usage[id]))) && !models.every((m) => s.modelOut[id].includes(m)))) fail(`${line}, a company seat, while a personal account can run: ${JSON.stringify([s.usage, s.modelOut])}`)
+        if (s.to !== 'pool' && seat(s.to) && ids.some((id) => !seat(id) && id !== s.from && target(id, s.usage[id]) && (s.from !== 'pool' || leavesPool(counted(id, s.usage[id]))) && !most(s.modelOut[id]))) fail(`${line}, a company seat, while a personal account can run: ${JSON.stringify([s.usage, s.modelOut])}`)
         stats[s.to === 'pool' ? 'toPool' : seat(s.to) ? 'toSeat' : accounts[s.to].lowPriority ? 'toLow' : 'toOther']++
-        if (s.to !== 'pool' && models.every((m) => sawOut(s.to, m, s.at))) fail(`${line}, but jobs were refused there for every model they use`)
+        const lacks = s.to === 'pool' ? [] : models.filter((m) => sawOut(s.to, m, s.at))
+        if (most(lacks)) fail(`${line}, but jobs were refused there for ${lacks}, which more than half of them use`)
+        // For a model: off an account where it is out, or off a pool that works to one known to lack it.
+        if (s.model || (s.from === 'pool' && !s.poolOut && lacks.length)) {
+          stats.hops++
+          if (s.at - lastHop < MODEL_HOP_MS) fail(`${line}, ${((s.at - lastHop) / MIN).toFixed(0)} min after another move for a model`)
+          lastHop = s.at
+        }
         // Nobody could know that this model is out there too: the hour to the next move for it starts again.
         for (const a of w.agents) if (s.to !== 'pool' && w.modelReset(s.to, a.model) && !(known.get(`${s.to} ${a.model}`) > s.at)) stoppedWithRoom.delete(a.id)
         lastProbe = 0
@@ -153,6 +181,8 @@ async function simulate(seed, stats, most) {
         if (m.oneTry) stats.oneTry++
         if (m.stopAt && told.has(`${m.id} ${m.stopAt}`)) fail(`a second "continue" to ${m.id} for one stop (${m.by})`)
         told.add(`${m.id} ${m.stopAt}`)
+        if (m.cutOff) stats.cutOff++
+        if (m.cutOff && m.offline) fail(`a "continue" to ${m.id} (${m.by}), which the network cut off, while it is away`)
         if (m.by !== 'probe') continue
         stats.probes++
         if (m.at - lastProbe < PROBE_GAP) fail(`two probes ${(m.at - lastProbe) / MIN} min apart`)
@@ -169,7 +199,20 @@ async function simulate(seed, stats, most) {
       }
       for (const a of w.agents) if (a.env !== 'pool' && a.replyAt > w.changedAt + 30e3 && seen.get(`${w.active} ${a.replyModel}`)?.at < a.replyAt) seen.delete(`${w.active} ${a.replyModel}`)
 
-      if (!w.up()) { stats.down++; pausedWithRoom = idle = stayed = 0; stoppedWithRoom.clear(); continue } // nobody there to act
+      for (const a of w.agents) {
+        const last = w.restarts.filter((x) => x.name === a.name && x.at > w.moves.at(-1))
+        if (w.moves.at(-1) === w.changedAt && last.length > 1) fail(`${a.id} restarted ${last.length} times for one move`)
+      }
+      if (wasUp && !w.up() && w.logged() !== w.active) stats.unlogged++
+      wasUp = w.up()
+      if (!w.up()) { stats.down++; mislogged = 0; joining.clear(); pausedWithRoom = idle = stayed = 0; stoppedWithRoom.clear(); continue } // nobody there to act
+      mislogged = w.logged() === w.active ? 0 : mislogged + 1
+      if (mislogged > LOG_SLACK) fail(`the log names ${w.logged()}, the settings ${w.active}`)
+      for (const a of w.agents) {
+        const late = (a.env === 'pool') !== (w.active === 'pool') && !(a.respawnFails > 0) ? (joining.get(a.id) || 0) + 1 : 0
+        joining.set(a.id, late)
+        if (late > JOIN_SLACK) fail(`${a.id} still runs on the login from before the move to ${w.active} after ${late} minutes`)
+      }
       const out = w.poolOut()
       if (out && !wasOut && !allStopped && !(at - first >= DOUBT)) fail(`the pool counts as out ${first < Infinity ? `${(at - first) / MIN} min after a refusal` : 'without a refusal after the last reply'}, and not everybody there is stopped`)
       wasOut = out
@@ -189,7 +232,7 @@ async function simulate(seed, stats, most) {
       if (idle > STALL_SLACK) fail(`every job stopped for ${idle} minutes on ${w.active}, nothing can run, and no pause`)
       const wasOnPool = w.active === 'pool'
       const resetPassed = !w.agents.some((a) => a.refusedOn === 'pool' && a.refusedReset > w.t)
-      const room = !w.offline && plain.some((id) => models.some((m) => runs(id, m))), poolRoom = !w.offline && wasOnPool && models.every(poolTakes) && resetPassed
+      const room = !w.offline && plain.some(runsMost), poolRoom = !w.offline && wasOnPool && models.every(poolTakes) && resetPassed
       // Only a reply on a refused model shows that the pool works again, so only a job that uses one is asked.
       const standing = w.agents.filter((a) => a.refusedOn === 'pool' && a.refusals.at(-1) > w.changedAt).map((a) => a.model)
       const askable = w.agents.some((a) => (standing.includes(a.model) || w.agents.some((x) => x.poolDownAt > w.changedAt)) && w.tries(a) < 3)
@@ -199,14 +242,15 @@ async function simulate(seed, stats, most) {
       if (pausedWithRoom > (room ? PAUSE_SLACK : POOL_SLACK)) fail(`paused for ${pausedWithRoom} minutes with room: ${JSON.stringify(w.sampler.reading())} on ${w.active}`)
       wasPaused = paused
       const works = wasOnPool && models.some(poolTakes) // left only for an account with more room
-      const open = plain.filter((id) => (!works || leavesPool(counted(id, w.windows(id)))) && models.some((m) => runs(id, m)))
-      // On an account that can run nobody, as every job there has found out, while no other one can and the pool takes them.
+      const open = plain.filter((id) => (!works || leavesPool(counted(id, w.windows(id)))) && runsMost(id))
+      // On an account that can't run them, as the jobs there have found out, while no other one can and the pool takes them.
       const usedUp = (id) => (id === w.active ? Object.values(w.windows(id)).some((x) => x.used >= 99.5) : !canRun(w.windows(id)))
-      const nobodyRuns = w.active !== 'pool' && ids.every((id) => usedUp(id) || models.every((m) => !runs(id, m) && sawOut(id, m, w.t)))
-      stayed = !w.offline && ((w.active === 'pool' && wasOnPool && open.length) || (nobodyRuns && models.every(poolTakes) && w.t - w.poolStopAt > 6 * H)) ? stayed + 1 : 0
-      if (stayed > MOVE_SLACK) fail(`${stayed} minutes on ${w.active}, but ${open.length ? open : 'the pool'} can run them: ${JSON.stringify(ids.map((id) => [id, w.windows(id), models.filter((m) => runs(id, m))]))}`)
+      const nobodyRuns = w.active !== 'pool' && ids.every((id) => usedUp(id) || most(models.filter((m) => !runs(id, m) && sawOut(id, m, w.t))))
+      stayed = !w.offline && ((w.active === 'pool' && wasOnPool && open.length) || (nobodyRuns && models.every(poolTakes) && w.t - w.poolStopAt > 6 * H && w.t - w.poolAdminAt > H)) ? stayed + 1 : 0
+      // For a model it moves once an hour.
+      if (stayed > (nobodyRuns || (works && open.some((id) => !models.every((m) => runs(id, m)))) ? HOP_SLACK : 0) + MOVE_SLACK) fail(`${stayed} minutes on ${w.active}, but ${open.length ? open : 'the pool'} can run them: ${JSON.stringify(ids.map((id) => [id, w.windows(id), models.filter((m) => runs(id, m))]))}`)
       for (const a of w.agents) {
-        const stop = a.poolDownAt || a.limitStopAt || (a.tempStop?.retryAt <= w.t ? a.tempStop.at : 0)
+        const stop = a.poolDownAt || a.limitStopAt || (a.offline ? 0 : a.failedAt) || (a.tempStop?.retryAt <= w.t ? a.tempStop.at : 0)
         const here = !w.offline && (wasOnPool ? poolServes(a) && (a.poolDownAt || !(a.refusedOn === 'pool' && a.refusedReset > w.t)) : plain.includes(w.active) && runs(w.active, a.model))
         // The fleet moves, from the pool to any of these, and off an account for a model to one that has it.
         const elsewhere = !w.offline && (wasOnPool ? open.length > 0 && open.every((id) => runs(id, a.model)) : plain.some((id) => models.every((m) => runs(id, m))))
@@ -216,18 +260,18 @@ async function simulate(seed, stats, most) {
         const n = stoppedWithRoom.get(a.id) || { here: 0, away: 0 }
         if (here) n.here++; else { n.here = 0; n.away++ }
         stoppedWithRoom.set(a.id, n)
-        if (n.here > STOP_SLACK || n.away > (a.refusedModel && a.refusedOn !== 'pool' ? HOP_SLACK : STOP_SLACK)) fail(`${a.id} (${a.model}) stopped for ${n.here} minutes with room on its own login (${w.active}), ${n.away} with room on another: ${JSON.stringify({ stop: a.limitText, temp: a.tempStop, on: a.refusedOn, reset: a.refusedReset && (a.refusedReset - NOW) / H })}`)
+        if (n.here > STOP_SLACK || n.away > ((a.refusedModel && a.refusedOn !== 'pool') || (wasOnPool && open.some((id) => !models.every((m) => runs(id, m)))) ? HOP_SLACK : STOP_SLACK)) fail(`${a.id} (${a.model}) stopped${a.failedAt ? ' by the network' : ''} for ${n.here} minutes with room on its own login (${w.active}), ${n.away} with room on another: ${JSON.stringify({ stop: a.limitText, temp: a.tempStop, on: a.refusedOn, reset: a.refusedReset && (a.refusedReset - NOW) / H })}`)
       }
     }
-  } finally { count(w.sent, most); w.done() }
+  } finally { count(w.sent, counts); w.done() }
 }
 
-test(`${SEEDS} simulated runs of ${DAYS} days: no false move, one "continue" per stop, no pause with room`, async (t) => {
+test(`${SEEDS} simulated runs of ${DAYS} days: no false move, one "continue" per stop, no pause with room`, { todo: PENDING }, async (t) => {
   t.mock.method(console, 'warn', () => {}) // one line per outage
-  const total = { pauses: 0, continues: 0, switches: 0, probes: 0, down: 0, toPool: 0, toSeat: 0, toLow: 0, toOther: 0, nobodyLeft: 0, unknowable: 0, oneTry: 0 }, most = {}, failed = []
+  const total = { pauses: 0, continues: 0, switches: 0, probes: 0, down: 0, toPool: 0, toSeat: 0, toLow: 0, toOther: 0, nobodyLeft: 0, unknowable: 0, oneTry: 0, hops: 0, cutOff: 0, unlogged: 0 }, most = {}, failed = []
   for (let seed = FIRST; seed < FIRST + SEEDS; seed++) await simulate(seed, total, most).catch((e) => { if (e.code !== 'ERR_ASSERTION') throw e; failed.push(e.message) })
   if (process.env.PAUSE_SIM_SEEDS) t.diagnostic(`most to one job in any 5 h / 8 h: ${Object.entries(most).map(([by, n]) => `${by} ${n[5]}/${n[8]}`).join(', ')} (${JSON.stringify(total)})`)
   assert.deepEqual(failed, [])
   // The runs must have exercised what they check (one seed on its own may not).
-  if (SEEDS > 1) assert.ok(total.pauses >= SEEDS && total.continues >= SEEDS && total.switches >= SEEDS && total.probes > 0 && total.down > 0, JSON.stringify(total))
+  if (SEEDS > 1) assert.ok(total.pauses >= SEEDS && total.continues >= SEEDS && total.switches >= SEEDS && total.probes > 0 && total.down > 0 && total.cutOff >= SEEDS && total.unlogged > 0, JSON.stringify(total))
 })
