@@ -136,6 +136,22 @@ test('the network rule reads it again too, though it looks every 10 seconds', as
   assert.deepEqual(s.went, ['S'])
 })
 
+test('the network rule does not take a seat that was left because extra usage began, until its next reset', async (t) => {
+  const net = { work: false }, network = { status: async () => ({ work: ['w'], current: { id: net.work ? 'w' : 'h', work: net.work } }) }
+  const s = rig(t, { active: 'S', network, real: { Q: own(100, 20), S: seat(40, 30) } }) // Q is banned on the work network, and there is no other
+  await s.tick(); assert.deepEqual(s.went, [])
+  s.real.S = { ...seat(41, 30, true), extraUsage: { enabled: true, used: 3 } }
+  await s.tick(); assert.deepEqual(s.went, ['Q'])
+  s.real.S = seat(41, 30); net.work = true // reads as usable again: extra usage was turned off
+  s.t += 6 * MIN
+  for (let i = 0; i < 20; i++) { await s.sampler.enforce(); s.t += MIN }
+  assert.deepEqual(s.went, ['Q'], 'held out')
+  s.t = NOW + 4 * H + MIN
+  s.real.S = { ...seat(2, 30), fiveHour: w(2, 9 * H) }
+  await s.sampler.enforce()
+  assert.deepEqual(s.went, ['Q', 'S'], 'its window has been reset')
+})
+
 test('where the agents would go next: the seat also on a reading some minutes old, as it is read again first, but not while its checks fail', async (t) => {
   const s = rig(t, { real: { P: own(60, 40), Q: own(100, 60), S: seat(20, 30) } })
   for (let i = 0; i < 8; i++) { s.real.P = own(60 + i, 40); await s.tick() }

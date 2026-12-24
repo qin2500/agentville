@@ -2027,7 +2027,8 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
       busy: account.isBusy(), lastAutoAt: state.lastAutoAt, retryAt: state.retryAt || 0, poolAvailable: false, now: at, onWork: st.current.work, quarantine, lowPriority: lowOf(list), reserves: reservesOf(list), company, activeCompany: false, prefer: true }
     // The active account is never a company seat here (above), so no activeUsage: decide reads its cached one.
     const look = (usage) => decideT({ ...args, activeUsage: null, usage })
-    const usageOf = (rows) => new Map(rows.map((x) => [x.id, company.has(x.id) ? x : atLeast(x, state.levels?.[x.id], at)])), decideOn = (rows) => look(usageOf(rows))
+    // A seat held out after a limit hit or extra usage is held out here too (`companyHold`, as in usageMap): never into extra usage.
+    const usageOf = (rows) => new Map(rows.map((x) => [x.id, company.has(x.id) ? (state.companyHold?.[x.id] > at ? { ...x, companyHold: state.companyHold[x.id] } : x) : atLeast(x, state.levels?.[x.id], at)])), decideOn = (rows) => look(usageOf(rows))
     let d = decideOn(all.accounts)
     if (d.action !== 'switch' && await seatAnew(look, usageOf(all.accounts), company, at)) { all = await account.accounts.usage(); d = decideOn(all.accounts) }
     // A company seat is taken only on a fresh read that still says it is usable (S5): confirm before switching.
