@@ -1042,7 +1042,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
         delete dead[a.id]
       }
     }
-    for (const id of Object.keys(dead)) if (!list.some((a) => a.id === id)) delete dead[id] // removed
+    for (const id of Object.keys(dead)) if (!list.some((a) => a.id === id) || !dead[id].ids?.length) delete dead[id] // removed, or its notice reached nobody: due again
     let changed = JSON.stringify(dead) !== JSON.stringify(state.deadLogins || {})
     if (changed) state.deadLogins = dead
     const stuck = state.stuck || state.halted
