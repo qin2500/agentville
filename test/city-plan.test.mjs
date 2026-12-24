@@ -266,13 +266,21 @@ test('same capacity bucket gives the same plan', () => {
   }
 })
 
-test('perf: city with 250 lots plans in under 30 ms', () => {
-  planSettlement({ tier: 3, seed: 1, lots: 250 })
-  const runs = 5
-  const t0 = performance.now()
-  for (let i = 0; i < runs; i++) planSettlement({ tier: 3, seed: 1, lots: 250 })
-  const avg = (performance.now() - t0) / runs
-  assert.ok(avg < 30, `average ${avg.toFixed(1)} ms`)
+test('perf: city with 250 lots plans in under 10 ms, at about the cost per tile of a small one', () => {
+  // A busy machine can pause any run, which makes an average say more about the machine than about the planner.
+  // Only slower code makes every run slow, so this looks at the best of many: about 1 ms for the 250-lot city.
+  const time = (lots) => {
+    const t0 = performance.now()
+    const plan = planSettlement({ tier: 3, seed: 1, lots })
+    return { ms: performance.now() - t0, tiles: area(plan) }
+  }
+  const faster = (a, b) => (a && a.ms <= b.ms ? a : b)
+  let city, small
+  for (let i = 0; i < 25; i++) { city = faster(city, time(250)); small = faster(small, time(40)) }
+  assert.ok(city.ms < 10, `best run took ${city.ms.toFixed(1)} ms`)
+  // The same machine plans both, so this holds on a slow one too: work that grows faster than the plot shows here.
+  const perTile = (city.ms / city.tiles) / (small.ms / small.tiles)
+  assert.ok(perTile < 2, `a tile of the city costs ${perTile.toFixed(1)} times a tile of the small one`)
 })
 
 // ---- v3: same plot size, fewer buildings (main 1d78f40, seed 1) ----

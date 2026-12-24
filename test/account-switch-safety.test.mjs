@@ -38,6 +38,8 @@ function setup({ activity, run: runFor } = {}) {
     writeOauthAccount: async () => {},
   }
   const clock = { t: 1_000_000 }
+  let stopped = false
+  const stop = () => { stopped = true } // ends the background pass, which otherwise polls for as long as a job waits
   const calls = []
   const run = async (bin, args) => {
     if (args[0] === 'respawn') { calls.push(args[1]); if (runFor) return runFor(args[1]) }
@@ -47,13 +49,23 @@ function setup({ activity, run: runFor } = {}) {
   const account = createAccount({
     dataDir, claudeHome: () => home, accounts, run, bin: async () => '/fake/claude', blocked: () => '',
     ...(activity && { activity: (short) => activity(short, clock.t) }),
-    now: () => clock.t, sleep: async (ms) => { clock.t += ms; await new Promise(setImmediate) },
+    now: () => clock.t, sleep: async (ms) => { clock.t += ms; await (stopped ? new Promise(() => {}) : new Promise(setImmediate)) },
     idleMs: () => 600_000, everyMs: () => 3_000,
   })
   const agents = JOBS.map((j) => ({ id: `agent-${j}`, jobId: j, live: true, harness: 'claude-code', kind: 'job' }))
   const settings = () => JSON.parse(fs.readFileSync(path.join(home, 'settings.json'), 'utf8'))
-  return { root, home, dataDir, account, agents, calls, clock, settings }
+  return { root, home, dataDir, account, agents, calls, clock, settings, stop }
 }
+
+/** A promise to wait on until a fake reports that something happened: `now()` settles `seen`. */
+function signal() {
+  let now
+  const seen = new Promise((r) => { now = r })
+  return { now, seen }
+}
+// The background pass reads and writes real files, so how long it takes depends on the machine. The tests below
+// wait for what it does, not for a number of turns; this limit only ends a run where it never happens.
+const NEVER_MS = 60_000
 
 const tick = async (n = 20) => { for (let i = 0; i < n; i++) await new Promise(setImmediate) }
 
@@ -137,18 +149,24 @@ test('Undo of a switch to the pool puts Personal back with explicit routing, not
   for (const [k, v] of Object.entries(PERSONAL_ROUTING_ENV)) assert.equal(env[k], v, k)
 })
 
-test('a switch is refused while an earlier switch is still respawning an agent', async () => {
+test('a switch is refused while an earlier switch is still respawning an agent', { timeout: NEVER_MS }, async (ctx) => {
   let release
   const hung = new Promise((r) => { release = r })
-  let busyUntil = 1_000_000 + 6_000
+  const respawning = signal()
+  const busyUntil = 1_000_000 + 6_000
   const t = setup({
     activity: (short, now) => (short === 'aaaa0001' && now < busyUntil ? 'busy' : 'idle'),
-    run: async (short) => { if (short === 'aaaa0001') await hung; return { timedOut: false, code: 0, stdout: '', stderr: '' } },
+    run: async (short) => {
+      // Only the first restart hangs, so a switch that is wrongly let through finishes, and fails the test at once.
+      if (short === 'aaaa0001' && t.calls.filter((c) => c === short).length === 1) { respawning.now(); await hung }
+      return { timedOut: false, code: 0, stdout: '', stderr: '' }
+    },
   })
+  ctx.after(t.stop)
   const out = await t.account.switchTo({ to: 'personal' }, t.agents, { auto: true })
   assert.deepEqual(out.results.map((r) => r.status), ['waiting', 'respawned'])
   // The background pass picks aaaa0001 up once it is idle and its respawn is now running.
-  for (let i = 0; i < 200 && !t.calls.includes('aaaa0001'); i++) await tick(1)
+  await respawning.seen
   assert.ok(t.calls.includes('aaaa0001'))
   await assert.rejects(t.account.switchTo({ to: 'pool' }, t.agents, { auto: true }), (e) => e.status === 409 && /still restarting/.test(e.message))
   await assert.rejects(t.account.undo(), (e) => e.status === 409)
@@ -157,27 +175,26 @@ test('a switch is refused while an earlier switch is still respawning an agent',
   await t.account.settled()
   const back = await t.account.switchTo({ to: 'pool' }, t.agents, { auto: true })
   assert.equal(back.restored, false, 'once it has started, switching works again')
-  busyUntil = 0
 })
 
-test('a background restart pass that began before a switch never restarts a job a second time after it', async () => {
+test('a background restart pass that began before a switch never restarts a job a second time after it', { timeout: NEVER_MS }, async (ctx) => {
   // The first switch leaves aaaa0001 waiting. The background pass then checks it; that check is
   // slow, and a second switch starts and restarts the job itself while it runs.
   let phase = 'busy'
   let releaseCheck
-  let checking = false
+  const checking = signal()
   const t = setup({
     activity: async (short) => {
       if (short !== 'aaaa0001') return 'idle'
-      if (phase === 'slow') { phase = 'idle'; checking = true; return new Promise((r) => { releaseCheck = () => r('idle') }) }
+      if (phase === 'slow') { phase = 'idle'; return new Promise((r) => { releaseCheck = () => r('idle'); checking.now() }) }
       return phase
     },
   })
+  ctx.after(t.stop)
   await t.account.switchTo({ to: 'personal' }, t.agents, { auto: true })
   assert.deepEqual(t.calls, ['aaaa0002'])
   phase = 'slow'
-  for (let i = 0; i < 200 && !checking; i++) await tick(1)
-  assert.ok(checking, 'the background pass is checking aaaa0001')
+  await checking.seen // the background pass is checking aaaa0001
   t.clock.t += 61_000
   const second = await t.account.switchTo({ to: 'pool' }, t.agents, { auto: true })
   // aaaa0002 was restarted by the first switch 61 s ago: the respawn guard holds it (RESPAWN_GUARD_MS).
