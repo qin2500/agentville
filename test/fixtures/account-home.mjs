@@ -10,6 +10,7 @@
  *   FAKE_RESPAWN_FAIL N        the Nth `respawn` call exits 7
  *   FAKE_RESPAWN_MS   ms       each respawn takes this long
  *   FAKE_NO_LIVE      1        a respawned job never comes back (no registry entry)
+ *   FAKE_RESPAWN_AT   ms       a respawned job started then, by the test's clock, and has its inbox again
  *   FAKE_CLOBBER      1        a respawned job's state.json gets `--model cc/…` written back
  *   FAKE_REPLY        ok | synthetic   a respawned job replies (synthetic = API error message)
  */
@@ -76,7 +77,8 @@ if (a[0] === 'respawn') {
   const stateFile = home + '/jobs/' + short + '/state.json'
   const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'))
   if (process.env.FAKE_CLOBBER === '1') fs.writeFileSync(stateFile, JSON.stringify({ ...state, respawnFlags: ['--model', 'cc/claude-opus-5-5'] }))
-  if (process.env.FAKE_NO_LIVE !== '1') fs.writeFileSync(home + '/sessions/' + short + '.json', JSON.stringify({ pid: ${LIVE_PID}, sessionId: state.sessionId, jobId: short, status: 'idle' }))
+  const entry = home + '/sessions/' + short + '.json', at = Number(process.env.FAKE_RESPAWN_AT)
+  if (process.env.FAKE_NO_LIVE !== '1') fs.writeFileSync(entry, JSON.stringify({ ...(at && { ...JSON.parse(fs.readFileSync(entry, 'utf8')), startedAt: at }), pid: ${LIVE_PID}, sessionId: state.sessionId, jobId: short, status: 'idle' }))
   const reply = process.env.FAKE_REPLY // ok | synthetic | (none)
   if (reply) fs.appendFileSync(home + '/projects/-w/' + state.sessionId + '.jsonl', JSON.stringify({ type: 'assistant', timestamp: new Date().toISOString(),
     ...(reply === 'synthetic' && { isApiErrorMessage: true }), message: { model: reply === 'synthetic' ? '<synthetic>' : 'claude-opus-5-5', content: [{ type: 'text', text: 'x' }] } }) + '\\n')

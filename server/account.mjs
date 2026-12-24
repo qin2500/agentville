@@ -1039,12 +1039,24 @@ export function createAccount({
     return draining
   }
 
+  const unknownStart = new Set()
+  /**
+   * Did `a`'s process start before the change at `at`, so that it isn't on that login? One whose start time is missing is left
+   * alone, and the log says so once: it may need a restart that nobody gives it.
+   */
+  function startedBefore(a, at) {
+    if (a.liveSince > 0) return a.liveSince < at
+    const key = `${a.jobId} ${at}`
+    if (!unknownStart.has(key)) console.warn(`[account] ${a.jobId} is not restarted for the change at ${new Date(at).toISOString()}: when its process started is unknown, so it may still run on the login from before`)
+    unknownStart.add(key)
+    return false
+  }
+
   /**
    * Finish the last change's restarts: put back on the queue each job its switch line names that still runs on a process
    * from before it. That is a restart cut short by a crash of Agentville, or one that failed (tried again after RETRY_MS).
    * `agents`: the current scan's agents; the sampler calls this on every tick. Never after an Undo, and never from a line
-   * without `restart`: those were written after the restarts, so every job on them looks too old. A job with an unknown
-   * start time is left alone. -> `{ queued: [short] }`.
+   * without `restart`: those were written after the restarts, so every job on them looks too old. -> `{ queued: [short] }`.
    */
   async function resumeRestarts(agents) {
     const off = () => busy || permBusy() || Boolean(isBlocked())
@@ -1053,7 +1065,7 @@ export function createAccount({
     if (!c.restart) return { queued: [] }
     // Queued counts only while the queue is worked on: a switch that threw leaves its entries behind.
     const due = (short) => short !== restarting && !c.done.has(short) && !(draining && restartQueue.has(short)) && !(c.tries.get(short)?.next > clock())
-    const old = new Set((agents || []).filter((a) => a?.live && a.liveSince > 0 && a.liveSince < c.at && c.restart.jobs.includes(a.jobId) && due(a.jobId) && !ownedAgentOf(a)).map((a) => a.jobId))
+    const old = new Set((agents || []).filter((a) => a?.live && c.restart.jobs.includes(a.jobId) && due(a.jobId) && !ownedAgentOf(a) && startedBefore(a, c.at)).map((a) => a.jobId))
     if (!old.size) return { queued: [] }
     const bin = await findBin()
     if (!bin) return { queued: [] }
@@ -1177,7 +1189,8 @@ export function createAccount({
    * is 'pool', 'personal' (whatever login Claude has stored) or a saved account id. Result statuses:
    * 'respawned', 'waiting' (busy now: restarted at its next turn boundary, see `settled()`),
    * 'unchanged' (an account switch that left the job alone: it picks the new login up itself),
-   * 'skipped', 'failed' (its respawn failed; the switch went on). `meta`: `{ auto, why }` from
+   * 'skipped', 'failed' (its respawn failed; the switch went on). `agents`: the current scan's, with the server's own facts
+   * (serve.mjs agentsOf; `liveSince` tells which jobs still wait for the restart of the change before). `meta`: `{ auto, why }` from
    * autoswitch, written to the audit log (`why`: reason, readings, limit-hit agent ids). `reason`: how promptly
    * jobs are restarted: 'out' (out of usage; autoswitch's default) and 'manual' (by hand; the default without `auto`)
    * wait up to the idle cap for a turn boundary; 'rebalance' (an optional switch: the old account still has room)
@@ -1257,9 +1270,9 @@ export function createAccount({
       const profileChange = toProfile !== from
       // A job that still waits for its restart from the change before (to or from the pool) needs it all the more.
       // So does one from before an open switch to the profile the settings name now.
-      const startedBefore = (id, at) => (agents || []).some((a) => a?.jobId === id && a.liveSince > 0 && a.liveSince < at)
-      const waits = (id) => (before.restart?.profile && before.restart.jobs.includes(id) && !before.done.has(id) && startedBefore(id, before.at))
-        || open.some(({ at, line: l }) => l.from !== l.to && l.to === from && l.restart.jobs.includes(id) && startedBefore(id, at))
+      const old = (id, at) => agents.some((a) => a?.jobId === id && startedBefore(a, at))
+      const waits = (id) => (before.restart?.profile && before.restart.jobs.includes(id) && !before.done.has(id) && old(id, before.at))
+        || open.some(({ at, line: l }) => l.from !== l.to && l.to === from && l.restart.jobs.includes(id) && old(id, at))
       const late = jobs.map((j) => j.short).filter((id) => !profileChange && waits(id))
       // A profile change (to or from the pool) only reaches a job through a restart: such a job is never given up on.
       const how = { ...((profileChange || late.length > 0) && { profile: true }), ...(defer && { defer: true }) }

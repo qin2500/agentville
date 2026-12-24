@@ -1,6 +1,7 @@
 /**
  * The usage pause through the real server: createServer's own sampler, usage pause and limit resume over a fake Claude home
- * on the pool. pause-world.mjs wires those modules by hand; a mistake in serve.mjs shows only here. Every account is out.
+ * on the pool. pause-world.mjs wires those modules by hand; a mistake in serve.mjs shows only here. Every account is out;
+ * at the end three with room, for the ways off the pool by hand.
  * Each running job has a real inbox socket, so the checks see the messages that arrive. Only `Date` is fake: no wait is real
  * but the 2 s between two messages.
  */
@@ -14,8 +15,9 @@ import { createServer } from '../server/serve.mjs'
 import { CUT_NOTICE, POOL_DOWN_NOTICE, POOL_DOUBT_MS, PROBE_EVERY_MS, PROBE_GAP_MS, PROBE_HOLD_MS } from '../server/autoswitch.mjs'
 import { REPEAT_MS, TRIES_MAX } from '../server/limit-resume.mjs'
 import { PAUSE_TEXT, RESUME_TEXT } from '../server/usage-pause.mjs'
-import { makeAccountHome, TOKEN } from './fixtures/account-home.mjs'
-import { fakeAnthropic, TOKEN_MARK } from './fixtures/fake-anthropic.mjs'
+import { PERSONAL_ROUTING_ENV } from '../server/account.mjs'
+import { makeAccountHome, SETTINGS, TOKEN } from './fixtures/account-home.mjs'
+import { fakeAnthropic, TOKEN_MARK, UUID } from './fixtures/fake-anthropic.mjs'
 import { LIVE_PID, posixTest, shortTmp, sockPath } from './support/posix.mjs'
 const test = posixTest(baseTest, 'unix-domain-socket inboxes have no Windows equivalent here')
 
@@ -33,22 +35,23 @@ const PRIVATE = ['liveSince', 'replyAt', 'replyModel', 'refusals', 'refusedModel
  * A server on the pool since `w.since`, `ago` ms back. `jobs`: short -> when its process started, in ms after that change
  * (negative: before it). `restart`: the jobs the switch line names. `unanswered`: jobs told to continue three
  * times since their last answer (an hour ago for all). `timer`: the server ticks by itself, this often in real ms; without
- * it only `w.tick` does. The fourth job of the fake home isn't running.
+ * it only `w.tick` does. `people`: the saved accounts (fake-anthropic.mjs). The fourth job of the fake home isn't running.
  */
-async function world(t, { ago = 3 * H, jobs = { [J1]: MIN, [J2]: MIN, [J3]: MIN }, restart = [], unanswered = [], timer } = {}) {
+async function world(t, { ago = 3 * H, jobs = { [J1]: MIN, [J2]: MIN, [J3]: MIN }, restart = [], unanswered = [], timer, people = { A: { email: 'a@example.com', five: 100, week: 100 } } } = {}) {
   t.mock.method(console, 'warn', () => {})
   const root = shortTmp('vps-') // short: unix socket paths are limited to ~104 bytes
   const home = makeAccountHome(root), sockRoot = path.join(root, 's'), dataDir = path.join(root, 'data')
   fs.mkdirSync(sockRoot)
   fs.mkdirSync(dataDir)
-  const api = await fakeAnthropic({ A: { email: 'a@example.com', five: 100, week: 100 } })
+  const api = await fakeAnthropic(people)
   Object.assign(process.env, home.env, api.env, { AGENTVILLE_FLEET_SOCKET_ROOT: sockRoot, AGENTVILLE_ACCOUNT_POLL_MS: '20' })
-  for (const k of ['FAKE_AUTH', 'FAKE_RESPAWN_FAIL', 'FAKE_RESPAWN_MS', 'FAKE_CLOBBER', 'FAKE_NO_LIVE', 'FAKE_REPLY', 'FAKE_RESPAWN_TERMINAL', 'AGENTVILLE_SAMPLE_MS', 'AGENTVILLE_FLEET_DRY_RUN']) delete process.env[k]
+  for (const k of ['FAKE_AUTH', 'FAKE_RESPAWN_FAIL', 'FAKE_RESPAWN_MS', 'FAKE_CLOBBER', 'FAKE_NO_LIVE', 'FAKE_REPLY', 'FAKE_RESPAWN_TERMINAL', 'FAKE_RESPAWN_AT', 'AGENTVILLE_SAMPLE_MS', 'AGENTVILLE_FLEET_DRY_RUN']) delete process.env[k]
   if (timer) process.env.AGENTVILLE_SAMPLE_MS = String(timer)
 
-  const w = { now: Date.now(), dataDir }
+  const w = { now: Date.now(), dataDir, home, api }
+  process.env.FAKE_RESPAWN_AT = String(w.now)
   t.mock.timers.enable({ apis: ['Date'], now: w.now }) // before createServer: its modules keep the Date.now they find
-  w.pass = (ms) => { w.now += ms; t.mock.timers.setTime(w.now) }
+  w.pass = (ms) => { w.now += ms; t.mock.timers.setTime(w.now); process.env.FAKE_RESPAWN_AT = String(w.now) }
   w.since = w.now - ago
   const iso = (at) => new Date(at).toISOString()
   const append = (short, r) => fs.appendFileSync(path.join(home.home, 'projects', '-w', `${sid(short)}.jsonl`), JSON.stringify(r) + '\n')
@@ -95,7 +98,7 @@ async function world(t, { ago = 3 * H, jobs = { [J1]: MIN, [J2]: MIN, [J3]: MIN 
   const lines = (name) => { try { return fs.readFileSync(path.join(dataDir, name), 'utf8').trim().split('\n').map((l) => JSON.parse(l)) } catch { return [] } }
   w.log = () => lines('account-log.jsonl')
   w.probes = () => lines('fleet-log.jsonl').filter((e) => e.probe).map((e) => e.results.map((r) => r.id))
-  w.respawned = () => fs.readFileSync(home.log, 'utf8').trim().split('\n').map((l) => JSON.parse(l)).filter((a) => a[0] === 'respawn').map((a) => a[1])
+  w.respawned = () => fs.readFileSync(home.log, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((a) => a[0] === 'respawn').map((a) => a[1])
 
   for (const short of Object.keys(jobs)) w.reply(short, w.now - H)
   const asked = [30, 25, 20].map((min) => w.now - min * MIN)
@@ -111,7 +114,7 @@ async function world(t, { ago = 3 * H, jobs = { [J1]: MIN, [J2]: MIN, [J3]: MIN 
     fs.rmSync(root, { recursive: true, force: true })
   })
   const base = `http://127.0.0.1:${server.address().port}`
-  const req = async (method, p, body) => {
+  const req = w.req = async (method, p, body) => {
     const r = await fetch(`${base}${p}`, { method, headers: { origin: base, 'content-type': 'application/json' }, body: body && JSON.stringify(body) })
     const text = await r.text()
     assert.equal(r.status, 200, `${p}: ${text}`)
@@ -121,8 +124,11 @@ async function world(t, { ago = 3 * H, jobs = { [J1]: MIN, [J2]: MIN, [J3]: MIN 
   w.autoSwitch = (enabled) => req('POST', '/api/autoswitch', { enabled })
   w.agents = async () => (await req('GET', '/api/agents')).agents
   w.notices = async () => (await w.agents()).filter((a) => a.notice).map((a) => [a.jobId, a.notice.title, a.notice.count])
-  fs.writeFileSync(path.join(home.home, '.credentials.json'), api.cred('A'))
-  await req('POST', '/api/accounts/capture', {})
+  w.signIn = (text) => fs.writeFileSync(path.join(home.home, '.credentials.json'), text)
+  for (const who of Object.keys(people)) {
+    w.signIn(api.cred(who))
+    await req('POST', '/api/accounts/capture', {})
+  }
   fs.writeFileSync(home.log, '')
 
   /** What the server's own timer does once a minute, on a new scan: each of the three modules. -> the sampler's decision. */
@@ -453,3 +459,110 @@ test('a job from before the change to the pool whose restart is still to come is
   assert.deepEqual(w.got, { [J1]: [RESUME_TEXT], [J2]: [RESUME_TEXT] }, 'now it is')
   assert.deepEqual(w.respawned(), [J1, J1])
 })
+
+// ---- a switch off the pool that was cut short and can't be settled: the ways out for its jobs (the notice of onOpenSwitch) ----
+
+const ACCOUNTS = () => Object.fromEntries(['A', 'B', 'C'].map((k) => [k, { email: `${k.toLowerCase()}@example.com`, five: 20, week: 10 }]))
+/**
+ * Agentville was stopped 5 min ago in the middle of a switch from the pool to account B: all files are changed, but no line
+ * says so, and nobody is restarted. Anthropic refuses the login stored since, so whose it is can't be told. Two jobs have
+ * stopped on the pool, a third is in a long turn. `written`: the switch did get its line, only its restarts are missing.
+ */
+async function cutWorld(t, { auto = false, written = false, unknown = [] } = {}) {
+  const people = ACCOUNTS(), at = (w) => w.now - 5 * MIN
+  const w = await world(t, { people })
+  w.people = people
+  await w.autoSwitch(auto)
+  const line = { action: 'switch', from: 'pool', to: 'personal', account: UUID.B, auto: true, restart: { jobs: [J1, J2, J3], profile: true } }
+  const set = path.join(w.dataDir, 'account-backups', 'x'), cutAt = at(w)
+  fs.mkdirSync(set, { recursive: true })
+  fs.copyFileSync(w.home.files.settings, path.join(set, 'settings.json'))
+  fs.writeFileSync(path.join(set, 'meta.json'), JSON.stringify({ at: cutAt, reason: 'x', files: ['settings.json'], changed: ['settings.json', 'pool-profile.json'], touchedAt: cutAt, credentialAccount: null }))
+  fs.writeFileSync(path.join(w.dataDir, 'pool-profile.json'), JSON.stringify({ savedAt: cutAt, envOrder: [], env: SETTINGS.env, jobs: {} }))
+  fs.writeFileSync(w.home.files.settings, JSON.stringify({ ...SETTINGS, env: { KEEP_ME: 'yes', ...PERSONAL_ROUTING_ENV } }))
+  fs.appendFileSync(path.join(w.dataDir, 'account-log.jsonl'), JSON.stringify(written ? { at: cutAt, ...line, restored: false } : { at: cutAt, action: 'switching', pid: process.pid, startedAt: 1, backup: 'x', line, late: [], terminal: [] }) + '\n')
+  if (!written) w.signIn(JSON.stringify({ claudeAiOauth: { ...JSON.parse(w.api.cred('B')).claudeAiOauth, accessToken: `${TOKEN_MARK}gone`, refreshToken: `${TOKEN_MARK}gone` } }))
+  for (const short of unknown) w.started[short] = undefined
+  for (const short of [J1, J2]) w.fails(short, OUT, cutAt + MIN)
+  w.atWork(J3)
+  w.switches = () => w.log().filter((e) => e.action === 'switch' && e.at > cutAt - 1 && !(written && e.at === cutAt))
+  w.byHand = async (who) => {
+    const { confirm } = await w.req('GET', '/api/account'), out = await w.req('POST', '/api/account/switch', { to: UUID[who], confirm })
+    assert.deepEqual([out.restored, out.verified], [false, true])
+    assert.deepEqual(shown(out), [], 'nothing private in the answer')
+  }
+  return w
+}
+/** The third job's turn ends on the pool as well; then each job is restarted once and told to continue once, and all work on. */
+async function allMoved(w) {
+  await until(() => w.respawned().length === 2, 'the two stopped jobs are restarted')
+  w.fails(J3, OUT)
+  await until(() => w.respawned().length === 3, 'the third one is, once its turn has ended')
+  for (let i = 0; i < 3; i++) { w.pass(MIN); await w.tick() }
+  assert.deepEqual(w.got, { [J1]: [RESUME_TEXT], [J2]: [RESUME_TEXT], [J3]: [RESUME_TEXT] })
+  for (const short of [J1, J2, J3]) w.reply(short)
+  for (let i = 0; i < 20; i++) { w.pass(MIN); await w.tick(); for (const short of [J1, J2, J3]) w.reply(short) }
+  assert.deepEqual([w.respawned().sort(), Object.values(w.got).map((x) => x.length)], [[J1, J2, J3], [1, 1, 1]], 'and nobody again')
+}
+const signInB = (w) => w.signIn(w.api.cred('B'))
+const WAYS = [
+  ['a switch by hand to another account', (w) => w.byHand('A'), 'A'],
+  ['a switch by hand to the account it was for', (w) => w.byHand('B'), 'B'],
+  ['a sign-in to that account in a terminal', signInB, 'B', { cutShort: true }],
+  ['a sign-in from the menu, and a switch to that account', async (w) => { await w.req('POST', '/api/accounts/add/start', {}); signInB(w); await w.req('POST', '/api/accounts/add/finish', {}); await w.byHand('B') }, 'B'],
+]
+for (const auto of [true, false]) {
+  for (const [what, act, to, { cutShort } = {}] of WAYS) {
+    test(`an open switch, auto-switch ${auto ? 'on' : 'off'}: ${what} restarts every job once, and each is told once`, async (t) => {
+      const w = await cutWorld(t, { auto })
+      for (let i = 0; i < 3; i++) { w.pass(MIN); await w.tick() }
+      assert.deepEqual([w.respawned(), w.switches()], [[], []], 'open until then')
+      await act(w)
+      w.pass(MIN)
+      await w.tick()
+      await allMoved(w)
+      // The switch is settled, and no refusal from the pool counts against the account: nothing moves on.
+      assert.deepEqual(w.switches().map((e) => [e.account, e.auto, Boolean(e.cutShort)]), [[UUID[to], Boolean(cutShort), Boolean(cutShort)]])
+      w.people[to].five = 100
+      w.pass(MIN)
+      await w.tick()
+      assert.equal(w.switches().filter((e) => e.auto && !e.cutShort).length, auto ? 1 : 0, 'auto-switch moves again if it is on')
+    })
+  }
+}
+
+test('an open switch: a sign-in to another account puts the pool back, and a switch by hand from there moves every job', async (t) => {
+  const w = await cutWorld(t)
+  w.signIn(w.api.cred('A'))
+  w.pass(MIN)
+  await w.tick()
+  assert.deepEqual(w.switches().map((e) => [e.account, e.restored]), [[UUID.B, true]])
+  assert.deepEqual([(await w.req('GET', '/api/account')).profile, w.respawned()], ['pool', []], 'auto-switch is off: nobody is moved')
+  await w.byHand('A')
+  await allMoved(w)
+})
+
+test('a switch by hand takes over the restarts still to come, but not one for a job started since', async (t) => {
+  const w = await cutWorld(t, { written: true })
+  w.started[J2] = w.now - MIN
+  w.fails(J2, OUT)
+  await w.byHand('A')
+  assert.deepEqual(w.switches().map((e) => [e.account, e.restart]), [[UUID.A, { jobs: [J1, J3], profile: true }]], 'on the line, so a restart of Agentville does not lose them')
+  w.fails(J3, OUT)
+  await until(() => w.respawned().length === 2, 'both are restarted')
+  assert.deepEqual(w.respawned().sort(), [J1, J3])
+})
+
+for (const [what, options, act] of [['an open switch and a switch by hand', {}, (w) => w.byHand('A')], ['the restarts still to come', { written: true }, () => {}]]) {
+  test(`${what}: a job whose start time is missing is left alone, and the log says so once`, async (t) => {
+    const w = await cutWorld(t, { ...options, unknown: [J2] })
+    await act(w)
+    for (let i = 0; i < 3; i++) { w.pass(MIN); await w.tick() }
+    w.fails(J3, OUT)
+    await until(() => w.respawned().length === 2, 'the others are restarted')
+    for (let i = 0; i < 3; i++) { w.pass(MIN); await w.tick() }
+    assert.deepEqual(w.respawned().sort(), [J1, J3])
+    const said = console.warn.mock.calls.map((c) => String(c.arguments[0])).filter((x) => x.includes('when its process started is unknown'))
+    assert.deepEqual(said.map((x) => /\baaaa\d+\b/.exec(x)[0]), [J2])
+  })
+}

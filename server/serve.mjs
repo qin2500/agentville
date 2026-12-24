@@ -1557,7 +1557,7 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
       if (['/api/account/switch', '/api/account/undo'].includes(url.pathname) && req.method === 'POST') {
         if (!/^application\/json\b/.test(req.headers['content-type'] || '')) return send(res, 415, { error: 'Expected application/json' })
         const body = await readBody(req)
-        const out = url.pathname.endsWith('/undo') ? await account.undo() : await account.switchTo(body, (await snapshot()).agents)
+        const out = url.pathname.endsWith('/undo') ? await account.undo() : await account.switchTo(body, await agentsOf('claude'))
         cached = null
         return send(res, 200, out)
       }
