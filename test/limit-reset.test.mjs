@@ -36,6 +36,8 @@ test('outcomeOf reads the screens without spaces', () => {
   assert.equal(outcomeOf("Couldn't confirm the reset went through"), 'unconfirmed')
   assert.equal(outcomeOf("Couldn'tresetyoursessionlimitrightnow·tryagaininamoment"), 'unavailable')
   assert.equal(outcomeOf('Which reset do you want to use?'), '')
+  assert.equal(outcomeOf("This reset isn\u2019t available any more \u00b7 your earlier try may have gone through \u00b7 checking your limits now"), 'unconfirmed', 'not "isn\'t available"')
+  assert.equal(outcomeOf("Couldn't reset your limits with this login"), 'unavailable')
   assert.equal(squash('A \u2019b\nc'), "a'bc")
 })
 
@@ -99,10 +101,11 @@ test('an error after "Yes": unconfirmed too; before it, failed', async () => {
   assert.equal((await useLimitReset({ ...o, spawnPty: boom })).outcome, 'failed')
 })
 
-test('a login that Claude Code removes after "Yes": expired, as before it', { skip }, async () => {
+test('a login file that is gone after "Yes" says nothing (on macOS a renewed one moves to the Keychain): unconfirmed', { skip }, async () => {
   const { r } = await run('yes-expired', { timeoutMs: 1500 })
-  assert.equal(r.outcome, 'failed')
-  assert.match(r.message, /expired/)
+  assert.equal(r.outcome, 'unconfirmed')
+  assert.match(r.message, /may have been used/)
+  assert.equal(r.oauth, null)
 })
 
 test('a renewed login is handed back', { skip }, async () => {
