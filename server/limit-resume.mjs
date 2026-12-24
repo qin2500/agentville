@@ -13,7 +13,7 @@
  * - it is a live, top-level Claude Code agent (usage-pause's own filter: never a sub-agent, a hidden agent,
  *   Agentville's own session, another provider, or a resting one) whose scheduler record says the harness limit
  *   (`limitStopAt`), newer than the last "continue" it got from any path (`told`, see `noteSent`) and under
- *   MAX_AGE_MS old;
+ *   MAX_AGE_MS old (NET_MAX_AGE_MS when the network cut it off);
  * - usage is back: not holding (usage-pause paused or resuming, or fleet sending off), auto-switch not blocked,
  *   `canRequest()` true, a usage reading taken AFTER the stop, and Claude's credential cache past the last
  *   account change (SETTLE_MS); and not before the reset its own refusal named, unless that refusal is history
@@ -48,6 +48,8 @@ import { problem, shouldPause, RESUME_TEXT } from './usage-pause.mjs'
 
 /** Stops older than this are history: never resumed from here (e.g. right after a fresh install). */
 export const MAX_AGE_MS = 12 * 3600e3
+/** Longer for one the network cut off: an outage of a night and a morning, with one question in two hours on the pool, ends after that. An agent quiet for 24 h rests (classify.mjs REST_MS). */
+export const NET_MAX_AGE_MS = 24 * 3600e3
 /** An agent that got a "continue" (from any path) is not told again for this long. */
 export const REPEAT_MS = 30 * 60e3
 /** After an account change, wait out Claude's credential cache before any "continue" (autoswitch.mjs). */
@@ -70,13 +72,13 @@ export const STAGGER_MS = 2000
  * (`poolDownAt`), or whose last request the network cut off (`netStopAt`): they too stay stopped until someone tells them.
  * `told`: id -> when it last got a "continue".
  */
-export function stoppedAgents(agents, { told = {}, now = Date.now(), selfId = null, maxAgeMs = MAX_AGE_MS } = {}) {
+export function stoppedAgents(agents, { told = {}, now = Date.now(), selfId = null } = {}) {
   const seen = new Set()
   const out = []
   for (const a of agents || []) {
     const stopAt = Number(a?.poolDownAt) || Number(a?.limitStopAt) || Number(a?.tempStop?.at) || Number(a?.netStopAt) || 0
     if (!(stopAt > 0) || seen.has(a.id) || problem(a, selfId)) continue
-    if (now - stopAt > maxAgeMs || stopAt <= (told[a.id] || 0)) continue
+    if (now - stopAt > (stopAt === a.netStopAt ? NET_MAX_AGE_MS : MAX_AGE_MS) || stopAt <= (told[a.id] || 0)) continue
     seen.add(a.id)
     out.push({ id: a.id, name: typeof a.name === 'string' ? a.name : '', stopAt })
   }
@@ -270,7 +272,7 @@ export function createLimitResume({ dataDir, agents, canRequest, readingAt = () 
     }
     // Forget agents whose stops are long past.
     let pruned = false
-    for (const [id, at] of Object.entries(state.told)) if (t - at > 2 * MAX_AGE_MS) { delete state.told[id]; delete state.asked[id]; delete state.limited[id]; delete state.net[id]; pruned = true }
+    for (const [id, at] of Object.entries(state.told)) if (t - at > MAX_AGE_MS + NET_MAX_AGE_MS) { delete state.told[id]; delete state.asked[id]; delete state.limited[id]; delete state.net[id]; pruned = true }
     if (pruned) await save()
     if (results.length) safeLog({ at: t, action: 'limit-resume', source: 'limit-resume', results })
     return results

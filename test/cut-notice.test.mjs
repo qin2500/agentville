@@ -5,7 +5,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { createSampler, CUT_NOTICE, STUCK_NOTICE_EVERY_MS } from '../server/autoswitch.mjs'
-import { MAX_AGE_MS, stoppedAgents } from '../server/limit-resume.mjs'
+import { NET_MAX_AGE_MS, stoppedAgents } from '../server/limit-resume.mjs'
 
 const MIN = 60e3, H = 60 * MIN, NOW = Date.UTC(2026, 0, 5, 22)
 const win = (used, inMs) => ({ used, resetsAt: NOW + inMs })
@@ -70,8 +70,8 @@ test('no notice with auto-switch off, for a job already told to go on, for one a
   await stopped.until(3 * H)
   assert.deepEqual([off, told, stopped].map((w) => w.at()), [[], [], []])
   const old = rig(t)
-  await old.until(MAX_AGE_MS + 3 * H)
-  assert.equal(old.at().at(-1), MAX_AGE_MS / MIN, 'nobody would go on by itself after that')
+  await old.until(NET_MAX_AGE_MS + 3 * H)
+  assert.equal(old.at().at(-1), NET_MAX_AGE_MS / MIN, 'nobody would go on by itself after that')
 })
 
 test('one that reached nobody is tried again on the next tick', async (t) => {

@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { createLimitResume, stoppedAgents, FAR_FRESH_MS, NET_FRESH_MS, REPEAT_MS, STAGGER_MS, TRIES_MAX, MAX_AGE_MS, SETTLE_MS } from '../server/limit-resume.mjs'
+import { createLimitResume, stoppedAgents, FAR_FRESH_MS, NET_FRESH_MS, REPEAT_MS, STAGGER_MS, TRIES_MAX, MAX_AGE_MS, NET_MAX_AGE_MS, SETTLE_MS } from '../server/limit-resume.mjs'
 import { PROBE_HOLD_MS } from '../server/autoswitch.mjs'
 import { RESUME_TEXT } from '../server/usage-pause.mjs'
 
@@ -13,7 +13,7 @@ const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'agv-limit-resume-'))
 const job = (id, extra = {}) => ({ id, name: `n-${id}`, harness: 'claude-code', provider: 'claude', kind: 'job', live: true, bucket: 'stalled', limitStopAt: 0, ...extra })
 
 function rig({ dataDir = tmp(), agents = [] } = {}) {
-  const w = { dataDir, t: 10_000_000, agents, room: false, readAt: 0, changedAt: 0, blocked: null, holding: false, owners: {}, sent: [], deliverOk: true, logs: [] }
+  const w = { dataDir, t: 1_000_000_000, agents, room: false, readAt: 0, changedAt: 0, blocked: null, holding: false, owners: {}, sent: [], deliverOk: true, logs: [] }
   w.make = (extra = {}) => createLimitResume({
     dataDir,
     agents: async () => w.agents.map((a) => ({ ...a })),
@@ -36,7 +36,7 @@ function rig({ dataDir = tmp(), agents = [] } = {}) {
 }
 
 test('stoppedAgents: only live top-level Claude agents stopped on the limit, newer than their last continue', () => {
-  const now = 10_000_000
+  const now = 1_000_000_000
   const list = [
     job('claude-code:a', { limitStopAt: now - MIN }),
     job('claude-code:sub', { limitStopAt: now - MIN, kind: 'subagent' }),
@@ -47,6 +47,10 @@ test('stoppedAgents: only live top-level Claude agents stopped on the limit, new
     job('claude-code:dead', { limitStopAt: now - MIN, live: false }),
     job('claude-code:rest', { limitStopAt: now - MIN, bucket: 'resting' }),
     job('claude-code:old', { limitStopAt: now - MAX_AGE_MS - 1 }),
+    job('claude-code:old-pool', { poolDownAt: now - MAX_AGE_MS - 1 }),
+    job('claude-code:old-busy', { tempStop: { at: now - MAX_AGE_MS - 1 } }),
+    job('claude-code:old-both', { limitStopAt: now - MAX_AGE_MS - 1, netStopAt: now - MAX_AGE_MS - 2 }),
+    job('claude-code:old-net', { netStopAt: now - NET_MAX_AGE_MS - 1 }),
     job('claude-code:told', { limitStopAt: now - 2 * MIN }),
     job('claude-code:fine'),
   ]
@@ -164,7 +168,7 @@ test('noting: a "continue" counts from before its send, so a stop during a slow 
 
 /** Agents that the network cut off a minute ago, with room on the account since; `w.up`: the API host answers, `w.checks`: how often it was asked. */
 function cutOff(n, extra = {}) {
-  const w = rig({ agents: Array.from({ length: n }, (_, i) => job(`claude-code:${i}`, { netStopAt: 10_000_000 - MIN, replyAt: 10_000_000 - 2 * MIN })) })
+  const w = rig({ agents: Array.from({ length: n }, (_, i) => job(`claude-code:${i}`, { netStopAt: 1_000_000_000 - MIN, replyAt: 1_000_000_000 - 2 * MIN })) })
   Object.assign(w, { up: false, checks: 0, limited: [] })
   const lr = w.make({ online: async () => { w.checks++; if (w.up === null) throw new Error('boom'); return w.up }, onLimit: (id) => { w.limited.push(id) }, ...extra })
   w.back()
@@ -303,6 +307,40 @@ test('asked is the job stopped longest that may be told: not one a person stoppe
     (w) => { w.owners['claude-code:0'] = 'handoff' },
     (w) => { fs.writeFileSync(path.join(w.dataDir, 'limit-resume.json'), JSON.stringify({ asked: { 'claude-code:0': Array(TRIES_MAX).fill(w.t + 60 * MIN) } })); const lr = w.make({ online: async () => false, pool: async () => true }); w.tick = async () => { w.t += MIN; w.readAt = w.t; const n = w.sent.length; await lr.tick(); return w.sent.slice(n).map((m) => m.id.slice(12)) } },
   ]) assert.deepEqual(await pick(change), ['1'], String(change))
+})
+
+for (const hours of [11, 13]) {
+  test(`20 jobs on the pool, which can be reached again after ${hours} hours: the next answer brings all of them back, each told once; nobody whom a person closed or told something`, async () => {
+    const w = onPool(24), back = hours * 60
+    const before = await w.until(back)
+    assert.deepEqual(before.map(([, id]) => id), Array.from({ length: Math.floor(back / (HOLD + 1)) }, (_, i) => String(i)), 'one in two hours')
+    Object.assign(w.agents[20], { bucket: 'resting' })
+    Object.assign(w.agents[21], { live: false })
+    Object.assign(w.agents[22], { netStopAt: 0 }) // told something: it works, or has had its answer
+    Object.assign(w.agents[23], { netStopAt: 0, bucket: 'resting' })
+    const after = await w.until(back + HOLD + 10, { answers: () => true })
+    assert.deepEqual(after.map(([, id]) => Number(id)).sort((a, b) => a - b), Array.from({ length: 20 }, (_, i) => i))
+    assert.deepEqual(await w.until(NET_MAX_AGE_MS / MIN * 2), [], 'and never again')
+  })
+}
+
+test('on an account that can be reached again after 13 hours each job is told once; after 24 hours nobody is, and one that did not react never again', async () => {
+  const w = cutOff(3)
+  w.agents[2].netStopAt -= 12 * 60 * MIN // cut off 12 hours before the others
+  while (w.t < 1_000_000_000 + 13 * 60 * MIN) assert.deepEqual(await w.tick(), [])
+  w.up = true
+  assert.deepEqual([await w.tick(), await w.tick()], [[], ['0', '1']])
+  for (let i = 0; i < 40; i++) assert.deepEqual(await w.tick(60 * MIN), [], `${i} hours later`)
+})
+
+test('a job that never reacts is told once: a "continue" is remembered as long as its stop counts', async () => {
+  const w = cutOff(2), other = w.agents[1]
+  w.up = true
+  assert.deepEqual([await w.tick(), await w.tick()], [[], ['0', '1']])
+  for (const hours of [13, 5, 5, 5]) {
+    Object.assign(other, { replyAt: w.t + 10, netStopAt: w.t + 20 })
+    assert.deepEqual([await w.tick(hours * 60 * MIN), await w.tick(), await w.tick()], [[], ['1'], []], 'the other one, cut off again')
+  }
 })
 
 test('asking one holds nobody back who stopped for another reason', async () => {
