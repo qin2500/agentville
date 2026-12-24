@@ -1364,9 +1364,11 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     if (!news && Boolean(state.poolDown) === stopped && state.poolDownNoticeAt === told && JSON.stringify(state.poolDownFor) === JSON.stringify(next)) return
     state.poolDown = stopped || undefined
     state.poolDownFor = next
-    state.poolDownNoticeAt = news ? at : told
+    state.poolDownNoticeAt = told
     await save()
-    if (news && notice) await raiseNotice(POOL_DOWN_NOTICE, [], await agents())
+    if (!news || !notice || !(await raiseNotice(POOL_DOWN_NOTICE, [], await agents())).length) return
+    state.poolDownNoticeAt = at // only one that reached somebody counts
+    await save()
   }
 
   /**

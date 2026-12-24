@@ -276,7 +276,7 @@ const refused = (id, at, reset = null, extra = {}) => { const model = extra.repl
 /** The sampler on the pool with these agents; `probed`: whom it asked, `notices`: what it said. */
 function onThePool(agents, extra = {}) {
   const probed = [], notices = []
-  const r = rig({ active: 'pool', profile: 'pool', list: LIST, usage: ALL_OUT, agents, ...extra, sampler: { probe: async (id) => { probed.push(id.slice(12)); return extra.reach?.(id) ?? true }, notice: async (ids, n) => { notices.push({ ids, at: r.env.at, ...n }); return ids } } })
+  const r = rig({ active: 'pool', profile: 'pool', list: LIST, usage: ALL_OUT, agents, ...extra, sampler: { probe: async (id) => { probed.push(id.slice(12)); return extra.reach?.(id) ?? true }, notice: async (ids, n) => { notices.push({ ids, at: r.env.at, ...n }); return extra.heard?.(ids) ?? ids } } })
   /** One tick `ms` later. -> [the pool is out, the fleet has nowhere to go] */
   r.tick = async (ms = 0) => { r.env.at += ms; await r.sampler.tick(); return [r.sampler.reading().out, Boolean((await r.sampler.info()).blocked)] }
   return { ...r, probed, notices }
@@ -536,6 +536,17 @@ test('the whole pool cannot sign in: nobody works, so the user has heard of it s
       for (let i = 0; i < 30; i++) await r.tick(MIN)
     }), told(...at), `left ${fixed ? 'after' : 'during'} the outage, back ${back} h after it began, refused before the first look`)
   }
+})
+
+test('the whole pool cannot sign in and the notice reaches nobody at first: it is raised until it does, then not again', async () => {
+  const r = onThePool([job('j1', { bucket: 'stalled', replyAt: NOW - H, poolDownAt: NOW - 1 })], { heard: (ids) => {
+    if (r.env.at === NOW + MIN) throw new Error('boom')
+    return r.env.at < NOW + 3 * MIN ? [] : ids
+  } })
+  try {
+    for (let i = 0; i < 90; i++) await r.tick(i && MIN)
+    assert.deepEqual(r.notices.map((n) => [n.title, (n.at - NOW) / MIN]), [0, 1, 2, 3].map((at) => ['Pool needs its administrator', at]))
+  } finally { r.done() }
 })
 
 test('a switch line from before the restarts were logged on their own cannot tell which jobs are on the pool: their stops count', async () => {
