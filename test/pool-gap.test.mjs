@@ -352,7 +352,7 @@ test('the pool stays out without its stopped jobs, until nobody there uses that 
 })
 
 test('the probe on the pool: one job, at the reset it named; PROBE_EVERY_MS after one that was refused again, and without a reset', async () => {
-  const r = onThePool([refused('j1', NOW - MIN, NOW + 30 * MIN), refused('j2', NOW - 2 * MIN, NOW + 29 * MIN), job('s1', { bucket: 'active', replyModel: 'sonnet', replyAt: NOW - 2 * H })])
+  const r = onThePool([refused('j1', NOW - 2 * MIN, NOW + 29 * MIN), refused('j2', NOW - MIN, NOW + 30 * MIN), job('s1', { bucket: 'active', replyModel: 'sonnet', replyAt: NOW - 2 * H })])
   try {
     await r.tick(29 * MIN)
     assert.deepEqual(r.probed, [], 'the last refusal is the one that counts')
@@ -412,6 +412,14 @@ test('the probe on the pool: held back while the network is away, once it has cu
       assert.equal(net.checks, checks + 1, 'asked only when a probe is due')
     } finally { r.done() }
   }
+})
+
+test('the probe asks each stopped job in turn, the one stopped longest first: one the network cut off as well as one refused, before one told to wait', async () => {
+  const r = onThePool([job('waits', { bucket: 'stalled', replyAt: NOW - 3 * H }), refused('j1', NOW - H), ...[50, 90].map((min, i) => job(`j${i + 2}`, { bucket: 'stalled', replyAt: NOW - 2 * H, netStopAt: NOW - min * MIN }))], { net: { up: true, checks: 0 } })
+  try {
+    for (let i = 0; i < 4 * PROBE_EVERY_MS / MIN; i++) await r.tick(MIN)
+    assert.deepEqual(r.probed.slice(0, 4), ['j3', 'j1', 'j2', 'j3'])
+  } finally { r.done() }
 })
 
 test('the API host stays away: a due probe is held back for 2 hours at most, also over a restart of the server, as the pool may work without it', async () => {

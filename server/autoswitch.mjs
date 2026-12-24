@@ -1447,11 +1447,12 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
   }
 
   /**
-   * Nobody works, so nothing would show that the login works again: once `due`, ask ONE agent to go on, the one asked longest
-   * ago, a stopped one before one told to wait, and only one whose answer is `about` what is out. Its reply (or refusal)
-   * decides the next ticks. Not while the network is away: it cut one off here since the last reply, and the API host can't be
-   * reached. That host alone may be blocked while the pool works: by itself it holds nothing back, and both together do so for
-   * PROBE_HOLD_MS at most, from when the question was due (known from `state`, so also after a restart).
+   * Nobody works, so nothing would show that the login works again: once `due`, ask ONE agent to go on, a stopped one before
+   * one told to wait, the one asked longest ago, then the one stopped longest (one that limit-resume.mjs just asked stopped
+   * last), and only one whose answer is `about` what is out. Its reply (or refusal) decides the next ticks. Not while the
+   * network is away: it cut one off here since the last reply, and the API host can't be reached. That host alone may be blocked
+   * while the pool works: by itself it holds nothing back, and both together do so for PROBE_HOLD_MS at most, from when the
+   * question was due (known from `state`, so also after a restart).
    */
   async function askOne({ up, login, due, about = () => true, at }) {
     if (!probe || !state.enabled || account.isBusy()) return
@@ -1460,8 +1461,8 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     if (at < from) return
     const cut = up.some((a) => a.netStopAt > Math.max(onLoginFrom(a, login), lastReplyOn(up, login)))
     if (cut && at - from < PROBE_HOLD_MS && typeof account.accounts.reachable === 'function' && !(await account.accounts.reachable().catch(() => false))) return
-    const rank = (a) => (stoppedOnUse(a) ? 0 : a.bucket === 'building' ? 2 : 1)
-    const list = up.filter((a) => !problem(a) && onLoginFrom(a, login) < Infinity && about(a)).sort((a, b) => rank(a) - rank(b) || (was.asked[a.id] || 0) - (was.asked[b.id] || 0))
+    const rank = (a) => (stoppedOnUse(a) || a.netStopAt > 0 ? 0 : a.bucket === 'building' ? 2 : 1), stop = (a) => Math.max(refusedAt(a), a.netStopAt || 0)
+    const list = up.filter((a) => !problem(a) && onLoginFrom(a, login) < Infinity && about(a)).sort((a, b) => rank(a) - rank(b) || (was.asked[a.id] || 0) - (was.asked[b.id] || 0) || stop(a) - stop(b))
     for (const a of list) {
       state.probe = { ...was, at, asked: { ...was.asked, [a.id]: at } }
       await save() // before it goes out: a restart in between never asks twice
