@@ -838,7 +838,7 @@ test('every account is out by the refusals, and no reading says so yet: the noti
     const r = rig({ active: 'A', agents, pool: false, reading, list: [...PERSONAL, { id: 'C', label: 'c', orgKind: 'personal' }].filter((a) => a.id === 'A' || others.length), usage: new Map([['A', reading ?? { error: 'failed' }], ...others.map((id) => [id, late])]) })
     for (let i = 0; i < 3; i++) await r.tick()
     said[name] = r.notices.map((n) => n.message)
-    want[name] = [`${STUCK_NOTICE.message} The next limit is reset on ${shownTime(named)}: agents that wait for it go on by themselves then.`]
+    want[name] = [`${STUCK_NOTICE.message} The next limit is reset on ${shownTime(named)}: agents that wait for it go on by themselves then, if they still run.`]
   }
   assert.deepEqual(said, want)
 })
@@ -944,6 +944,17 @@ for (const hours of [11, 23, 30, 60]) {
 }
 
 // ---- none of the jobs that wait for the end of a pause has a process any more: nobody can be asked ----
+test('"Agents stopped" also reaches jobs that wait for the end of a pause without a process, and tells them no lie', async () => {
+  const jobs = ['j1', 'j2'].map((id) => refused(id, NOW - MIN, null, { limitText: "You've hit your weekly limit" })), r = rig({ active: 'A', pool: false, reading: OUT, agents: jobs, hooks: { lost: (a) => !a.live } })
+  for (let i = 0; i < 3; i++) await r.tick()
+  assert.deepEqual([r.notices.length, /go on by themselves then, if they still run\.$/.test(r.notices[0].message)], [1, true])
+  r.env.agents = jobs.map((a) => ({ ...a, live: false }))
+  while (r.env.at < NOW + 14 * H) await r.tick(10 * MIN)
+  assert.deepEqual([r.notices.length, r.notices[1].ids], [2, ['claude-code:j1', 'claude-code:j2']])
+  assert.match(r.notices[1].message, /none of the agents that wait is running any more/i)
+  assert.doesNotMatch(r.notices[1].message, /by themselves/)
+})
+
 test('nobody is left to ask: the user hears of it 5 min after the question was due, and every 12 hours; not while one runs', async () => {
   const dead = (id, x = {}) => job(id, { live: false, bucket: 'stalled', ...x }), EXPIRED = { error: 'Token expired' }, BACK = { fiveHour: win(100, NOW + 30 * MIN), weekly: win(20, NOW + 3 * DAY) }
   for (const [name, active, first, agents] of [
@@ -971,4 +982,23 @@ test('nobody is left to ask: the user hears of it 5 min after the question was d
     assert.deepEqual([told.length, told.at(-1)[0] >= 12 * 60 + first], [n + 1, true], `${name}: every 12 hours, also after a restart`)
     assert.deepEqual(r.whom(), [], name)
   }
+})
+
+test('"Agents stopped" isn\'t raised on a hidden agent, where nobody sees it: on the next ones, and with all hidden not at all until one is shown', async () => {
+  const w = createWorld({ accounts: { A: acct({ five: 10, week: 100, weekIn: 40 * H }) }, agents: ['b1', 'b2', 'j1'] })
+  const on = () => w.notices.map((n) => [(n.at - START) / H, n.ids.map((id) => id.split(':')[1])])
+  try {
+    for (const a of w.agents.slice(0, 2)) Object.assign(a, { role: 'boss', hidden: true })
+    await w.run(30 * MIN)
+    assert.deepEqual(on().map((x) => x[1]), [['j1']])
+    w.agents[0].hidden = false
+    await w.run(12 * H)
+    assert.deepEqual(on().map((x) => x[1]), [['j1'], ['b1']], 'the second one on the boss that is shown')
+    for (const a of w.agents) a.hidden = true
+    await w.run(14 * H)
+    assert.equal(on().length, 2, 'due after 12 hours, but nobody would see it')
+    w.agents[2].hidden = false
+    await w.run(5 * MIN)
+    assert.deepEqual(on().map((x) => x[1]), [['j1'], ['b1'], ['j1']], 'it didn\'t count as told')
+  } finally { w.done() }
 })

@@ -12,7 +12,7 @@ import path from 'node:path'
 import { createAccount } from '../server/account.mjs'
 import { createSampler, limitModel, roomNow } from '../server/autoswitch.mjs'
 import { netError } from '../server/claude-code.mjs'
-import { createUsagePause, quietOnly, RESUME_TEXT } from '../server/usage-pause.mjs'
+import { createUsagePause, mayWait, RESUME_TEXT } from '../server/usage-pause.mjs'
 import { createLimitResume, stoppedAgents } from '../server/limit-resume.mjs'
 
 export const NOW = 1_800_000_000_000
@@ -36,7 +36,7 @@ export const acct = (o = {}) => ({ five: 100, fiveIn: 4 * H, week: 40, weekIn: 4
 /** How the pool says that `model` is out. */
 export const quota = (model) => `Quota exhausted for ${model}`
 /** What the server is never told about a job: only the world knows it. */
-const SECRET = new Set(['model', 'env', 'answering', 'waiting', 'turnEnds', 'held', 'deaf', 'unreachable', 'terminal', 'respawnFails', 'throttled', 'offline', 'failedAt', 'recordAt', 'refusedOn', 'clearedAt', 'liveBefore'])
+const SECRET = new Set(['model', 'env', 'answering', 'waiting', 'turnEnds', 'held', 'deaf', 'unreachable', 'terminal', 'respawnFails', 'throttled', 'offline', 'failedAt', 'recordAt', 'refusedOn', 'clearedAt', 'liveBefore', 'done', 'stopped'])
 /** No stop of any kind. */
 const NO_STOP = { limitStopAt: 0, limitText: '', authStopAt: 0, tempStop: null, poolDownAt: 0, failedAt: 0, netStopAt: 0 }
 /** A reply ends its refusals. */
@@ -53,7 +53,7 @@ const REPLIED = { refusals: [], refusedModel: '', refusedReset: null, refusedOn:
  * `says(text)`: what the harness writes for a limit. `spawnMs`: what one `claude respawn` takes; `carryMs`: how long after
  * it the scheduler writes its record of an old stop again (its time, not the refusal's). `vpnMs`: what the VPN change takes
  * in a switch to or from the pool, before any restart.
- * `tokenIn`: the active login's token expires then. `pool`: 'none' | 'up' | 'out' (for every model; `w.poolRefuses`: for one).
+ * `unnamed`: a refusal for the week names no reset that can be read. `tokenIn`: the active login's token expires then. `pool`: 'none' | 'up' | 'out' (for every model; `w.poolRefuses`: for one).
  * `poolBackIn`: it works again after that, and its refusals say when; without it they say nothing. `stopped`: agents that
  * start stopped, with `text` on an account.
  * `lastChange`: the account log's last line, in the old format (no `restart`) unless it has one; jobs started 6 h ago.
@@ -163,8 +163,8 @@ export function createWorld({ accounts, active = 'A', pool = 'none', poolBackIn 
   const loginOf = (a) => (a.env === 'pool' ? 'pool' : w.before && t < w.before.at + CRED_CACHE_MS && a.liveSince < w.before.at ? w.before.login : w.login)
   /** Quiet for long, it rests (the server's own classify.mjs says when), and nobody tells it to go on. */
   const rests = (a) => {
-    const fact = { ...a, lifecycle: a.done ? 'done' : 'idle', lastActivityAt: Math.max(a.turnEnds || 0, a.recordAt || 0, a.replyAt || 0, a.liveSince || 0) }, { bucket, reason } = classify(fact, t)
-    return bucket === 'resting' && { bucket, reason, quietOnly: quietOnly(fact, t) }
+    const fact = { ...a, lifecycle: a.stopped ? 'stopped' : a.done ? 'done' : 'idle', lastActivityAt: Math.max(a.turnEnds || 0, a.recordAt || 0, a.replyAt || 0, a.liveSince || 0) }, { bucket, reason } = classify(fact, t)
+    return bucket === 'resting' && { bucket, reason, mayWait: mayWait(fact, t) }
   }
   /** As claude-code.mjs shows a job: no stop while a turn runs, also one that is about to be refused; its refusals stand. */
   const shown = (a) => ({ ...Object.fromEntries(Object.entries(a).filter(([k]) => !SECRET.has(k))), refusals: [...a.refusals], ...(a.poolDownAt && { refusedModel: '', refusedReset: null }), ...rests(a),
@@ -192,7 +192,7 @@ export function createWorld({ accounts, active = 'A', pool = 'none', poolBackIn 
     if (x.tokenAt <= t) x.tokenAt = t + TOKEN_MS // Claude Code renews it with the request
     const own = Object.fromEntries(Object.keys(MODEL_TEXT).map((m) => [m, w.modelReset(on, m)])) // before a new week starts
     if (x.weekAt <= t) Object.assign(x, { week: 0, weekAt: t + 7 * DAY })
-    if (x.week >= x.limitAt) return { text: WEEKLY, reset: x.weekAt }
+    if (x.week >= x.limitAt) return { text: WEEKLY, reset: x.unnamed ? null : x.weekAt }
     if (x.fiveAt <= t) Object.assign(x, { five: 0, fiveAt: t + 5 * H })
     if (x.five >= x.limitAt) return { text: SESSION, reset: x.fiveAt }
     if (own[a.model]) return { text: MODEL_TEXT[a.model], reset: own[a.model] }
@@ -259,6 +259,7 @@ export function createWorld({ accounts, active = 'A', pool = 'none', poolBackIn 
   }
   /** Agent `a` gets a message (from here or from the user) and answers it: a turn, refused or not. `wait`: it was told to wait. */
   w.message = (a, wait = false) => {
+    a.done = false // a new turn
     if (a.answering) { a.lastActivityAt = t; a.answering.next = { wait } } else begin(a, answer ? answer(a) : 1000, { wait })
   }
   /** Agent `a` goes on with its work, unless its turn ended just now (the restart queue looks every 3 s). */

@@ -57,7 +57,7 @@ import { agyDir as agyDirOf, defaultHome as agyHome } from './gemini/scan.mjs'
 import { createSampler, roomNow } from './autoswitch.mjs'
 import { onLoginFrom } from './login-evidence.mjs'
 import { createSubLimitNudger } from './sub-limit.mjs'
-import { createUsagePause, isStopped, quietOnly, RESUME_TEXT } from './usage-pause.mjs'
+import { createUsagePause, isStopped, mayWait, RESUME_TEXT } from './usage-pause.mjs'
 import { createLimitResume, stoppedAgents } from './limit-resume.mjs'
 import { LEFT_TITLE, leftMessage, leftTarget, ownMessage } from './left-notice.mjs'
 import { loadActedStops } from './acted-stops.mjs'
@@ -573,7 +573,7 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
     const f = privateFacts.get(a.id) || {}
     return { ...a, limitStopAt: limitStops.get(a.id)?.at || 0, limitText: limitStops.get(a.id)?.text || '', authStopAt: authStops.get(a.id) || 0,
       ...(f.limitStop && !a.limitStop && { limitStop: f.limitStop }), ...(f.handoffId && { handoffId: f.handoffId }),
-      ...f.evidence, ...(f.runId && { runId: f.runId }), ...(f.sessionId && { sessionId: f.sessionId }), ...(f.transcriptFile && { transcriptFile: f.transcriptFile }), ...(f.liveSince && { liveSince: f.liveSince }), ...(f.quietOnly && { quietOnly: true }), ...(f.ended && { ended: true }), ...(f.stoppedAt && { stoppedAt: f.stoppedAt }), ...(f.promptAt && { promptAt: f.promptAt }), ...(f.promptIsPause && { promptIsPause: true }) }
+      ...f.evidence, ...(f.runId && { runId: f.runId }), ...(f.sessionId && { sessionId: f.sessionId }), ...(f.transcriptFile && { transcriptFile: f.transcriptFile }), ...(f.liveSince && { liveSince: f.liveSince }), ...(f.mayWait && { mayWait: f.mayWait }), ...(f.ended && { ended: true }), ...(f.stoppedAt && { stoppedAt: f.stoppedAt }), ...(f.promptAt && { promptAt: f.promptAt }), ...(f.promptIsPause && { promptIsPause: true }) }
   }
   // ---- the browser panel: agents' own browsers (agent-browsers.mjs), their live view (browser-relay.mjs), and URLs agents open (browser-open.mjs) ----
   /** The agent a CLI session id belongs to, as the gateway resolves callers: its id, a fork's session, or its run/session id. */
@@ -867,7 +867,7 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
     limitStops = new Map(facts.filter((f) => f.limitStopAt).map((f) => [f.id, { at: f.limitStopAt, text: f.limitDetail || '' }]))
     authStops = new Map(facts.filter((f) => f.authStopAt).map((f) => [f.id, f.authStopAt]))
     privateFacts = new Map(facts.map((f) => [f.id, { limitStop: f.limitStop && f.limitStopAt ? f.limitStop : null, handoffId: f.handoffId || null,
-      runId: f.runId || null, sessionId: f.sessionId || null, transcriptFile: f.transcriptFile || null, liveSince: f.liveSince || 0, quietOnly: quietOnly(f, now),
+      runId: f.runId || null, sessionId: f.sessionId || null, transcriptFile: f.transcriptFile || null, liveSince: f.liveSince || 0, mayWait: mayWait(f, now),
       // A background job without a process that wasn't replaced: Claude Code ends an idle one after an hour (usage-pause.mjs `isEnded`).
       ended: f.kind === 'job' && !f.live && !['replaced', 'superseded'].includes(f.lifecycle), stoppedAt: f.stoppedAt || 0,
       promptAt: f.promptAt || 0, promptIsPause: f.promptIsPause === true,
