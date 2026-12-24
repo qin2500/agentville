@@ -2,7 +2,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { test, expect } from './fixtures.mjs'
-import { claudeId, clearOverrides, menuItem, nextPort, openMenu, prepareHome, row, startServer, tmpDir } from './helpers.mjs'
+import { claudeId, clearOverrides, clickActing, menuItem, nextPort, openMenu, prepareHome, row, startServer, tmpDir } from './helpers.mjs'
 
 const DB = claudeId('leadBlocked'), OLD_SID = 'ffffffff-0000-4000-8000-000000000000', OLD = `claude-code:${OLD_SID}`
 let s
@@ -39,7 +39,7 @@ test('Unhide in the hidden list brings back an agent that Agentville hid itself,
   await openMenu(page, OLD)
   await menuItem(page, 'hide').click()
   await expect(row(page, OLD)).toHaveCount(0)
-  await page.locator('#toast').getByRole('button', { name: 'Undo' }).click()
+  await clickActing(page.locator('#toast').getByRole('button', { name: 'Undo' }))
   await expect(row(page, OLD)).toBeVisible()
 })
 
