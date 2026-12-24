@@ -415,6 +415,7 @@ function poll() {
       if (!Array.isArray(data.agents)) throw new Error('Malformed response');
       ingest(data);
       await models;
+      if (S.failures && openPop === 'artifacts') artifacts.load(); // a restarted server has new addresses for them
       S.status = 'ok'; S.failures = 0; S.lastOk = Date.now();
     } catch {
       S.failures++;
