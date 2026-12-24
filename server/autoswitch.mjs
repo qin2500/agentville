@@ -188,7 +188,7 @@ import { REST_MS, stopReset } from './classify.mjs'
 import { ANSWER_MS, isStopped, problem } from './usage-pause.mjs'
 import { burnGrant, burnNotice, burnOver, onWebsite, ordinary, outcomeOf, planBurn, spent, triedNow } from './reset-burn.mjs'
 import { project, projectWeekly, weeklyPerFive, binding, RATIO_PRIOR } from './projection.mjs'
-import { atLeast, noteLevel, ownRefusal, readAt, sameLevel, sameReset } from './account-levels.mjs'
+import { atLeast, namesReset, noteLevel, ownRefusal, readAt, sameLevel, sameReset } from './account-levels.mjs'
 
 export const OUT_AT = 99 // % used: the account is really out (the only thing that moves us off a manual pick)
 export const SWITCH_AT = 95 // % used, either window: switch before the wall
@@ -1415,7 +1415,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     if (u.id) { // for when the fleet has left it (usageMap)
       // Soon after a change a refusal may be the login before's, when both accounts reset then.
       const sure = limited.filter((a) => !refusedFor(a) && (own(a) || change?.viaPool || refusedAt(a) - since > STALE_LOGIN_MS))
-      const was = state.levels?.[u.id], level = noteLevel(was, { usage: u.error ? null : eff, read: readAt(u) ?? at, now: at, refusals: sure.map((a) => ({ at: refusedAt(a), resetsAt: a.refusedReset })) })
+      const was = state.levels?.[u.id], level = noteLevel(was, { usage: u.error ? null : eff, read: readAt(u) ?? at, now: at, refusals: sure.map((a) => ({ at: refusedAt(a), resetsAt: a.refusedReset, window: before.some((x) => namesReset(x, a.refusedReset)) ? null : limitWindow(a.limitText || '') })) })
       state.levels = { ...Object.fromEntries(Object.entries(state.levels || {}).filter(([, l]) => at - l.at < WINDOW_MS.weekly)), [u.id]: level }
       if (!sameLevel(was, level)) await save()
     }

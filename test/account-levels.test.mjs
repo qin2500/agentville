@@ -24,6 +24,10 @@ test('noteLevel: the usage as known now; full only by a refusal that names that 
   assert.deepEqual(full([{ at: NOW - MIN, resetsAt: null }]), [64, 30], 'no word of a reset')
   assert.deepEqual(full([{ at: NOW - MIN, resetsAt: NOW + 2 * H }]), [64, 30], "another account's")
   assert.deepEqual(full([{ at: read - 1, resetsAt: NOW + 3 * H }]), [64, 30], 'the reading is newer')
+  // The window has reset since the reading: nobody knows the next reset but the refusal.
+  const next = (r) => noteLevel(null, { usage: { fiveHour: { used: 0, resetsAt: null }, weekly: w(30, 5 * DAY) }, read, refusals: [{ at: NOW - MIN, resetsAt: NOW + 4 * H, window: 'fiveHour', ...r }], now: NOW })
+  assert.deepEqual(next().fiveHour, { ...w(100, 4 * H), at: NOW - MIN }); assert.equal(next().weekly.used, 30)
+  for (const r of [{ window: null }, { window: 'weekly' }, { resetsAt: null }, { resetsAt: NOW - 1 }, { at: read - 1 }]) assert.deepEqual(usedOf(next(r)), [0, 30], JSON.stringify(r))
 })
 
 test('noteLevel: what is known is kept while nothing newer is, and a newer reading wins, also a lower one', () => {
@@ -263,6 +267,27 @@ test('just arrived, and the first checks are refused: what was seen in an earlie
   assert.deepEqual([s.active, s.went], ['A', ['A']], 'not counted on over the time without them')
   s.held.clear(); s.real.A = u(97, 40); await s.tick()
   assert.equal(s.active, 'C', 'a new reading counts')
+})
+
+test('its window resets while its reading is held over, and is used up again: full, so not back and forth with the pool', async (t) => {
+  const s = rig(t, { pool: true, usage: { A: u(70, 40, { fiveIn: 20 * MIN }), B: other(100, 60), C: third(100, 60) } })
+  await s.tick(); s.held.add('A')
+  while (s.t < NOW + 25 * MIN) await s.tick()
+  const reset = NOW + 5 * H + 20 * MIN
+  assert.deepEqual([s.active, s.went, s.state().levels.A.fiveHour.used], ['A', [], 0])
+  s.real.A = { fiveHour: { used: 100, resetsAt: reset }, weekly: w(55, 5 * DAY) }
+  for (let i = 0; i < 60; i++) { if (s.active === 'A') s.refuse(reset); else s.goOn(); await s.tick() }
+  assert.deepEqual([s.active, s.went], ['pool', ['pool']])
+  const { used, resetsAt } = s.state().levels.A.fiveHour; assert.deepEqual([used, resetsAt], [100, reset])
+})
+
+test('its window resets while its reading is held over: a late refusal by the login before does not make it full', async (t) => {
+  const s = rig(t, { usage: { A: u(97, 20), B: other(35, 50), C: third(10, 60) } })
+  s.real.B.fiveHour = w(35, 9 * MIN)
+  await s.tick(); assert.equal(s.active, 'B'); s.held.add('B')
+  while (s.t - s.changeAt < 12 * MIN) await s.tick()
+  s.refuse(NOW + 3 * H, s.t - 1e3); await s.tick()
+  assert.equal(s.state().levels.B.fiveHour.used, 0)
 })
 
 test('its window resets while its reading is held over: it is empty now, not about to fill', async (t) => {
