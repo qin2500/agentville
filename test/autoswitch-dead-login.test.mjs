@@ -360,6 +360,28 @@ test('5. any saved account whose login dies, active or not, raises one notice pe
   } finally { q.done() }
 })
 
+test('5b. a notice that reached nobody doesn\'t count: it comes once somebody is there to show it, and then once', async () => {
+  const msg = deadLoginNotice('acct-b').message
+  const r = rig({ reading: good(), agents: [], usage: [['A', good()], ['B', { ...DEAD }], ['C', good(40, 60)]] })
+  try {
+    for (let i = 0; i < 3; i++) { await r.sampler.tick(); r.advance(MIN) }
+    assert.deepEqual(r.notices, [], 'nobody there')
+    r.env.agents = [job('boss-1', { role: 'boss', bucket: 'building' })]
+    const again = r.make() // also after a restart
+    for (let i = 0; i < 3; i++) { await again.tick(); r.advance(MIN) }
+    assert.deepEqual(r.notices, [{ ids: ['boss-1'], title: 'Login expired', message: msg }])
+  } finally { r.done() }
+  // The same for the active login: the switch away from it told nobody.
+  const q = rig({ agents: [] })
+  try {
+    assert.equal((await q.sampler.tick()).why, 'login_expired')
+    assert.deepEqual(q.notices, [])
+    q.env.agents = [job('boss-1', { role: 'boss', bucket: 'building' })]
+    for (let i = 0; i < 3; i++) { q.advance(MIN); await q.sampler.tick() }
+    assert.deepEqual(q.notices, [{ ids: ['boss-1'], title: 'Login expired', message: deadLoginNotice('acct-a').message }])
+  } finally { q.done() }
+})
+
 test('6. every account out or dead and nowhere to move: a loud notice with the next reset, for the same agents again after 12 hours', async () => {
   const out = { fiveHour: w(100, 4 * H), weekly: w(100, 2 * DAY) }
   const week = { fiveHour: w(10, 4 * H), weekly: w(100, 3 * DAY) } // out for longer than this test runs

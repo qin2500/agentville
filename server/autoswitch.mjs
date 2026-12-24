@@ -1053,7 +1053,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
         delete dead[a.id]
       }
     }
-    for (const id of Object.keys(dead)) if (!list.some((a) => a.id === id)) delete dead[id] // removed
+    for (const id of Object.keys(dead)) if (!list.some((a) => a.id === id) || !dead[id].ids?.length) delete dead[id] // removed, or its notice reached nobody: due again
     let changed = JSON.stringify(dead) !== JSON.stringify(state.deadLogins || {})
     if (changed) state.deadLogins = dead
     const stuck = state.stuck || state.halted
@@ -1244,7 +1244,8 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     const resetAt = (a) => {
       if (a.refusedReset && a.refusedReset <= at) return a.refusedReset
       const t = refusedAt(a)
-      if (!a.refusedReset && at - t >= REST_MS) return t + REST_MS // no word of a reset, so nobody knows it: a day at most, as long as its agent used to count
+      // No word of a reset, so nobody knows it: a day at most, as long as its agent used to count. A week that reads as nearly used up stands by itself.
+      if (!a.refusedReset && at - t >= REST_MS && !(u.weekly?.used >= T.SWITCH_AT)) return t + REST_MS
       if (a.refusedReset && refusedFor(a)) return seen.early >= t ? seen.early : 0
       if (good) return limitResetAt(a, good, seen, at)
       const end = t + WINDOW_MS[limitWindow(a.limitText || '') || 'fiveHour'] // no reading and no word of a reset: its window at most
@@ -1677,7 +1678,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
    */
   async function raiseNotice(text, stoppedIds, scan) {
     const live = (scan || []).filter((a) => a && a.live)
-    let ids = [...new Set([...stoppedIds, ...live.filter((a) => a.self).map((a) => a.id)])]
+    let ids = [...new Set([...stoppedIds, ...live.filter((a) => a.self && !a.hidden).map((a) => a.id)])]
     // Nobody runs any more: on the ones that wait for the end of a pause.
     for (const there of [present(live), lostOf(scan)]) for (const role of ['boss', 'lead', 'solo']) {
       if (ids.length) break

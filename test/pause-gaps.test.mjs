@@ -1002,3 +1002,16 @@ test('"Agents stopped" isn\'t raised on a hidden agent, where nobody sees it: on
     assert.deepEqual(on().map((x) => x[1]), [['j1'], ['b1'], ['j1']], 'it didn\'t count as told')
   } finally { w.done() }
 })
+
+test('nor on the session Agentville runs in, while that one is hidden: it used to be the only one that got it', async () => {
+  const w = createWorld({ accounts: { A: acct({ five: 10, week: 100, weekIn: 40 * H }) }, agents: ['me', 'j1'] })
+  const on = () => w.notices.map((n) => n.ids.map((id) => id.split(':')[1]))
+  try {
+    Object.assign(w.agents[0], { self: true, hidden: true })
+    await w.run(30 * MIN)
+    assert.deepEqual(on(), [['j1']])
+    w.agents[0].hidden = false
+    await w.run(12 * H)
+    assert.deepEqual(on(), [['j1'], ['me']])
+  } finally { w.done() }
+})
