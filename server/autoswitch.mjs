@@ -383,6 +383,8 @@ export const POOL_DOUBT_MS = 5 * 60e3
  */
 export const PROBE_EVERY_MS = 45 * 60e3
 export const PROBE_GAP_MS = 10 * 60e3
+/** One that is due waits this long at most for the network (askOne): the pool may work while the API host can't be reached. */
+export const PROBE_HOLD_MS = 2 * 3600e3
 export const POOL_NOTE = 'pool: every account is out; it is left once one has plenty of room'
 export const OFF_POOL_NOTE = 'off the shared pool: an account has room again'
 export const NO_TARGET_WHY = 'every account is out and the pool is not available'
@@ -1429,14 +1431,16 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
    * Nobody works, so nothing would show that the login works again: once `due`, ask ONE agent to go on, the one asked longest
    * ago, a stopped one before one told to wait, and only one whose answer is `about` what is out. Its reply (or refusal)
    * decides the next ticks. Not while the network is away: it cut one off here since the last reply, and the API host can't be
-   * reached. That alone holds nothing back, as the pool may work without it.
+   * reached. That host alone may be blocked while the pool works: by itself it holds nothing back, and both together do so for
+   * PROBE_HOLD_MS at most, from when the question was due (known from `state`, so also after a restart).
    */
   async function askOne({ up, login, due, about = () => true, at }) {
     if (!probe || !state.enabled || account.isBusy()) return
     const was = state.probe?.since === login.since ? state.probe : { since: login.since, at: 0, asked: {} }
-    if (at < Math.max(due, was.at + PROBE_GAP_MS)) return
+    const from = Math.max(due, was.at + PROBE_GAP_MS)
+    if (at < from) return
     const cut = up.some((a) => a.netStopAt > Math.max(onLoginFrom(a, login), lastReplyOn(up, login)))
-    if (cut && typeof account.accounts.reachable === 'function' && !(await account.accounts.reachable().catch(() => false))) return
+    if (cut && at - from < PROBE_HOLD_MS && typeof account.accounts.reachable === 'function' && !(await account.accounts.reachable().catch(() => false))) return
     const rank = (a) => (stoppedOnUse(a) ? 0 : a.bucket === 'building' ? 2 : 1)
     const list = up.filter((a) => !problem(a) && onLoginFrom(a, login) < Infinity && about(a)).sort((a, b) => rank(a) - rank(b) || (was.asked[a.id] || 0) - (was.asked[b.id] || 0))
     for (const a of list) {

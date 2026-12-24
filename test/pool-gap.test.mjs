@@ -11,7 +11,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { decide, createSampler, OUT_AT, SWITCH_AT, NO_TARGET_WHY, LAST_RESORT_NOTE, OFF_COMPANY_NOTE, OFF_COMPANY_MODEL_NOTE, PARK_NOTE, AUTO_POOL, POOL_NOTE, OFF_POOL_NOTE, POOL_RETRY_MS, POOL_DOUBT_MS, POOL_STOP_MS, PROBE_EVERY_MS, PROBE_GAP_MS, COMPANY_OUT_AT, limitModel } from '../server/autoswitch.mjs'
+import { decide, createSampler, OUT_AT, SWITCH_AT, NO_TARGET_WHY, LAST_RESORT_NOTE, OFF_COMPANY_NOTE, OFF_COMPANY_MODEL_NOTE, PARK_NOTE, AUTO_POOL, POOL_NOTE, OFF_POOL_NOTE, POOL_RETRY_MS, POOL_DOUBT_MS, POOL_STOP_MS, PROBE_EVERY_MS, PROBE_GAP_MS, PROBE_HOLD_MS, COMPANY_OUT_AT, limitModel } from '../server/autoswitch.mjs'
 import { shouldPause } from '../server/usage-pause.mjs'
 
 const NOW = 1_800_000_000_000
@@ -187,8 +187,8 @@ function rig({ net, active, profile = 'personal', reading, usage, list, poolAvai
     },
   }
   env.agents = agents
-  const sampler = createSampler({ dataDir, account, network: null, agents: async () => env.agents, now: () => env.at, ...extra })
-  return { sampler, env, calls, dataDir, list, done: () => fs.rmSync(dataDir, { recursive: true, force: true }) }
+  const start = () => createSampler({ dataDir, account, network: null, agents: async () => env.agents, now: () => env.at, ...extra })
+  return { sampler: start(), again: start, env, calls, dataDir, list, done: () => fs.rmSync(dataDir, { recursive: true, force: true }) }
 }
 const LIST = [{ id: 'A', label: 'a', orgKind: 'personal' }, { id: 'B', label: 'b', orgKind: 'personal' }, { id: 'L', label: 'l', orgKind: 'personal', lowPriority: true }]
 
@@ -398,7 +398,7 @@ test('the probe on the pool: held back while the network is away, once it has cu
     const r = onThePool(agents, { net })
     try {
       Object.assign(net, { up: false, checks: 0 })
-      for (let i = 0; i < 3 * H / MIN; i++) await r.tick(i && MIN)
+      for (let i = 0; i < H / MIN; i++) await r.tick(i && MIN)
       assert.equal(r.probed.length > 0, !held, name)
       if (!held) continue
       net.up = null
@@ -410,6 +410,24 @@ test('the probe on the pool: held back while the network is away, once it has cu
       assert.deepEqual([r.probed.length, net.checks], [1, checks + 1])
       await r.tick(MIN)
       assert.equal(net.checks, checks + 1, 'asked only when a probe is due')
+    } finally { r.done() }
+  }
+})
+
+test('the API host stays away: a due probe is held back for 2 hours at most, also over a restart of the server, as the pool may work without it', async () => {
+  for (const [name, reset, due] of [['no reset named', null, NOW - H + PROBE_EVERY_MS], ['at the reset it named', NOW + 30 * MIN, NOW + 30 * MIN]]) {
+    const net = { up: false, checks: 0 }, sent = []
+    const r = onThePool([refused('j1', NOW - H, reset, { netStopAt: NOW - 2 * MIN }), refused('j2', NOW - H, reset)], { net, reach: () => { sent.push(r.env.at); return true } })
+    try {
+      const minutes = async (sampler, until) => { while (r.env.at < until) { r.env.at += MIN; await sampler.tick() } }
+      await r.tick()
+      await minutes(r.sampler, NOW + H)
+      const again = r.again() // the server restarts while it is held back
+      await minutes(again, NOW + 9 * H)
+      const first = due + PROBE_HOLD_MS, gap = PROBE_EVERY_MS + PROBE_HOLD_MS
+      assert.equal(sent[0], first, `${name}: ${(sent[0] - NOW) / MIN} min`)
+      assert.deepEqual(sent.slice(1).map((at, i) => at - sent[i]), Array(sent.length - 1).fill(gap), `${name}: then each time the same`)
+      assert.equal(sent.length, 1 + Math.floor((NOW + 9 * H - first) / gap), name)
     } finally { r.done() }
   }
 })
