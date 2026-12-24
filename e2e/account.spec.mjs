@@ -318,6 +318,34 @@ test('account rows: hover highlight, right-click menu, Low priority sends the PA
   } finally { await s.stop() }
 })
 
+test('Use free reset…: always on claude.ai, also at a limit; Claude Code is never asked', async ({ page }) => {
+  const accounts = [
+    { id: 'A', label: 'Work', email: 'work@example.com', subscriptionType: 'max', active: true, signedIn: true },
+    { id: 'B', label: 'Side', email: 'side@example.com', subscriptionType: 'max', active: false, signedIn: false },
+  ]
+  const grant = { id: 'g', type: 'full', label: 'One full limit reset', left: 1, total: 1, usableNow: true, needsLimit: false, endsAt: Date.now() + 8 * 3600e3, clears: ['five_hour', 'seven_day'], why: null }
+  const usage = (id, used, resets) => ({ id, fiveHour: { used: 5, resetsAt: Date.now() + 3600e3 }, weekly: { used, resetsAt: Date.now() + 72 * 3600e3 }, ...(resets && { resets }) })
+  const asked = []
+  await page.addInitScript(() => { window.opened = []; window.open = (url) => { window.opened.push(url); return null } }) // nothing leaves this page
+  await page.route('**/api/accounts', (route) => route.fulfill({ json: { active: 'A', pool: { available: false }, login: { id: 'A', present: true }, accounts, network: null, autoSwitch: null } }))
+  await page.route('**/api/accounts/usage*', (route) => route.fulfill({ json: { accounts: [usage('A', 40), usage('B', 100, { atLimit: true, grants: [grant] })] } }))
+  await page.route('**/api/accounts/free-reset*', (route) => { asked.push([new URL(route.request().url()).pathname, route.request().postDataJSON()]); return route.fulfill({ json: { state: 'watching' } }) })
+  const s = await startServer({ AGENTVILLE_DATA_DIR: tmpDir('acct-reset') }, nextPort())
+  try {
+    await page.goto(s.url)
+    await page.locator('#btn-account').click()
+    const row = menu(page).locator('.acct-row', { hasText: 'Side' })
+    await expect(row.locator('.ubar').last()).toContainText('100%')
+    await rowMenu(page, row, 'Use free reset…')
+    const go = menu(page).getByRole('button', { name: 'Open claude.ai', exact: true })
+    await expect(go).toBeFocused()
+    await expect(menu(page).getByRole('button', { name: 'Use free reset', exact: true })).toHaveCount(0)
+    await go.click()
+    await expect.poll(() => asked).toEqual([['/api/accounts/free-reset-web', { id: 'B' }]])
+    expect(await page.evaluate(() => window.opened)).toEqual(['https://claude.ai/settings/usage'])
+  } finally { await s.stop() }
+})
+
 // Expired saved login: "Sign in again" only on that row, and it calls the same login route as Add account.
 test('expired login shows Sign in again on that row only, and it starts the login', async ({ page }) => {
   const accounts = [
