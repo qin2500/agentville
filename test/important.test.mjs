@@ -23,6 +23,16 @@ test('folds: resting agents fold unless Important; unmarking restores folding', 
   assert.equal(folds(ag('b')), false)
 })
 
+test('folds: not with a notice nobody has read, nor while it is being read; then as before, and an explicit hide wins', () => {
+  const a = ag('a', { bucket: 'resting', notice: { title: 'Agents stopped', message: 'All accounts are out', at: 1 } })
+  assert.equal(folds(a), false)
+  assert.equal(folds({ ...a, notice: null, noticeOpen: true }), false, 'open: its row stays under the pointer')
+  assert.equal(folds({ ...a, notice: null, noticeOpen: false }), true, 'read')
+  assert.equal(folds({ ...a, hidden: true }), true)
+  assert.equal(folds({ ...a, important: true, hidden: true }), true)
+  assert.equal(pinned(a), false, 'a notice makes nobody Important')
+})
+
 test('stoppedNote: only for a pinned agent that is not running', () => {
   assert.equal(stoppedNote(ag('a', { important: true, live: false, bucket: 'resting', reason: 'Closed' })), 'Stopped · Closed')
   assert.equal(stoppedNote(ag('a', { important: true, live: false, bucket: 'resting', reason: 'Stopped' })), 'Stopped')
@@ -69,6 +79,21 @@ test('Tree: an Important resting solo stays out of the Solo pill; a hidden one d
   assert.deepEqual(ids(m2.groups.find((g) => g.key === SOLO_KEY).roots), ['s3'])
 })
 
+test('Tree: a resting agent with a notice is a card, and the pills count one less until it is read', () => {
+  const agents = (notice) => [
+    ag('lead', { role: 'lead' }),
+    ag('r1', { role: 'sub', parentId: 'lead', bucket: 'resting' }), ag('r2', { role: 'sub', parentId: 'lead', bucket: 'resting', notice }),
+    ag('old', { role: 'lead', bucket: 'resting' }), ag('deep', { role: 'sub', parentId: 'old', bucket: 'resting', notice }),
+    ag('s1', { bucket: 'resting' }), ag('s2', { bucket: 'resting', notice }),
+  ]
+  const look = (m) => {
+    const solo = m.groups.find((g) => g.key === SOLO_KEY), g = m.groups.find((x) => x.key === groupKey('alpha'))
+    return [ids(m.nodes.get('lead').kids), m.nodes.get('lead').pill.n, ids(g.roots), g.pill?.teams ?? 0, ids(solo.roots), solo.pill.n]
+  }
+  assert.deepEqual(look(buildTree(agents({ message: 'Out', at: 1 }))), [['r2'], 1, ['lead', 'old'], 0, ['s2'], 1])
+  assert.deepEqual(look(buildTree(agents(null))), [[], 2, ['lead'], 1, [], 2])
+})
+
 test('Village: a quiet project with an Important agent still shows', () => {
   const now = 10 * QUIET_MS
   const old = now - 3 * QUIET_MS
@@ -82,4 +107,11 @@ test('Village: a quiet project with an Important agent still shows', () => {
   assert.deepEqual(v.quiet, ['gone'])
   const v2 = visibleProjects(agents.map((a) => ({ ...a, important: false })), { now })
   assert.deepEqual([...v2.shown], ['busy'])
+})
+
+test('Village: a quiet project stays while an agent there has a notice nobody has read', () => {
+  const now = 10 * QUIET_MS
+  const agents = (notice) => [ag('a', { project: 'busy' }), ag('b', { project: 'told', bucket: 'resting', lastActivityAt: now - 3 * QUIET_MS, notice })]
+  assert.deepEqual([...visibleProjects(agents({ message: 'Out', at: 1 }), { now }).shown].sort(), ['busy', 'told'])
+  assert.deepEqual(visibleProjects(agents(null), { now }).quiet, ['told'])
 })

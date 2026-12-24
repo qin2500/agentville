@@ -6,8 +6,11 @@
 /** Important and not hidden by the user: shown wherever the app would otherwise fold it away. */
 export const pinned = a => !!a && a.important === true && !a.hidden;
 
-/** Resting and not pinned: what the default folds (resting sections, "+N resting", indoors) take. */
-export const folds = a => a.bucket === 'resting' && !pinned(a);
+/**
+ * Resting and not pinned: what the default folds (resting sections, "+N resting", indoors) take. Not one with a notice
+ * nobody has read, nor the one being read (`noticeOpen`, main.js): its row would go from under the pointer.
+ */
+export const folds = a => a.bucket === 'resting' && !pinned(a) && (a.hidden || !(a.notice || a.noticeOpen));
 
 /** A pinned agent that isn't running says so plainly: "Stopped · Closed". '' otherwise. */
 export function stoppedNote(a) {
