@@ -1,7 +1,7 @@
 // The message card keeps off the buttons and fields of whatever is open (card-corners.js): it takes the first free corner,
 // folds where there is none, and stays where it is while somebody uses it.
 import { test, expect } from './fixtures.mjs'
-import { claudeId, openMenu } from './helpers.mjs'
+import { claudeId, menuItem, openMenu } from './helpers.mjs'
 import { card, mail, message, middle, popup, press } from './messages.mjs'
 
 test.use({ viewport: { width: 1100, height: 780 } })
@@ -250,3 +250,117 @@ for (const [gap, counts] of [[0, false], [250, false], [600, true]]) {
     expect(ctl.sent).toEqual(counts ? ['approve one'] : [])
   })
 }
+
+// A sheet is a modal dialog: what lies outside it takes no click and no key. The card goes into it, so that a message that
+// sends by itself can be held in time.
+const jobs = Array.from({ length: 16 }, (_, i) => ({ id: `aaaa00${10 + i}`, name: `Job ${i}`, live: true, project: 'demo-app', seen: Date.now() - 1e6 }))
+const SHEETS = {
+  'Switch account': ['#acct', async (page) => {
+    await page.locator('#btn-account').click()
+    const row = page.locator('#pop-account .acct-row[data-row="B"]')
+    await row.hover()
+    await row.getByRole('button', { name: /^Switch to Account B/ }).click()
+    await expect(page.locator('#acct [data-acct="switch"]')).toBeVisible()
+  }],
+  'New agent': ['#newagent', async (page) => {
+    await page.locator('#btn-new').click()
+    await expect(page.locator('#newagent [data-na="review"]')).toBeVisible()
+  }],
+  'Message agents': ['#broadcast', (page) => page.locator('#btn-msg').click()],
+  'Stop an agent': ['#agentsheet', async (page) => {
+    await openMenu(page, claudeId('soloTurn'))
+    await menuItem(page, 'stop').click()
+  }],
+  'Fleet': ['#sheet', async (page) => {
+    await page.locator('#btn-fleet').click()
+    await page.locator('#pop-fleet [data-fleet="offline"]').click()
+    await expect(page.locator('#sheet [data-fleet-act="mark"]')).toBeVisible()
+  }],
+  'The dock': ['.docksheet', (page) => page.evaluate(() => { window.dispatchEvent(new CustomEvent('va:dock')) })],
+}
+const account = (id) => ({ id, label: `Account ${id}`, email: `${id}@example.com`, active: id === 'A', signedIn: id === 'A' })
+const routes = {
+  '/api/accounts': () => ({ active: 'A', login: { present: true, id: 'A' }, pool: { available: false }, adding: false, network: null, autoSwitch: { enabled: true, blocked: null, headroom: null }, accounts: ['A', 'B', 'C'].map(account) }),
+  '/api/accounts/usage*': () => ({ accounts: [] }),
+  '/api/account': () => ({ profile: 'personal', personalReady: true, poolStashed: false, blocked: '', plan: { jobs, sessions: [] }, confirm: 'x', restarts: [] }),
+  '/api/act/preview': () => ({ command: 'claude stop', cwd: '/work', provider: 'claude', blocked: '', confirm: 'x' }),
+  '/api/fleet/preview*': () => ({ template: 'Save your work.', confirm: 'x', targets: jobs.map((j) => ({ ...j, role: 'solo', text: 'Save your work.' })) }),
+}
+
+test.describe('over an open sheet', () => {
+  const inCard = (page) => page.locator('#gw-popup').evaluate((el) => el.contains(document.activeElement))
+
+  for (const [name, [id, open]] of Object.entries(SHEETS)) {
+    test(`${name}: a message can be held, and the sheet's own buttons stay free`, async ({ page }) => {
+      const ctl = await popup(page, { outbox: [message('one')], awaiting: [mail('two')], routes })
+      await open(page)
+      const sheet = page.locator(id)
+      await expect(sheet).toBeVisible()
+      expect(await inCard(page)).toBe(false)
+      await expect.poll(async () => (await look(page)).covered).toEqual([])
+      const hold = card(page, 'one').locator('.gw-hold')
+      await hold.scrollIntoViewIfNeeded()
+      await press(page, await middle(hold)) // a press at that place, so it reaches only what is in front
+      await expect.poll(() => ctl.sent).toEqual(['hold one'])
+      await expect(sheet).toBeVisible()
+      await page.mouse.move(FREE.x, FREE.y)
+      await page.keyboard.press('Escape')
+      await expect(sheet).toBeHidden()
+      await expect(card(page, 'one')).toBeVisible()
+      await expect.poll(() => spot(page)).toBe('lower right')
+      await press(page, await middle(page.locator('#gw-popup .gw-min')))
+      await expect(page.locator('#gw-pill')).toBeFocused()
+    })
+  }
+
+  test('a message that arrives leaves the keyboard in the sheet', async ({ page }) => {
+    const outbox = []
+    const ctl = await popup(page, { outbox, routes })
+    await SHEETS['New agent'][1](page)
+    const prompt = page.locator('#newagent [name="prompt"]')
+    await prompt.fill('Write ')
+    outbox.push(message('one'))
+    await expect(card(page, 'one')).toBeVisible()
+    await page.keyboard.type('the notes')
+    await expect(prompt).toHaveValue('Write the notes')
+    await press(page, await middle(card(page, 'one').locator('.gw-hold')))
+    await expect.poll(() => ctl.sent).toEqual(['hold one'])
+  })
+
+  test('typing in the card goes on when the sheet draws itself anew, and is not for the sheet', async ({ page }) => {
+    await page.setViewportSize({ width: 1700, height: 900 }) // room beside the sheet for all of it
+    await popup(page, { awaiting: [mail('two')], routes })
+    await SHEETS['Message agents'][1](page)
+    const note = card(page, 'two').locator('textarea')
+    await page.locator('#bc-text').fill('Hello')
+    await note.click()
+    await page.keyboard.type('Ask Atls')
+    await page.keyboard.press('ArrowLeft')
+    await page.locator('#broadcast').evaluate((el) => { const html = el.cloneNode(true); html.querySelector('#gw-popup').remove(); el.innerHTML = html.innerHTML })
+    await expect(note).toBeFocused()
+    await page.keyboard.type('a')
+    await expect(note).toHaveValue('Ask Atlas')
+    await page.keyboard.press('Control+Enter') // in the sheet's own text this is "Review…"
+    await page.waitForTimeout(300)
+    await expect(page.locator('#broadcast [data-bc="review"]')).toBeVisible()
+    await page.keyboard.press('Escape')
+    await expect(page.locator('#broadcast')).toBeHidden()
+    await expect(note).toHaveValue('Ask Atlas')
+  })
+
+  test('it looks the same in a sheet', async ({ page }) => {
+    await page.setViewportSize({ width: 1700, height: 900 })
+    await popup(page, { outbox: [message('one')], awaiting: [mail('two')], routes })
+    const looks = () => page.locator('#gw-popup').evaluate((el) => [el, ...el.querySelectorAll('*')].filter((x) => x.checkVisibility()).map((x) => {
+      const r = x.getBoundingClientRect(), s = getComputedStyle(x), box = el.getBoundingClientRect()
+      return [x.localName, x.className, r.left - box.left, r.top - box.top, r.width, r.height, s.font, s.color, s.backgroundColor, s.borderTopWidth, s.borderBottomWidth].join(' ')
+    }))
+    const before = await looks()
+    for (const name of ['Message agents', 'Stop an agent']) {
+      await SHEETS[name][1](page)
+      await expect(page.locator(`${SHEETS[name][0]} #gw-popup`)).toBeVisible()
+      expect(await looks(), name).toEqual(before)
+      await page.keyboard.press('Escape')
+    }
+  })
+})

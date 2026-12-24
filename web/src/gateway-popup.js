@@ -13,19 +13,19 @@ function installStyle() {
   style.id = 'gw-popup-style';
   style.textContent = `
     #btn-gateway b, #gw-pill { background: var(--surface-3); color: var(--text); border-radius: var(--radius-pill); padding: 2px 7px; }
-    #gw-popup { position: fixed; z-index: 10000; right: 12px; bottom: 12px; max-height: 80vh;
+    #gw-popup { position: fixed; z-index: 10000; inset: auto 12px 12px auto; margin: 0; padding: 0; max-height: 80vh;
       width: min(380px, 100vw - 24px); overflow: auto; overscroll-behavior: contain;
       background: var(--surface); color: var(--text); border: 1px solid var(--line);
       border-radius: 12px; box-shadow: 0 8px 32px #0006; overflow-wrap: anywhere; }
     #gw-popup:has(> #gw-pill:not([hidden])) { width: auto; border-radius: var(--radius-pill); }
     #gw-pill { padding: 8px 14px; }
     #gw-popup header { position: sticky; top: 0; display: flex; align-items: center; justify-content: space-between;
-      gap: 8px; padding: 8px 12px; background: var(--surface-2); }
+      gap: 8px; padding: 8px 12px; border: 0; background: var(--surface-2); }
     #gw-popup article { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; padding: 12px; border-top: 1px solid var(--line); }
     #gw-popup pre, #gw-popup select, #gw-popup textarea { width: 100%; box-sizing: border-box; padding: 8px; margin: 0;
       background: var(--bg); border: 1px solid var(--line); border-radius: var(--radius); color: inherit; font: inherit; }
     #gw-popup pre { max-height: 200px; white-space: pre-wrap; overflow: auto; font-family: var(--mono); font-size: 12px; }
-    #gw-popup textarea { resize: vertical; }
+    #gw-popup textarea { resize: vertical; min-height: 0; }
     #gw-popup small { color: var(--text-muted); font-variant-numeric: tabular-nums; }
     #gw-popup .gw-hold:disabled { border-color: transparent; background: none; color: var(--text-muted); cursor: default; }
     #gw-popup[data-left] { right: auto; left: 12px; }

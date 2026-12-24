@@ -1,7 +1,9 @@
-// Keeps the message card (gateway-popup.js) off the buttons and fields of an open panel or menu. It draws over them, so
+// Keeps the message card (gateway-popup.js) off the buttons and fields of an open panel, menu or sheet. It draws over them, so
 // somebody who wants to press one could send a message instead. It takes the first corner where it covers none; where
 // there is none it folds (`data-folded`: text, countdown, Hold and Show); in the last resort the corner that covers least.
-const DIALOGS = '[role=dialog], [role=alertdialog]';
+import { keepInFront } from './card-front.js';
+
+const DIALOGS = 'dialog, [role=dialog], [role=alertdialog]';
 /** What a person can click or type in, also while it is disabled. */
 const CONTROLS = ['a[href], button, input, select, textarea, label, summary, iframe, [contenteditable=true]',
   ...'button checkbox combobox link menuitem menuitemcheckbox menuitemradio option radio slider switch tab textbox treeitem'.split(' ').map(r => `[role=${r}]`)].join();
@@ -35,17 +37,19 @@ function reach(el, root) {
 
 /** `card` says where it goes with `data-top`, `data-left` and `data-folded`; its [data-unfold] button shows all of it. */
 export function keepClear(card) {
+  const front = keepInFront(card);
   let dialogs = [], view = '', on = null;
   let unfolded = false;                                  // somebody asked for all of it, whatever it covers
   let pointed = false, pressed = false, waiting = false; // it moves once nobody uses it
   const inside = e => card.contains(e.target);
   const changes = new MutationObserver(() => place(true));
   const sizes = new ResizeObserver(() => place(true));
-  // Panels, menus and viewers are children of the body; they open and close by an attribute, or come and go.
+  // All of these are children of the body. They open and close by an attribute, or come and go; a sheet that draws itself
+  // anew throws the card out.
   const comings = new MutationObserver(() => { watch(); place(true); });
   function watch() {
     comings.observe(document.body, { childList: true });
-    for (const el of document.body.children) if (el !== card && el.matches(DIALOGS)) comings.observe(el, { attributeFilter: ['hidden', 'style'] });
+    for (const el of document.body.children) if (el !== card && el.matches(DIALOGS)) comings.observe(el, { attributeFilter: ['hidden', 'style', 'open'], childList: el.localName === 'dialog' });
   }
 
   /** Somebody points at it, holds a key on it or types in it. */
@@ -63,7 +67,7 @@ export function keepClear(card) {
     set(spot);
     if (card.contains(f) && !visible(f)) card.querySelector('[data-unfold]').focus({ preventScroll: true });
   }
-  const controls = () => dialogs.flatMap(d => [...d.querySelectorAll(CONTROLS)].filter(visible).map(c => reach(c, document.body)));
+  const controls = () => dialogs.flatMap(d => [...d.querySelectorAll(CONTROLS)].filter(c => !card.contains(c) && visible(c)).map(c => reach(c, document.body)));
   /** What the card covers where it is now: 1 for a control that can't be reached at all. */
   function cost(all) {
     const r = card.getBoundingClientRect(), box = { left: r.left - GAP, top: r.top - GAP, right: r.right + GAP, bottom: r.bottom + GAP };
@@ -92,6 +96,7 @@ export function keepClear(card) {
   /** `changed`: something in a dialog or in the card did, so it may be in the way now. */
   function place(changed = false) {
     if (!on) return;
+    front.raise();
     const open = [...document.querySelectorAll(DIALOGS)].filter(d => !card.contains(d) && visible(d));
     const size = `${innerWidth} ${innerHeight}`;
     const news = size !== view || open.length !== dialogs.length || open.some((d, i) => d !== dialogs[i]);
@@ -136,6 +141,7 @@ export function keepClear(card) {
       for (const o of [comings, changes, sizes]) o.disconnect();
       dialogs = []; view = ''; pointed = pressed = waiting = unfolded = false;
       set({ top: false, left: false, folded: false });
+      front.home();
     },
     /** All of it, until a dialog opens or closes or the window changes. */
     unfold() {
