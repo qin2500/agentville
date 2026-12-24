@@ -379,8 +379,9 @@ test('chickens, the cat and crate carriers face the way they walk', async ({ pag
       kinds.add(w.kind)
       const prev = seen.get(w.id)
       // Consecutive frames only (< 0.3 s apart): strollers pause ≥ 1 s and carriers 0.7 s before
-      // turning, so any movement between two such frames is the way the sprite must face.
-      if (prev && w.t - prev.t > 0 && w.t - prev.t < 0.3 && w.x !== prev.x) {
+      // turning, so any movement between two such frames is the way the sprite must face. Not one of a single pixel: x and y of a
+      // stroller are rounded each for itself, which on a walk almost straight up or down the screen shifts it a pixel the other way.
+      if (prev && w.t - prev.t > 0 && w.t - prev.t < 0.3 && Math.abs(w.x - prev.x) > 1) {
         pairs++
         expect(w.facing, `${w.kind} ${w.id} moved ${w.x > prev.x ? 'right' : 'left'} but faces ${w.facing}`).toBe(w.x > prev.x ? 'R' : 'L')
       }
