@@ -253,7 +253,8 @@ export const credentialStore = (claudeHome) =>
 
 /**
  * One Anthropic call. Throws `fixed` errors only: no reply body or header ever leaves here. `unreachable`: the error
- * says nothing about the login or the account (no connection, a timeout, a 5xx, a rate limit, someone else's page).
+ * says nothing about the login or the account (no connection, a timeout, a 5xx, someone else's page). Not a rate limit:
+ * there Anthropic did answer, so the network is up.
  */
 async function call(url, { token, body, tokenCall = false, fetchImpl, userAgent } = {}) {
   if (!fetchImpl && testing() && !(process.env.AGENTVILLE_ANTHROPIC_API && process.env.AGENTVILLE_OAUTH_TOKEN_URL)) throw Object.assign(fixed('Network is disabled in tests'), { network: true })
@@ -273,7 +274,7 @@ async function call(url, { token, body, tokenCall = false, fetchImpl, userAgent 
   } catch { throw Object.assign(fixed("Couldn't reach Anthropic"), { network: true, unreachable: true }) }
   // `httpStatus` and `tokenCall`: deadReply tells a dead login (401, a refused refresh) from a 403 block.
   if (res.status === 401 || res.status === 403 || (tokenCall && res.status === 400)) throw Object.assign(fixed('Login expired — sign in again'), { rejected: true, httpStatus: res.status, tokenCall })
-  if (res.status === 429) throw Object.assign(fixed('Anthropic is rate-limiting usage checks'), { rateLimited: true, unreachable: true, retryAfterMs: (Number(res.headers?.get?.('retry-after')) || 0) * 1000 })
+  if (res.status === 429) throw Object.assign(fixed('Anthropic is rate-limiting usage checks'), { rateLimited: true, retryAfterMs: (Number(res.headers?.get?.('retry-after')) || 0) * 1000 })
   if (!res.ok) throw Object.assign(fixed(`Anthropic returned ${res.status}`), { unreachable: true })
   try { return await res.json() } catch { throw Object.assign(fixed('Unexpected response from Anthropic'), { unreachable: true }) }
 }
@@ -312,7 +313,7 @@ export function usageReader(onReading, { fetchImpl, now: clock = Date.now } = {}
   const b = backoff.get(key)
   const fallback = (error) => {
     const g = lastGood.get(key)
-    if (!g) throw Object.assign(fixed(error), { unreachable: true }) // rate-limited, and nothing to hold over
+    if (!g) throw fixed(error) // rate-limited, and nothing to hold over
     return { fiveHour: g.fiveHour, weekly: g.weekly, windows: g.windows, ...(g.extraUsage && { extraUsage: g.extraUsage }), ...(g.resets && { resets: g.resets }), stale: true, asOf: g.at, checkedAt: g.at, receivedAt: g.at, note: error }
   }
   // An account backed off while inactive may have just become the active one: the cap applies now.

@@ -399,14 +399,14 @@ test("writeOauthAccount holds Claude Code's ~/.claude.json.lock: waits for it, t
   } finally { t.done() }
 })
 
-test('activeUsage: `unreachable` marks an error that says nothing about the login; a refusal and an expired token are not that', async () => {
+test('activeUsage: `unreachable` marks an error that says nothing about the login; a refusal, a rate limit and an expired token are not that', async () => {
   const now = Date.now(), live = (exp) => ({ live: JSON.stringify({ claudeAiOauth: oauth('A', 1, exp) }), slots: { A: JSON.stringify({ claudeAiOauth: oauth('A', 1, exp) }) } })
   const read = async (exp, fetchOpts) => { const t = setup({ ...live(exp), fetchOpts }); try { return await t.accounts.activeUsage() } finally { t.done() } }
   const ok = now + 3600e3
   assert.equal((await read(ok, { mode: 'down' })).unreachable, true)
-  for (const status of [500, 503, 429, 404]) assert.equal((await read(ok, { usage: () => reply(status, {}) })).unreachable, true, `HTTP ${status}`)
+  for (const status of [500, 503, 404]) assert.equal((await read(ok, { usage: () => reply(status, {}) })).unreachable, true, `HTTP ${status}`)
   assert.equal((await read(ok, { usage: () => ({ ...reply(200), json: async () => { throw new SyntaxError('<html>') } }) })).unreachable, true, 'a sign-in page')
-  for (const status of [401, 403]) assert.equal((await read(ok, { usage: () => reply(status, {}) })).unreachable, undefined, `HTTP ${status}`)
+  for (const status of [401, 403, 429]) assert.equal((await read(ok, { usage: () => reply(status, {}) })).unreachable, undefined, `HTTP ${status}`)
   const expired = await read(now - 1, { mode: 'down' })
   assert.deepEqual([expired.unreachable, expired.tokenExpiresAt], [undefined, now - 1], 'nothing was sent, so nothing is known about the network')
   assert.equal((await read(ok, {})).unreachable, undefined)
