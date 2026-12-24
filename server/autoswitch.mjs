@@ -1233,7 +1233,8 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     const resetAt = (a) => {
       if (a.refusedReset && a.refusedReset <= at) return a.refusedReset
       const t = refusedAt(a)
-      if (!a.refusedReset && at - t >= REST_MS) return t + REST_MS // no word of a reset, so nobody knows it: a day at most, as long as its agent used to count
+      // No word of a reset, so nobody knows it: a day at most, as long as its agent used to count. A week that reads as nearly used up stands by itself.
+      if (!a.refusedReset && at - t >= REST_MS && !(u.weekly?.used >= T.SWITCH_AT)) return t + REST_MS
       if (a.refusedReset && refusedFor(a)) return seen.early >= t ? seen.early : 0
       if (good) return limitResetAt(a, good, seen, at)
       const end = t + WINDOW_MS[limitWindow(a.limitText || '') || 'fiveHour'] // no reading and no word of a reset: its window at most

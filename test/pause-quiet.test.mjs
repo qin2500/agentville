@@ -109,6 +109,46 @@ scene('stopped while the server is off, by a refusal that names no reset, on an 
   assert.ok(w.agents.every((a) => a.replyAt > NOW + OUT))
 })
 
+scene('refused at 97 % of the week, by a refusal that names no reset, on an account that can be read: it stands until the week starts again, then each is told once', {
+  accounts: { A: acct({ five: 10, week: 96, weekIn: OUT, limitAt: 97, unnamed: true }) }, burn: 0.5 }, async (w) => {
+  await until(w, 3 * H)
+  assert.ok(w.agents.every((a) => a.limitStopAt && !a.refusedReset) && w.windows('A').weekly.used < 99, 'all are refused, and the reading alone says there is room')
+  const before = told(w)
+  await until(w, OUT - MIN)
+  assert.deepEqual([w.state(), told(w)], ['paused', before])
+  await until(w, OUT + 30 * MIN)
+  assert.deepEqual([w.state(), told(w)], ['running', before.map((n) => n + 1)])
+  assert.ok(w.agents.every((a) => a.replyAt > NOW + OUT))
+})
+
+scene('refused by "weekly limit" at 40 % of the week, with no reset named: the reading can\'t be what it speaks of, so it stands for a day and not until the week starts again', {
+  accounts: { A: acct({ five: 10, week: 40, weekIn: 6 * DAY, limitAt: 40, unnamed: true }) } }, async (w) => {
+  await until(w, 2 * H)
+  assert.ok(w.agents.every((a) => a.limitStopAt && !a.refusedReset))
+  w.accounts.A.limitAt = 200 // it was one model's limit, say, and is over
+  const before = told(w)
+  await until(w, 23 * H)
+  assert.deepEqual([w.state(), told(w)], ['paused', before])
+  await until(w, 25 * H)
+  assert.deepEqual([w.state(), told(w)], ['running', before.map((n) => n + 1)])
+  assert.ok(w.agents.every((a) => a.replyAt > NOW + 23 * H))
+})
+
+scene('refused again after the week\'s end that the last reading named, with no reset named, on an account that can\'t be read since: one is asked a day later', {
+  accounts: { A: acct({ five: 10, week: 99, weekIn: 5 * H, brokenIn: 3 * H }) } }, async (w) => {
+  await until(w, 4 * H)
+  assert.deepEqual([w.state(), told(w)], ['paused', [0, 0, 0, 0]])
+  Object.assign(w.accounts.A, { limitAt: 0, unnamed: true })
+  await until(w, 7 * H)
+  assert.deepEqual(w.by('probe').map((m) => Math.round((m.at - NOW) / H)), [5], 'asked at the end of that week, and refused again')
+  assert.ok(w.agents.some((a) => a.limitStopAt > NOW + 5 * H && !a.refusedReset))
+  w.accounts.A.limitAt = 200
+  await until(w, 30 * H)
+  assert.deepEqual(w.by('probe').map((m) => Math.round((m.at - NOW) / H)), [5, 29])
+  assert.equal(w.state(), 'running')
+  assert.ok(w.agents.every((a) => a.replyAt > NOW + 28 * H))
+})
+
 scene('a login refused once, long before the reset, doesn\'t count for longer than its job does elsewhere: one is asked after the reset all the same', {
   accounts: { A: acct({ five: 10, week: 40, weekIn: OUT, tokenIn: 8 * H }) } }, async (w) => {
   await until(w, H)
