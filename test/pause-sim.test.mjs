@@ -566,7 +566,10 @@ async function simulate(seed, stats, counts) {
       if (stayed > (hop ? HOP_SLACK : 0) + MOVE_SLACK) fail(`${stayed} minutes on ${w.active}, but ${open.length ? open : 'the pool'} can run them: ${JSON.stringify(ids.map((id) => [id, w.windows(id), models.filter((m) => runs(id, m))]))}`)
       // While nobody works the fleet moves for whoever could go on, so a job "could go on" when any login takes it, not only the one in use.
       // Not the pool while the account in use has room for the job: that the network is away is no reason to go there.
-      const nobody = !w.agents.some(atWork), ownTakes = (a) => target(w.active, w.windows(w.active)) && runs(w.active, a.model), another = (a) => nobody && ((w.active !== 'pool' && poolFree(a) && !ownTakes(a)) || (!unread() && open.some((id) => id !== w.active && runs(id, a.model))))
+      // The account's own limit of a model counts once a job was refused for it there: until then nobody can know of it.
+      // Not seen here, though the server remembers it: refused within 30 s of a move, a reply on another login, back again, and then the host goes away.
+      const takes = (a) => runs(w.active, a.model) || (!sawOut(w.active, a.model, w.t) && !w.agents.some((o) => o.refusedOn === w.active && o.refusedModel === a.model && o.refusedReset > w.t))
+      const nobody = !w.agents.some(atWork), ownTakes = (a) => target(w.active, w.windows(w.active)) && takes(a), another = (a) => nobody && ((w.active !== 'pool' && poolFree(a) && !ownTakes(a)) || (!unread() && open.some((id) => id !== w.active && runs(id, a.model))))
       for (const a of w.agents) {
         const stop = a.poolDownAt || a.limitStopAt || (a.offline ? 0 : a.failedAt) || (a.tempStop?.retryAt <= w.t ? a.tempStop.at : 0)
         const here = !(wasOnPool ? w.offline : unread()) && (wasOnPool ? poolServes(a) && (a.poolDownAt || !(a.refusedOn === 'pool' && a.refusedReset > w.t)) : plain.includes(w.active) && runs(w.active, a.model))
@@ -589,7 +592,7 @@ async function simulate(seed, stats, counts) {
           if (n > (paused && wasOnPool ? POOL_SLACK : 0) + GONE_SLACK) fail(`${a.id}, whose process ended ${((w.t - a.endedAt) / H).toFixed(1)} h ago, stands for ${n} minutes with room on ${w.active}${paused ? ' in a pause' : ''}, and the user hasn't been told of it by name`)
           // Cut off by the network: nobody may be left whose request shows that it works, or renews the login's token, so waiting for that can take forever.
           if (a.failedAt > 0 && toldOf(a) && lateFor.get(a.id) !== a.endedAt) { lateFor.set(a.id, a.endedAt); if (toldOf(a) - a.endedAt >= GONE_MOST) allow('namedLate') }
-          const could = wasOnPool ? poolServes(a) : plain.includes(w.active) && runs(w.active, a.model)
+          const could = wasOnPool ? poolServes(a) : plain.includes(w.active) && takes(a)
           const late = a.failedAt > 0 && !a.poolDownAt && !a.limitStopAt && !a.tempStop && could && !paused && w.t - a.endedAt > GONE_MOST && !toldOf(a) ? (goneLate.get(a.id) || 0) + 1 : 0
           if (late) goneLate.set(a.id, late); else goneLate.delete(a.id)
           if (late > GONE_LATE) fail(`${a.id}, which the network cut off and whose process ended ${((w.t - a.endedAt) / H).toFixed(1)} h ago, could run on ${w.active}, and the user hasn't been told of it by name`)
