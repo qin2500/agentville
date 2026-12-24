@@ -1537,7 +1537,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
    * one told to wait, the one asked longest ago, then the one stopped longest (one that limit-resume.mjs just asked stopped
    * last), and only one whose answer is `about` what is out. One refused here until a reset still to come is asked last. Its
    * reply (or refusal) decides the next ticks; `gap`: the least time since the last question. Not while the network is away:
-   * it cut one off here since the last answer, and the API host can't be reached. That host alone may be blocked while the
+   * it cut one off here since the last answer (also one that has ended since), and the API host can't be reached. That host alone may be blocked while the
    * pool works: by itself it holds nothing back, and both together do so for PROBE_HOLD_MS at most, from when the question was
    * due (known from `state`, so also after a restart).
    */
@@ -1546,7 +1546,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     const was = state.probe?.since === login.since ? state.probe : { since: login.since, at: 0, asked: {} }
     const from = Math.max(due, was.at + gap)
     if (at < from) return
-    const cut = up.some((a) => a.netStopAt > Math.max(onLoginFrom(a, login), lastAnswerOn(up, login)))
+    const all = [...up, ...gone], cut = all.some((a) => a.netStopAt > Math.max(onLoginFrom(a, login), lastAnswerOn(all, login)))
     if (cut && at - from < PROBE_HOLD_MS && typeof account.accounts.reachable === 'function' && !(await account.accounts.reachable().catch(() => false))) return
     const rank = (a) => (stoppedOnUse(a) || a.netStopAt > 0 ? 0 : a.bucket === 'building' ? 2 : a.mayWait === 'done' ? 1.5 : 1), stop = (a) => Math.max(refusedAt(a), a.netStopAt || 0)
     const early = (a) => Number(a.refusedReset > at && refusedAt(a) > onLoginFrom(a, login))

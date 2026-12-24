@@ -240,6 +240,20 @@ test('a due probe is held back while the API host is away only if the pool has g
   }
 })
 
+test('the same for one whose process has ended since: its cut-off holds the question back, and its answer lets it out', async () => {
+  const gone = { live: false, liveSince: 0, ended: true }, cut = { netStopAt: NOW - 20 * MIN }, since = NOW - H, due = since + PROBE_EVERY_MS
+  for (const [name, one, other, held] of [
+    ['the one that was cut off', { ...cut, ...gone }, null, true],
+    ['the one that was refused after it', cut, gone, false],
+    ['both', { ...cut, ...gone }, gone, false],
+  ]) {
+    const r = rig({ active: 'pool', agents: [refused('j1', since, null, one), refused('j2', since), ...(other ? [refused('j3', NOW - 10 * MIN, null, other)] : [])], up: false, hooks: { lost: (a) => !a.live } })
+    await r.tick(0)
+    while (r.env.at < due + PROBE_HOLD_MS && !r.whom().length) await r.tick()
+    assert.deepEqual(r.when(), [(held ? due + PROBE_HOLD_MS - NOW : Math.max(0, due - NOW)) / MIN], name)
+  }
+})
+
 test('held back once: the answer to that question, though no reply, lets the next one out as soon as it is due', async () => {
   for (const [name, answer] of [
     ['refused again', (t) => refused('j2', t)],
