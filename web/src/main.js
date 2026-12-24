@@ -23,6 +23,7 @@ import { createBroadcast } from './broadcast.js';
 import { createDock } from './dock.js';
 import { createPeek } from './peek.js';
 import { createZen } from './zen.js';
+import { createPolling } from './polling.js';
 import { keepBarWhole } from './top-bar.js';
 import { createBubbles } from './bubbles.js';
 import { transitions } from './notify.js';
@@ -399,18 +400,11 @@ function ingest(data) {
 }
 const visibleCount = (data, b) => data.counts?.[b] ?? (data.agents || []).filter(a => a.bucket === b && !a.hidden).length;
 
-let timer = 0, inflight = null;
-const BACKOFF = [2000, 5000]; // back soon after the server: a message it is about to send can only be held here
-function schedule() {
-  clearTimeout(timer);
-  const delay = S.status === 'offline'
-    ? BACKOFF[Math.min(S.failures - 3, BACKOFF.length - 1)]
-    : document.hidden ? 15000 : 2000;
-  timer = setTimeout(poll, delay);
-}
+let inflight = null;
+const polling = createPolling({ poll, state: S });
 function poll() {
   if (inflight) return inflight;
-  clearTimeout(timer);
+  polling.stop();
   inflight = (async () => {
     try {
       // The Models view refreshes with every poll while it is showing (no button to press).
@@ -428,12 +422,12 @@ function poll() {
     }
     inflight = null;
     render();
-    schedule();
+    polling.schedule();
   })();
   return inflight;
 }
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden && S.status !== 'offline') poll(); else schedule();
+  if (!document.hidden && S.status !== 'offline') poll(); else polling.schedule();
   village.setActive();
 });
 
