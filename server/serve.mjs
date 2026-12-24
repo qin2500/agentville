@@ -235,6 +235,11 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
   const routeSettings = () => { try { return JSON.parse(fs.readFileSync(routeSettingsFile, 'utf8')) || {} } catch { return {} } }
   /** Seconds an outgoing message waits for the owner before it sends by itself (auto-send.mjs); 0 = always wait. */
   const autoSendSeconds = () => autoSendOf(routeSettings())
+  // For outgoing and for incoming messages, the server's start or the last change of the setting. A waiting message has its
+  // full time again from there: one that came due while the server was off, or while the setting was 0, must not go at once.
+  let sendSince = Date.now(), routeSince = Date.now()
+  /** When the judge's call on an incoming message is carried out (ms), or null: the owner decides. */
+  const deadlineOf = (st) => { const ms = autoMs(); return st?.deadline && ms ? Math.max(st.deadline, routeSince + ms) : null }
   const runHelper = (prompt, o) => helper.run(prompt, { ...o, force: true })
   const isLead = (a) => a.harness === 'claude-code' && !['subagent', 'teammate', 'thread'].includes(a.kind) && !a.hidden
   const oneLine = (t, n) => String(t || '').replace(/[\r\n\t]+/g, ' ').replace(/["`]/g, "'").slice(0, n)
@@ -319,10 +324,10 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
       // Past the deadline: the judge's call is carried out (no deadline when the owner turned it off).
       if (autoMs() > 0) {
         for (const m of mailbox.list({}).filter((x) => ['message', 'reply'].includes(x.kind))) {
-          let st = router.state(m.key)
+          let st = router.state(m.key), deadline = deadlineOf(st)
           // A decision cut off by a restart (judging or sending for over 5 minutes) is decided again.
-          if (['judging', 'sending'].includes(st?.status) && Date.now() - st.at > 5 * 60_000) st = { ...st, status: 'awaiting' }
-          if (st?.status !== 'awaiting' || !st.deadline || Date.now() < st.deadline) continue
+          if (['judging', 'sending'].includes(st?.status) && Date.now() - st.at > 5 * 60_000) { deadline = st.deadline; st = { ...st, status: 'awaiting' } }
+          if (st?.status !== 'awaiting' || !deadline || Date.now() < deadline) continue
           if (st.decision === 'reject') {
             await router.mark(m.key, { ...st, status: 'auto-rejected', reason: st.reason || 'Looks like a troll or a scam' })
             await logFleet({ at: Date.now(), action: 'gateway-route-auto-rejected', results: [{ id: null, ref: m.key }] })
@@ -389,13 +394,13 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
       if (!seconds) return
       const cfg = await gateway.load()
       if (!cfg) return
-      for (const { item, action, why } of dueNow(pendingOut(), seconds)) {
+      for (const { item, action, why } of dueNow(pendingOut(), seconds, Date.now(), sendSince)) {
         if (action === 'hold') {
           if (await mailbox.outbox.hold(item.id, why)) await afterDecision(item, { status: 'held', detail: why }, { auto: true })
           continue
         }
-        // An earlier send in this loop can take seconds; the owner may have reached for the pop-up since.
-        if (pendingOut().find((o) => o.id === item.id)?.paused) continue
+        // An earlier send in this loop can take seconds; the owner may have reached for the pop-up, held it or changed the time since.
+        if (!dueNow(pendingOut().filter((o) => o.id === item.id), autoSendSeconds(), Date.now(), sendSince).length) continue
         const rec = await mailbox.outbox.decide(item.id, 'approved', { auto: true })
         if (!rec) continue // the owner decided meanwhile
         await afterDecision(rec, await sendApproved(rec, cfg), { auto: true })
@@ -413,12 +418,12 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
       if (st?.status !== 'awaiting') continue
       const full = mailbox.get(m.key)
       if (full) awaiting.push({ key: m.key, from: full.from, subject: full.subject, tier: full.tier, body: full.body.slice(0, 4000), receivedAt: m.receivedAt,
-        agentId: st.agentId || agents.find((a) => a.name === st.agentName && isLead(a))?.id || null, agentName: st.agentName || null, deadline: st.deadline,
+        agentId: st.agentId || agents.find((a) => a.name === st.agentName && isLead(a))?.id || null, agentName: st.agentName || null, deadline: deadlineOf(st),
         decision: st.decision || (st.agentName ? 'send' : 'keep'), reason: st.reason || null })
     }
     const sendSecs = autoSendSeconds()
     const outbox = pendingOut().map((o) => ({ id: o.id, kind: o.kind, agentName: o.agentName, to: o.to || null, key: o.key || null, subject: o.subject, body: o.body, createdAt: o.createdAt,
-      autoAt: autoAt(o, sendSecs), paused: Boolean(o.paused), held: Boolean(o.held), heldWhy: o.held && o.heldWhy !== 'owner' ? o.heldWhy : null }))
+      autoAt: autoAt(o, sendSecs, Date.now(), sendSince), paused: Boolean(o.paused), held: Boolean(o.held), heldWhy: o.held && o.heldWhy !== 'owner' ? o.heldWhy : null }))
     const recent = msgs.slice(0, 10).map((m) => {
       const st = router.state(m.key)
       return { key: m.key, from: m.from, subject: m.subject, receivedAt: m.receivedAt, routeStatus: st?.status || null,
@@ -1142,7 +1147,9 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
         const info = terms.info()
         // A plain terminal with an agent inside it: that agent counts as "in the built-in terminal" too.
         const plainList = await plain.status(terms, snap.agents)
-        return send(res, 200, { ...snap, browserOpen: browserOpen.list(), term: { ...info, plain: plainList, running: [...info.running, ...plainList.map((p) => p.agentId).filter(Boolean)] } })
+        // The scan may be the last one: what waits for the owner, and until when, is as of now.
+        await gateway.load().catch(() => null)
+        return send(res, 200, { ...snap, gateway: gatewaySummary(snap.agents), browserOpen: browserOpen.list(), term: { ...info, plain: plainList, running: [...info.running, ...plainList.map((p) => p.agentId).filter(Boolean)] } })
       }
       // The browser panel. Agents and the page may queue a URL; only the page acknowledges one.
       if (url.pathname === '/api/browsers' && req.method === 'GET') {
@@ -1348,7 +1355,7 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
         }
         if (verb === 'route/settings' && req.method === 'POST') {
           if (!ui) return send(res, 403, { error: 'Only the owner can change this, in the Agentville page' })
-          const next = { autoMinutes: autoMinutes(), autoSendSeconds: autoSendSeconds() }
+          const was = { autoMinutes: autoMinutes(), autoSendSeconds: autoSendSeconds() }, next = { ...was }
           if (body?.autoMinutes !== undefined) {
             const n = Number(body.autoMinutes)
             if (!Number.isInteger(n) || n < 0 || n > 1440) return send(res, 400, { error: 'autoMinutes must be a whole number from 0 to 1440' })
@@ -1360,6 +1367,8 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
             next.autoSendSeconds = n
           }
           fs.writeFileSync(routeSettingsFile, JSON.stringify(next), { mode: 0o600 })
+          if (next.autoMinutes !== was.autoMinutes) routeSince = Date.now()
+          if (next.autoSendSeconds !== was.autoSendSeconds) { sendSince = Date.now(); pauses.restart(sendSince) }
           return send(res, 200, next)
         }
         if (verb === 'outbox/hold' && req.method === 'POST') {
@@ -2190,7 +2199,7 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
     aEvery.unref()
     server.on('close', () => clearInterval(aEvery))
   }
-  server.autoSendOutbox = autoSendOutbox // for tests; the timer below calls it every 2 s
+  Object.assign(server, { autoSendOutbox, routeGatewayMail }) // for tests; the timers below call them every 2 s and 10 s
   // Gateway routing: new messages are synced and routed every 10 s (never under test unless a sampler interval is set).
   if (sampleMs) {
     const gFirst = setTimeout(() => routeGatewayMail(), 8000)

@@ -264,7 +264,8 @@ export function createGatewayPopup({ fetchFn = (...a) => fetch(...a), toast, ope
           const was = oc.item;
           oc.item = { ...item, held: item.held || was?.held, autoAt: item.held || was?.held ? null : item.autoAt };
           if (hovering && oc.item.autoAt) {
-            if (was?.left !== undefined) oc.item = { ...oc.item, paused: true, left: was.left };
+            // The server gives the full time again after a restart, or when the setting changes.
+            if (was?.left !== undefined) oc.item = { ...oc.item, paused: true, left: Math.max(was.left, item.autoAt - Date.now()) };
             else { oc.item = pauseItem({ ...oc.item, paused: false }, true); tellPause(true, [oc]); }
           }
           oc.tick();
