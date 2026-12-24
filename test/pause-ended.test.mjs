@@ -8,7 +8,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { createSampler, roomNow } from '../server/autoswitch.mjs'
+import { createSampler, roomNow, STUCK_NOTICE, STUCK_NOTICE_AGAIN_MS } from '../server/autoswitch.mjs'
 import { createLimitResume, stoppedAgents } from '../server/limit-resume.mjs'
 import { createLeftNotice, LEFT_TITLE } from '../server/left-notice.mjs'
 import { createUsagePause, RESUME_TEXT } from '../server/usage-pause.mjs'
@@ -148,3 +148,16 @@ for (const [what, j1, readable] of [['one model\'s limit stopped', stop(RESET, '
     await works(w, 'j2', 5 * H)
     assert.deepEqual(w.after(H).filter(([, x]) => /^to |^pause|j1 |nudged/.test(x)), [])
   })
+
+test('usage may be back, but nobody can try it; then the account can be read again, and its week is used up: "Agents stopped" again 12 hours after that notice', async (t) => {
+  t.mock.method(console, 'warn', () => {})
+  const used = (at) => ({ fiveHour: win(10, at + 3 * H), weekly: win(100, NOW + 5 * DAY) })
+  const w = world(both(RESET), { read: { A: used, B: used }, active: (at) => (at < NOW + 5 * H ? unread() : used(at)) })
+  await w.until(H)
+  w.end('j1', 'j2')
+  await w.until(40 * H)
+  const said = (title) => [...new Set(w.log.filter(([, x]) => x === `j1: ${title}`).map(([m]) => m))]
+  const [tried, ...more] = said(LEFT_TITLE).filter((m) => m >= 60), again = said(STUCK_NOTICE.title).filter((m) => m >= 60)
+  assert.ok(tried >= 240 && tried <= 246 && !more.length, JSON.stringify(w.log))
+  assert.deepEqual([w.pause.holding(), again.length, again[0] - tried, again[1] - again[0]], [true, 2, STUCK_NOTICE_AGAIN_MS / MIN, STUCK_NOTICE_AGAIN_MS / MIN], JSON.stringify(w.log))
+})

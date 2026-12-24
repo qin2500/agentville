@@ -1068,7 +1068,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     if (was && (stuck ? was.free && !again : !was.free)) { was.free = stuck ? 0 : at; changed = true }
     if (was && stops.length && at - was.at < STUCK_JOIN_MS) { Object.assign(was, { to: at, ids: [...new Set([...was.ids, ...stops.map((a) => a.id)])] }); changed = true }
     const known = was && was.why === stuck?.why && !again && at - was.at < STUCK_NOTICE_AGAIN_MS && !(at - was.until > STUCK_JOIN_MS) && stops.every((a) => was.ids.includes(a.id) && !(state.halted && a.replyAt > was.to))
-    if (stuck && !known && !(latest?.pool && state.poolDown) && !state.nobody?.told && at - (was?.at || 0) >= STUCK_NOTICE_EVERY_MS) {
+    if (stuck && !known && !(latest?.pool && state.poolDown) && !(at - state.nobody?.told < STUCK_NOTICE_AGAIN_MS) && at - (was?.at || 0) >= STUCK_NOTICE_EVERY_MS) {
       // With every account out also the resets that the refusals on this login name: no reading may say so yet.
       const since = (await account.lastChangeAt()) || 0, named = state.stuck ? stops.filter((a) => a.limitStopAt > since && !a.refusedModel).map(stopReset) : []
       const until = Math.min(...[stuck.until, latest?.pool && state.poolOut?.until, ...named].filter((x) => x > at))
