@@ -1190,7 +1190,9 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     const up = present(scan)
     // Stopped since the account changed, on either login; and refused on this one (login-evidence.mjs), which alone counts.
     const stops = up.filter((a) => (a.limitStopAt || 0) > since)
-    const refused = up.filter((a) => stateOn(a, login) === 'stopped')
+    // Those that wait and have no process any more count too: what refused them stands until its reset, whoever runs. But only a refusal
+    // of the whole account: one model's limit on such a job moves and pauses nobody, as nobody runs who needs that model. Nor what the pool refused.
+    const refused = [...up, ...lostOf(scan).filter((a) => !refusedFor(a) && !a.poolDownAt)].filter((a) => stateOn(a, login) === 'stopped')
     // Jobs stopped because the login was refused ("Failed to authenticate: this login reached its time limit") since
     // the last change. They count as evidence that the active login is dead only once the credential cache has let go
     // of the previous login (a refusal sooner went out on that one), and only while the active reading isn't a fresh
@@ -1308,8 +1310,8 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     const most = Boolean(model) && !byReading && mostOut(u.id, u, up, at, models.filter((m) => limitAgents.filter((a) => refusedFor(a) === m).every(unsure)))
     const forModel = Boolean(model) && !byReading && !most && !seat.company // only a model's limit, and most agents can go on here
     if (model && !most && hopped(at)) limitAgents = []
-    const limitIds = limitAgents.map((a) => a.id)
-    const base = { enabled: state.enabled, active: u.id, saved: forModel ? saved.filter((id) => !company.has(id)) : saved, activeUsage: eff, limitHit: limitIds.length > 0 || blind, loginExpired, busy: account.isBusy(), lastAutoAt: state.lastAutoAt, poolAvailable: online && !blind && !forModel && await poolOk(at), now: at,
+    const limitIds = limitAgents.filter((a) => a.live).map((a) => a.id) // to be told to go on after a switch
+    const base = { enabled: state.enabled, active: u.id, saved: forModel ? saved.filter((id) => !company.has(id)) : saved, activeUsage: eff, limitHit: limitAgents.length > 0 || blind, loginExpired, busy: account.isBusy(), lastAutoAt: state.lastAutoAt, poolAvailable: online && !blind && !forModel && await poolOk(at), now: at,
       onWork: net.work, quarantine: new Set(list.filter((a) => a.quarantine).map((a) => a.id)), lowPriority: lowOf(list), reserves: reservesOf(list), company, activeCompany: seat.company, extraRose: rose, projectedMs, manual, retryAt: state.retryAt || 0 }
     const info = { active: { id: u.id, fiveHour: eff?.fiveHour?.used ?? null, weekly: eff?.weekly?.used ?? null, ageMs }, limitHit: limitIds, authHit, model }
     const targets = (rows) => targetsOf(usageMap(rows, company, at), up, at, forModel ? models : [])
