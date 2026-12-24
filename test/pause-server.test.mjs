@@ -613,11 +613,11 @@ for (const [what, options, act] of [['an open switch and a switch by hand', {}, 
 
 const isContinue = (x) => x === RESUME_TEXT || x === 'continue'
 /** `n` jobs on the pool: the first two refused, the rest waiting after the pause message. -> the world in that pause, and their ids. */
-async function pausedWorld(t, n) {
+async function pausedWorld(t, n, options = {}) {
   const all = Array.from({ length: n }, (_, i) => `aaaa${String(i + 1).padStart(4, '0')}`)
-  const w = await outWorld(t, { jobs: Object.fromEntries(all.map((short) => [short, MIN])) })
+  const w = await outWorld(t, { jobs: Object.fromEntries(all.map((short) => [short, MIN])), ...options })
   await w.tick()
-  assert.equal(w.server.usagePause.info().agents.length, n)
+  assert.equal(w.server.usagePause.info().agents.filter((a) => all.some((short) => id(short) === a.id)).length, n)
   assert.deepEqual(all.filter((short) => w.got[short].includes(PAUSE_TEXT)), all.slice(2), 'a stopped job is only recorded')
   w.pass(MIN)
   for (const short of all.slice(2)) w.waits(short)
@@ -780,16 +780,28 @@ test('no pause: a job that stopped on a limit and has no process any more is nam
   assert.deepEqual(await rows(), [[J1, own], [J2, own], [J3, `2 agents waited for usage and were not told to continue: ${J1} and ${J2}`]])
 })
 
-test('no pause: not named are a terminal the user closed and a job stopped since its limit', async (t) => {
-  const w = await world(t), term = 'bbbb0001-0000-4000-8000-000000000000'
+test('no pause: a job stopped since its limit is not named', async (t) => {
+  const w = await world(t)
   for (const short of [J1, J2]) w.fails(short, OUT, w.now - 60 * MIN)
   w.ends(J1, 'stopped')
   w.ends(J2)
-  const iso = (ago) => new Date(w.now - ago * MIN).toISOString(), away = 'API Error: Connection refused — a firewall or proxy may be blocking it (ECONNREFUSED)'
-  fs.writeFileSync(path.join(w.home.home, 'projects', '-w', `${term}.jsonl`), [{ type: 'user', timestamp: iso(61), cwd: '/w', message: { role: 'user', content: 'go' } },
-    { type: 'assistant', timestamp: iso(60), isApiErrorMessage: true, message: { role: 'assistant', model: '<synthetic>', stop_reason: 'stop_sequence', content: [{ type: 'text', text: away }] } }].map((r) => JSON.stringify(r)).join('\n') + '\n')
   for (let i = 0; i < 9; i++) { w.pass(MIN); w.reply(J3); await w.tick() }
-  const facts = (await w.server.limitResumeAgents()).find((a) => a.id === `claude-code:${term}`)
-  assert.ok(facts && !facts.live && facts.netStopAt > 0, 'its last request failed, and others got replies since')
   assert.deepEqual((await w.notice(LEFT_TITLE)).map(([short]) => short).sort(), [J2, J3])
+})
+
+test('a session in a terminal that the user closes during the pause is not named', async (t) => {
+  const term = 'bbbb0001-0000-4000-8000-000000000000', name = (w, dir, ext) => path.join(w.home.home, dir, `${term}.${ext}`)
+  const { w, all, lift, minutes } = await pausedWorld(t, 4, { before: (w) => {
+    const iso = (ago) => new Date(w.now - ago * MIN).toISOString()
+    fs.writeFileSync(name(w, 'projects/-w', 'jsonl'), [{ type: 'user', timestamp: iso(31), cwd: '/w', message: { role: 'user', content: 'go' } },
+      { type: 'assistant', timestamp: iso(30), message: { role: 'assistant', model: 'claude-opus-5-5', stop_reason: 'end_turn', content: [{ type: 'text', text: 'Done.' }] } }].map((r) => JSON.stringify(r)).join('\n') + '\n')
+    fs.writeFileSync(name(w, 'sessions', 'json'), JSON.stringify({ pid: LIVE_PID, sessionId: term, kind: 'interactive', status: 'idle', startedAt: w.since + MIN }))
+  } })
+  assert.ok(w.server.usagePause.info().agents.some((a) => a.id === `claude-code:${term}`), 'it waits like the jobs')
+  fs.rmSync(name(w, 'sessions', 'json'))
+  w.ends(all[3])
+  await lift()
+  await minutes(ANSWER_MS / MIN + 2)
+  const rows = (await w.agents()).filter((a) => a.notice?.title === LEFT_TITLE)
+  assert.ok(rows.some((a) => a.jobId === all[3]) && !rows.some((a) => a.id === `claude-code:${term}`))
 })
