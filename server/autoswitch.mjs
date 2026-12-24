@@ -1122,15 +1122,18 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     return true
   }
 
+  /** Tells those that stopped soon after the last change to go on here, if this tick moves nobody (decideTick); `quiet`: `state.last` keeps the failed move. */
+  let tellHere = null
   /** One sample and decision, then the "nowhere to go" state (info().blocked) kept in step with it. */
   async function tick() {
     asking = null; away = false
     nobodyBefore = nobodySince; nobodySince = 0
     // Restarts of the last switch that a crash or a failure left undone, also with auto-switch off (account.mjs).
     if (typeof account.resumeRestarts === 'function') try { await account.resumeRestarts(await agents()) } catch (e) { console.error(`restarts: ${e?.code || 'failed'}`) }
-    seatSeen = null
+    seatSeen = null; tellHere = null
     const d = await decideTick()
     seatOld = seatSeen
+    if (tellHere && !switched(d) && !d.blocked) await tellHere(Boolean(d.result)) // blocked: they wait for the pause to end, like the others
     await noteBlocked(d)
     await noteRan(now())
     if (asking && d.action !== 'switch') await askOne(asking)
@@ -1259,7 +1262,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
    * after that "continue": restart at the next turn boundary (account.respawnStale, given these fresh agents),
    * then "continue" once the restart is done. `state.stale`: { for: since, nudged: { id: at }, respawned: [id] }.
    */
-  async function staleLogin(stopped, since, at, active) {
+  async function staleLogin(stopped, since, at, active, quiet = false) {
     const stopAt = (a) => Math.max(a.limitStopAt || 0, a.authStopAt || 0)
     if (state.stale?.for !== since) state.stale = { for: since, nudged: {}, respawned: [] }
     const st = state.stale
@@ -1286,7 +1289,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
         }
       } catch { /* left for the user: it shows as stopped on the limit */ }
     }
-    if (nudged || respawned) state.last = { at, from: active, to: active, why: 'stale_login', nudged, respawned, fromLabel: '', toLabel: '' }
+    if ((nudged || respawned) && !quiet) state.last = { at, from: active, to: active, why: 'stale_login', nudged, respawned, fromLabel: '', toLabel: '' }
     await save()
   }
 
@@ -1456,8 +1459,14 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     // Told already but without a reply yet, such a job has no stop any more, only the refusal: that doesn't count either.
     if ((staleStops.length || staleAuth.length || limitAgents.length) && change && !change.viaPool && at - since <= STALE_LOGIN_MS && !isHolding()
       && !(eff?.fiveHour?.used >= T.SWITCH_AT) && !(eff?.weekly?.used >= Math.max(T.SWITCH_AT, 100 - FALLBACK_MIN_ROOM))) { // the week: also one taken as a fallback
-      if ((staleStops.length || staleAuth.length) && at - since >= CRED_CACHE_MS) await staleLogin([...staleStops, ...staleAuth], since, at, u.id)
-      limitAgents = limitAgents.filter((a) => refusedFor(a) || own(a))
+      // One refusal that is surely this account's says that it is full: nobody is told to go on here, also not those whose refusal names no
+      // reset. They all go on after the move. When there is none, `tick` tells them as ever.
+      const stale = [...staleStops, ...staleAuth], full = limitAgents.some(own)
+      if (stale.length && at - since >= CRED_CACHE_MS) {
+        if (full) tellHere = (quiet) => staleLogin(stale, since, at, u.id, quiet)
+        else await staleLogin(stale, since, at, u.id)
+      }
+      limitAgents = full ? [...new Set([...limitAgents, ...stale])] : limitAgents.filter((a) => refusedFor(a) || own(a))
     }
     const byReading = blind || loginExpired || Boolean(hardOut(reserveFor(eff, u.id, lowOf(list), company, reservesOf(list), seat.company), false, tuning))
     if (!limitAgents.length) limitAgents = ended

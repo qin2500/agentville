@@ -96,13 +96,13 @@ function rig(t, { usage, active = 'A', meta = {}, pool = false, network = null, 
   const move = (to, auto) => { s.active = to; s.changeAt = s.t; line({ at: s.t, auto, ...(to === 'pool' ? { to: 'pool' } : { account: to }) }) }
   const account = {
     profile: async () => (s.active === 'pool' ? 'pool' : 'acct'), lastChangeAt: async () => s.changeAt, isBusy: () => false, poolAvailable: () => pool,
-    async switchTo({ to }) { s.went.push(to); s.t += 5e3; move(to, true); return { restored: false, results: [] } },
+    async switchTo({ to }) { s.went.push(to); if (s.fail) throw Object.assign(new Error('Switch failed'), { status: 500 }); s.t += 5e3; move(to, true); return { restored: false, results: [] } },
     accounts: {
       activeUsage: async () => ({ saved: true, ...read(s.active) }), load: async () => Object.keys(usage).map((id) => ({ id, label: `acct ${id}`, orgKind: 'personal', ...meta[id] })), list: async () => ({ active: s.active }),
       cachedUsage: () => new Map(Object.entries(s.last)), usage: async (o) => ({ accounts: Object.keys(s.real).map((id) => (o?.fresh || !s.last[id] || s.t - s.last[id].receivedAt >= 5 * MIN ? read(id) : { id, ...s.last[id] })) }),
     },
   }
-  s.sampler = createSampler({ dataDir, account, network, agents: async () => s.agents, nudge: async (ids) => { s.told.push(...ids); return ids }, now: () => s.t, sleep: async () => {} })
+  s.sampler = createSampler({ dataDir, account, network, agents: async () => s.agents, nudge: async (ids) => { s.told.push(...ids); s.onTell?.(ids); return ids }, now: () => s.t, sleep: async () => {} })
   s.tick = async (ms = MIN) => { const d = await s.sampler.tick(); s.t += ms; return d }
   s.byHand = (id) => move(id, undefined)
   s.undo = (id) => { s.active = id; s.changeAt = s.t; line({ at: s.t, action: 'undo', profile: 'personal' }) }
@@ -192,6 +192,42 @@ test("a refusal by the login before, or one that can't be told apart, is still n
     assert.deepEqual([s.active, s.went.length, s.told], ['B', 1, ['a', 'b']], name)
     assert.ok(s.state().levels.B.fiveHour.used < 100, `${name}: nor does it say that B is full`)
   }
+})
+
+test('one refusal names this account\'s reset, another names none: the fleet moves, and both are told once, after the move', async (t) => {
+  for (const secs of [20, 90, 240]) for (const [name, b] of [['no word of a reset', null], ["the other account's", NOW + 3 * H]]) {
+    const s = rig(t, { usage: { A: u(97, 20), B: other(16, 50), C: third(10, 60) } })
+    await s.tick(5e3); assert.equal(s.active, 'B'); s.went.length = 0
+    while (s.t - s.changeAt < secs * 1e3) await s.tick(Math.min(30e3, secs * 1e3 - (s.t - s.changeAt)))
+    s.held.add('B'); s.refuse(NOW + 2 * H, s.t - 2e3, [s.agents[0]]); s.refuse(b, s.t - 1e3, [s.agents[1]])
+    const told = []; s.onTell = (ids) => told.push([s.active, ...ids])
+    await s.tick()
+    assert.deepEqual([s.went, told.map(([on, ...ids]) => [on, ...ids.sort()])], [['C'], [['C', 'a', 'b']]], `${name}, after ${secs} s`)
+    s.goOn(); await s.tick(); await s.tick()
+    assert.deepEqual([s.active, told.length], ['C', 1], `${name}, after ${secs} s: once`)
+  }
+})
+
+test('the same without a move: off or the move fails, and it is told here as ever; nowhere to go, and it waits like the others', async (t) => {
+  const scene = async (o, rest) => {
+    const s = rig(t, { usage: { A: u(97, 20), B: other(16, 50), ...rest } })
+    await s.tick(5e3); assert.equal(s.active, 'B'); s.went.length = 0
+    if (o.off) await s.sampler.setEnabled(false)
+    s.fail = o.fail
+    while (s.t - s.changeAt < 90e3) await s.tick(20e3)
+    s.held.add('B'); s.refuse(NOW + 2 * H, s.t - 2e3, [s.agents[0]]); s.refuse(null, s.t - 1e3, [s.agents[1]])
+    const d = await s.tick(); await s.tick()
+    return { s, d }
+  }
+  const off = await scene({ off: true }, { C: third(10, 60) })
+  assert.deepEqual([off.s.went, off.s.told], [[], ['b']])
+  const fail = await scene({ fail: true }, { C: third(10, 60) })
+  assert.deepEqual([fail.s.told, (await fail.s.sampler.info()).last.error], [['b'], 'Switch failed'])
+  const none = await scene({}, { C: third(100, 60) })
+  assert.deepEqual([none.s.went, none.s.told, Boolean(none.d.blocked)], [[], [], true])
+  assert.equal(await none.s.sampler.over(none.s.agents[1]), 0)
+  none.s.t = NOW + 2 * H + MIN; none.s.held.clear(); none.s.real.B = other(2, 50); none.s.real.B.fiveHour.resetsAt = NOW + 7 * H; await none.s.tick()
+  for (const a of none.s.agents) assert.ok(await none.s.sampler.over(a) > 0, `${a.id}: the safety net (limit-resume.mjs) may tell it now`)
 })
 
 test('two switches by hand within a minute: the log says which account was active before this one', async (t) => {
