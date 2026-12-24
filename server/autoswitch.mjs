@@ -1342,15 +1342,27 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
   }
 
   /**
-   * The pool can't sign in to its own accounts: one notice until somebody gets another answer there, a reply or a used-up quota
-   * (back on it after a while on an account, nobody has yet). Only its administrator can fix that.
+   * The pool can't sign in to its own accounts: one notice, as only its administrator can fix that. The outage lasts, without a
+   * second one, as long as one of the agents it refused has had no other answer there, a reply or a used-up quota
+   * (`state.poolDownFor`, id -> its last refusal, for POOL_STOP_MS). Others may get replies meanwhile, as the pool can have lost
+   * only some of its accounts; and back on it after a while on an account, nobody has had an answer yet. But when the whole pool
+   * is out (`state.poolOut`) nobody works, and no other notice is raised over this one (afterTick): the user must have heard of it
+   * since the last reply there, and back on the pool within POOL_STOP_MS before (`state.poolDownNoticeAt`), or hears of it again.
    */
   async function poolDown(up, login) {
-    const stopped = up.some((a) => a.poolDownAt > Math.max(onLoginFrom(a, login), lastReplyOn(up, login)))
-    if (Boolean(state.poolDown) === stopped || !(stopped || lastReplyOn(up, login) || up.some((a) => refusedAt(a) > onLoginFrom(a, login)))) return
+    const at = now(), before = state.poolDownFor || {}, here = (a, t) => (t > onLoginFrom(a, login) ? t : 0), down = (a) => here(a, a.poolDownAt) > 0
+    const answer = (a) => Math.max(lastReplyOn([a], login), down(a) ? 0 : here(a, refusedAt(a)))
+    const stopped = up.some((a) => down(a) && a.poolDownAt > lastReplyOn(up, login))
+    const waits = (a) => at - before[a.id] < POOL_STOP_MS && answer(a) <= before[a.id], same = up.some(waits)
+    const told = lastReplyOn(up, login) > state.poolDownNoticeAt ? undefined : state.poolDownNoticeAt
+    const news = stopped && (state.poolDown || same ? Boolean(state.poolOut) && !(login.since - told < POOL_STOP_MS) : true)
+    const next = stopped || same ? Object.fromEntries(up.filter((a) => down(a) || waits(a)).map((a) => [a.id, down(a) ? a.poolDownAt : before[a.id]])) : undefined
+    if (!news && Boolean(state.poolDown) === stopped && state.poolDownNoticeAt === told && JSON.stringify(state.poolDownFor) === JSON.stringify(next)) return
     state.poolDown = stopped || undefined
+    state.poolDownFor = next
+    state.poolDownNoticeAt = news ? at : told
     await save()
-    if (stopped && notice) await raiseNotice(POOL_DOWN_NOTICE, [], await agents())
+    if (news && notice) await raiseNotice(POOL_DOWN_NOTICE, [], await agents())
   }
 
   /**

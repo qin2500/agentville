@@ -276,7 +276,7 @@ const refused = (id, at, reset = null, extra = {}) => { const model = extra.repl
 /** The sampler on the pool with these agents; `probed`: whom it asked, `notices`: what it said. */
 function onThePool(agents, extra = {}) {
   const probed = [], notices = []
-  const r = rig({ active: 'pool', profile: 'pool', list: LIST, usage: ALL_OUT, agents, ...extra, sampler: { probe: async (id) => { probed.push(id.slice(12)); return extra.reach?.(id) ?? true }, notice: async (ids, n) => { notices.push({ ids, ...n }); return ids } } })
+  const r = rig({ active: 'pool', profile: 'pool', list: LIST, usage: ALL_OUT, agents, ...extra, sampler: { probe: async (id) => { probed.push(id.slice(12)); return extra.reach?.(id) ?? true }, notice: async (ids, n) => { notices.push({ ids, at: r.env.at, ...n }); return ids } } })
   /** One tick `ms` later. -> [the pool is out, the fleet has nowhere to go] */
   r.tick = async (ms = 0) => { r.env.at += ms; await r.sampler.tick(); return [r.sampler.reading().out, Boolean((await r.sampler.info()).blocked)] }
   return { ...r, probed, notices }
@@ -417,8 +417,15 @@ test('the pool cannot sign in to its own accounts: out like one that refuses eve
     assert.equal(await r.sampler.over(j1), true, 'it may go on')
     assert.deepEqual(r.notices.map((n) => n.title), ['Pool needs its administrator'], 'and none over it that says less')
     j1.poolDownAt = r.env.at
+    assert.deepEqual([await r.tick(MIN), r.notices.length], [[false, false], 1], 'the other may still get replies')
+    assert.deepEqual([await r.tick(5 * MIN), r.notices.length], [[true, true], 2], 'it is out again, after a reply')
+    j1.replyAt = r.env.at
     await r.tick(MIN)
-    assert.equal(r.notices.length, 2, 'it worked in between: a new one')
+    j1.poolDownAt = r.env.at
+    await r.tick(MIN)
+    assert.equal(r.notices.length, 3, 'it worked in between: a new one')
+    await r.tick(6 * H)
+    assert.equal(r.notices.length, 3, 'nobody got anything else since')
   } finally { r.done() }
 })
 
@@ -446,7 +453,7 @@ test('back on a pool that could not sign in: no second notice until somebody got
       const S = r.env.at += H // off it and on it again meanwhile
       r.env.changeAt = S
       fs.appendFileSync(path.join(r.dataDir, 'account-log.jsonl'), [{ at: S - 30 * MIN, to: 'personal' }, { at: S, from: 'personal', to: 'pool' }].map((e) => JSON.stringify({ action: 'switch', auto: true, restart: { jobs: ['j1'], profile: true }, ...e }) + '\n').join(''))
-      r.env.agents = [job('j1', { bucket: 'building', liveSince: S + MIN, replyAt: NOW - H })]
+      r.env.agents = [job('j1', { bucket: 'building', liveSince: S + MIN, replyAt: S - 20 * MIN, refusals: [S - 10 * MIN] })] // on the account
       await r.tick(2 * MIN)
       answer(r.env.agents[0], S + 3 * MIN)
       await r.tick(2 * MIN)
@@ -454,6 +461,80 @@ test('back on a pool that could not sign in: no second notice until somebody got
       await r.tick(2 * MIN)
       assert.equal(r.notices.filter((n) => n.title === 'Pool needs its administrator').length, notices, name)
     } finally { r.done() }
+  }
+})
+
+test('the pool cannot sign in to some of its accounts: one notice while the others work, until the agents it refused get another answer', async () => {
+  const down = (id, at, extra) => job(id, { bucket: 'stalled', replyAt: NOW - 2 * H, poolDownAt: at, ...extra }), answering = (id) => job(id, { bucket: 'building', replyAt: NOW - 2 * H })
+  const works = (at) => job('w', { bucket: 'building', replyAt: at })
+  for (const [name, after, notices, last = 'j1'] of [
+    ['still refused', (at) => [down('j1', at), down('j2', at)], 1], ['one of them', (at) => [down('j1', at), job('j2', { replyAt: at })], 1],
+    ['both got a reply, then refused again', (at) => [down('j1', at, { replyAt: at - 1 }), down('j2', at, { replyAt: at - 1 })], 2],
+    ['a used-up quota for the one, the other is gone, then a new refusal', (at) => [refused('j1', at - 1, at + H, { replyAt: NOW - 2 * H }), down('j3', at)], 2, 'j3']]) {
+    const r = onThePool([down('j1', NOW - 1), down('j2', NOW - 1), works(NOW - MIN)])
+    try {
+      await r.tick()
+      r.env.agents[2] = works(NOW + 1)
+      await r.tick(29 * MIN)
+      r.env.agents = [answering('j1'), answering('j2'), works(r.env.at)]
+      await r.tick(MIN)
+      r.env.agents = [...after(r.env.at + 1000), works(r.env.at)]
+      await r.tick(MIN)
+      assert.deepEqual(r.notices.map((n) => n.title), Array(notices).fill('Pool needs its administrator'), name)
+      for (let i = 0; i < 3; i++) { // refused again every 3 h, once just after the last reply of the others
+        r.env.agents = [answering(last), works(r.env.at + 3 * H)]
+        await r.tick(3 * H)
+        r.env.agents = [down(last, r.env.at + 1), works(r.env.at)]
+        await r.tick(MIN)
+      }
+      assert.equal(r.notices.length, notices, `${name}: the same outage`)
+      r.env.agents[1] = works(r.env.at)
+      await r.tick(MIN)
+      r.env.agents.push(down('j4', r.env.at + 5 * H))
+      await r.tick(5 * H)
+      assert.equal(r.notices.length, notices + 1, `${name}: 5 h later`)
+    } finally { r.done() }
+  }
+})
+
+test('the whole pool cannot sign in: nobody works, so the user has heard of it since the last reply there, or hears of it now', async () => {
+  const jobs = (at) => ['j1', 'j2', 'j3'].map((id) => ({ id, at })), out = (r, list, old = NOW - 9 * H) => { r.env.agents = list.map(({ id, at }) => job(id, { bucket: 'stalled', replyAt: old, poolDownAt: at })) }
+  const run = async (body) => {
+    const r = onThePool([job('j1')])
+    /** One tick a minute until `to`; everybody but `silent` gets replies. */
+    r.work = async (to, silent = []) => { while (r.env.at < to) { for (const a of r.env.agents) if (!silent.includes(a.id.slice(12))) Object.assign(a, { replyAt: r.env.at + 1000, poolDownAt: 0, bucket: 'building' }); await r.tick(MIN) } }
+    try { await body(r); return r.notices.map((n) => [n.title, (n.at - NOW) / MIN]) } finally { r.done() }
+  }
+  const told = (...at) => at.map((x) => ['Pool needs its administrator', x])
+  assert.deepEqual(await run(async (r) => {
+    out(r, jobs(NOW - 1))
+    for (let i = 0; i < 30; i++) await r.tick(i && MIN)
+    await r.work(NOW + 119 * MIN, ['j3'])
+    out(r, jobs(NOW + 119 * MIN + 1), NOW + 119 * MIN)
+    r.env.agents[2].replyAt = NOW - 9 * H
+    for (let i = 0; i < 30; i++) await r.tick(MIN)
+  }), told(0, 120), 'fixed, then out again, and one never got an answer')
+  assert.deepEqual(await run(async (r) => {
+    out(r, jobs(NOW - 1))
+    Object.assign(r.env.agents[0], { replyAt: NOW - MIN, poolDownAt: 0, bucket: 'building' })
+    Object.assign(r.env.agents[1], { replyAt: NOW - MIN, poolDownAt: 0, bucket: 'building' })
+    await r.tick()
+    await r.work(NOW + 179 * MIN, ['j3'])
+    out(r, jobs(NOW + 179 * MIN + 1), NOW + 179 * MIN)
+    for (let i = 0; i < 30; i++) await r.tick(MIN)
+  }), told(0, 180), 'one refused, 3 h later all of them')
+  for (const [back, fixed, ...at] of [[2, false, 0], [5, false, 0, 301], [2, true, 0, 121]]) {
+    assert.deepEqual(await run(async (r) => {
+      out(r, jobs(NOW - 1))
+      await r.tick()
+      if (fixed) await r.work(NOW + H, ['j3'])
+      const S = r.env.changeAt = NOW + back * H
+      fs.appendFileSync(path.join(r.dataDir, 'account-log.jsonl'), [{ at: S - 30 * MIN, to: 'personal' }, { at: S, from: 'personal', to: 'pool' }].map((e) => JSON.stringify({ action: 'switch', auto: true, restart: { jobs: ['j1', 'j2', 'j3'], profile: true }, ...e }) + '\n').join(''))
+      out(r, jobs(S + 30_000), S - H)
+      for (const a of r.env.agents) a.liveSince = S + 1000
+      r.env.at = S
+      for (let i = 0; i < 30; i++) await r.tick(MIN)
+    }), told(...at), `left ${fixed ? 'after' : 'during'} the outage, back ${back} h after it began, refused before the first look`)
   }
 })
 
