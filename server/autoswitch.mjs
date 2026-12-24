@@ -1040,9 +1040,10 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     // Known: an outage the last notice was about, and the reset it named isn't over. Not after somewhere to go that somebody worked on
     // (`free`: since when there was; a turn that was still under way at the notice shows nothing), for another reason, or for
     // an agent that wasn't there. With every account out the agents are told to wait, so they are all meant, stopped or not.
-    // With a model out only those stopped on it are, until they get a reply: the others work all the time, and a switch lifts it
-    // until these are refused again. One from the future is none (the clock was set back).
-    const live = (await scanned()).filter((a) => a.live && a.bucket !== 'resting'), stops = stuck ? live.filter(isStopped) : [], was = state.stuckNotice?.at <= at ? state.stuckNotice : null
+    // With a model out only those stopped on a model's limit are, not one that the network or a throttle stopped, until they get a
+    // reply: the others work all the time, and a switch lifts it until these are refused again. One from the future is none (the
+    // clock was set back).
+    const live = (await scanned()).filter((a) => a.live && a.bucket !== 'resting'), stops = stuck ? live.filter(state.stuck ? isStopped : (a) => a.limitStopAt > 0 && refusedFor(a)) : [], was = state.stuckNotice?.at <= at ? state.stuckNotice : null
     const again = state.stuck && was?.free > 0 && live.some((a) => a.replyAt > was.free)
     if (was && (stuck ? was.free && !again : !was.free)) { was.free = stuck ? 0 : at; changed = true }
     if (was && stops.length && at - was.at < STUCK_JOIN_MS) { Object.assign(was, { to: at, ids: [...new Set([...was.ids, ...stops.map((a) => a.id)])] }); changed = true }

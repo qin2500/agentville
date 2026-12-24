@@ -742,6 +742,25 @@ test('a model is out on every account for a day, and the fleet moves every 90 mi
   assert.ok(at[1] - at[0] >= AGAIN && at[1] - at[0] <= AGAIN + 90, `${at}`)
 })
 
+test('a model is out, and the network, a throttle or the pool\'s login stops the others now and then: no news about the model; one more job stopped on it is', async () => {
+  for (const [name, stop] of [['the network', (at) => ({ netStopAt: at })], ['a throttle', (at) => ({ tempStop: { at, retryAt: at + 5 * MIN, answered: true } })], ['the login', (at) => ({ poolDownAt: at })]]) {
+    const r = await nowhere('model')
+    const others = (extra = {}) => { r.env.agents = [...r.env.agents.slice(0, 2), ...['j3', 'j4', 'j5'].map((id) => job(id, { replyModel: 'sonnet', replyAt: r.env.at, ...extra }))] }
+    for (const m of [160, 350, 520, 600]) {
+      while (r.env.at < r.from + m * MIN) { others(); await r.tick(10 * MIN) }
+      const at = r.env.at
+      others({ bucket: 'stalled', replyAt: at - MIN, ...stop(at) })
+      await r.tick(0)
+      await r.tick(10 * MIN)
+    }
+    assert.deepEqual(r.said(), [0], name)
+    others()
+    r.stop('j6')
+    await r.tick(0)
+    assert.equal(r.said().length, 2, `${name}: a third one is stopped on the model`)
+  }
+})
+
 test('every account is out by the refusals, and no reading says so yet: the notice names the reset that they name, not one from a login left since', async () => {
   const week = (used, ms) => ({ fiveHour: win(10, NOW + 3 * H), weekly: win(used, NOW + ms) }), late = week(100, 4 * DAY), soon = NOW + 2 * H, said = {}, want = {}
   for (const [name, reading, others, at, named] of [
