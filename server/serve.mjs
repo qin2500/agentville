@@ -736,7 +736,7 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
   // two: the hand-back (Undo) when it was handed off and stopped, usage-pause otherwise.
   const usagePause = createUsagePause({ dataDir, selfId: selfId(),
     agents: async () => (await snapshot()).agents.map(withPrivate),
-    toldAt: (id) => limitResume.info().told[id] || 0, early: (a) => sampler.early(a),
+    toldAt: (id) => limitResume.info().told[id] || 0, early: (a) => sampler.early(a), namesLater: (a) => limitResume.namesLater(a),
     covered: (id) => Boolean(handoffs?.covers(id)),
     owner: (id, since) => (handoffs?.resumeOwner ? handoffs.resumeOwner(id, since) : 'pause'),
     blocked: async () => (await sampler.info()).blocked,

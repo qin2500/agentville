@@ -178,6 +178,10 @@ export function createLimitResume({ dataDir, agents, canRequest, readingAt = () 
     if (ids?.length) await save().catch(() => {})
   }
 
+  /** Will `a`, a job without a process, be named from here (`onLeft`) after the reset that its refusal names, which is still ahead? */
+  const namesLater = (a) => state.enabled && stopReset(a) > now()
+    && stoppedAgents([a], { told: state.told, now: now(), selfId, ended: true }).some((x) => !(state.left[x.id] >= x.stopAt) && ownerOf(x.id, x.stopAt) === 'pause')
+
   /** Of these agents, the ones that may get an automatic "continue" now (see the top of this file). Never throws. */
   async function gate(ids) {
     const t = now(), byId = new Map((await list(true)).map((a) => [a.id, a]))
@@ -336,5 +340,5 @@ export function createLimitResume({ dataDir, agents, canRequest, readingAt = () 
     await save()
     return info()
   }
-  return { tick, gate, count, noteSent, noteLeft, unnote, noting, info, setEnabled }
+  return { tick, gate, count, noteSent, noteLeft, namesLater, unnote, noting, info, setEnabled }
 }

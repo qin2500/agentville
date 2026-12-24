@@ -1053,6 +1053,26 @@ test('nor on the session Agentville runs in, while that one is hidden: it used t
   } finally { w.done() }
 })
 
+test('namesLater: only a job that is really named from here after its reset', async () => {
+  const gone = (x = {}) => limitJob('a', T0 - H, T0 + 3 * H, { live: false, ended: true, ...x })
+  for (const [name, job, set, yes, extra] of [
+    ['its reset is ahead', gone(), null, true],
+    ['its reset has passed', limitJob('a', T0 - 5 * H, T0 - H, { live: false, ended: true }), null, false],
+    ['it names no reset', limitJob('a', T0 - H, null, { live: false, ended: true }), null, false],
+    ['switched off', gone(), (lr) => lr.setEnabled(false), false],
+    ['named already', gone(), (lr) => lr.noteLeft(['claude-code:a']), false],
+    ['told to continue since', gone(), (lr) => lr.noteSent(['claude-code:a'], T0), false],
+    ['stopped by the user since', gone({ stoppedAt: T0 }), null, false],
+    ['it still runs', gone({ live: true, ended: false }), null, false],
+    ['a handoff has it', gone(), null, false, { owner: () => 'handoff' }],
+  ]) {
+    const w = resumeAged([job], extra)
+    await set?.(w.lr)
+    assert.equal(w.lr.namesLater(job), yes, name)
+    if (yes) { while (w.t < T0 + 3 * H - 2 * MIN) await w.tick(); assert.deepEqual(w.left, []); for (let i = 0; i < 9; i++) await w.tick(); assert.equal(w.left.length, 1, 'and it is') }
+  }
+})
+
 test('a stopped job without a process is not named while it is hidden or a handoff has it', async () => {
   const gone = (id, x = {}) => limitJob(id, T0 - H, null, { live: false, ended: true, ...x }), w = resumeAged([gone('a'), gone('b', { hidden: true }), gone('c')], { owner: (id) => (id.endsWith(':c') ? 'handoff' : 'pause') })
   for (let i = 0; i < 9; i++) await w.tick()

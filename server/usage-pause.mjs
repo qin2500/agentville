@@ -141,12 +141,13 @@ const fresh = () => ({ state: 'running', since: null, until: null, reason: null,
  * active account has room; `log(entry)`: one fleet-log line (object, ids and statuses only); `selfId`:
  * Agentville's own agent id; `sleep(ms)`: for the resume stagger (tests pass a fake); `toldAt(id)`: when that agent last
  * got a "continue" from any path (limit-resume.mjs), 0 for never; `early(agent)`: a "continue" now would be lost or refused
- * (autoswitch.mjs); `onLeft([{ id, name }])`: these waited for the end of the pause and aren't told to go on -> the ids that are
- * dealt with (the others are tried again at the next tick).
+ * (autoswitch.mjs); `namesLater(agent)`: limit-resume.mjs names that one itself, once its own limit is reset;
+ * `onLeft([{ id, name }])`: these waited for the end of the pause and aren't told to go on -> the ids that are dealt with
+ * (the others are tried again at the next tick).
  */
 export function createUsagePause({ dataDir, provider = 'claude', file: fileName = 'usage-pause.json', text = {}, agents, blocked, deliverTo, canRequest, log = () => {}, now = Date.now, selfId = null,
   staggerMs = STAGGER_MS, sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
-  covered = () => false, owner = () => 'pause', toldAt = () => 0, early = () => false, deferMaxMs = DEFER_MAX_MS, onLeft = (list) => list.map((a) => a.id) }) {
+  covered = () => false, owner = () => 'pause', toldAt = () => 0, early = () => false, namesLater = () => false, deferMaxMs = DEFER_MAX_MS, onLeft = (list) => list.map((a) => a.id) }) {
   const file = path.join(dataDir, fileName)
   const pauseText = text.pause ?? PAUSE_TEXT, resumeText = text.resume ?? RESUME_TEXT
   let state = loadSync()
@@ -325,7 +326,7 @@ export function createUsagePause({ dataDir, provider = 'claude', file: fileName 
       current ??= await list()
       const ok = resumeTargets({ agents: [d], resumed: [] }, current, selfId, provider).length > 0
       const x = current.find((a) => a.id === d.id)
-      if (!ok) { if (ended(x, d.since)) leave(d, d.since); await save(); results.push({ id: d.id, status: 'skipped' }); continue }
+      if (!ok) { if (ended(x, d.since) && !namesLater(x)) leave(d, d.since); await save(); results.push({ id: d.id, status: 'skipped' }); continue }
       if (results.some((r) => r.status === 'sent' || r.status === 'failed') && staggerMs > 0) await sleep(staggerMs)
       // Removed from `deferred` and saved before the send: a restart in between skips it rather than sending it twice.
       await save()

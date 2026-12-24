@@ -865,3 +865,27 @@ test('the next notice does not name again one that the user has stopped since th
   for (let i = 0; i < 9; i++) { w.pass(MIN); w.reply(all[6]); await w.tick() }
   assert.equal(await named(), `2 agents waited for usage and were not told to continue: ${two} and ${late}`)
 })
+
+for (const [how, act, early] of [['', () => {}], [', also over a restart of Agentville between the two', (w) => w.restart()], [', but at the end of the pause if nobody else would name it', (w) => w.server.limitResume.setEnabled(false), true]]) {
+  test(`a job without a process whose model is reset hours after the others is named once that has passed${how}`, async (t) => {
+    const { w, all, lift, minutes } = await pausedWorld(t, 5), model = all[4], named = async () => (await w.notice(LEFT_TITLE)).some(([short]) => short === model)
+    w.fails(model, 'API Error: Request rejected (429) · [example/cc/claude-sonnet-0-0] Quota exhausted for cc/claude-sonnet-0-0 (reset after 4h)')
+    const reset = w.now + 4 * H
+    w.ends(model)
+    if (early) await act(w)
+    await lift()
+    await minutes(ANSWER_MS / MIN + 3)
+    assert.equal(await named(), early === true)
+    if (!early) await act(w)
+    const at = (await w.notice(LEFT_TITLE)).map((x) => x[2])
+    while (w.now + 25 * MIN < reset) { w.pass(20 * MIN); await minutes(1); assert.equal(await named(), early === true, 'its model is still out') }
+    w.pass(reset - w.now)
+    await minutes(ANSWER_MS / MIN + 3)
+    const told = await w.notice(LEFT_TITLE)
+    assert.ok(await named())
+    if (early) assert.deepEqual(told.map((x) => x[2]), at)
+    await minutes(30)
+    assert.deepEqual(await w.notice(LEFT_TITLE), told, 'once')
+    assert.ok(told.every(([, message]) => /^(Waited|aaaa0005 waited) for usage /.test(message)))
+  })
+}
