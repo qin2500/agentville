@@ -892,7 +892,8 @@ function hiddenHTML() {
 async function unhide(ids, btn) {
   btn.disabled = true; btn.textContent = 'Unhiding…';
   try {
-    for (const id of ids) await app.patch(id, { hidden: null });
+    // false, not null: an older copy that the server hid itself (server/copies.mjs) has nothing to clear.
+    for (const id of ids) await app.patch(id, { hidden: false });
     // Keep keyboard users in place: the next Unhide if any remain, else the search box.
     (openPop === 'hidden' && pops.hidden.querySelector('[data-unhide]')) ? pops.hidden.querySelector('[data-unhide]').focus() : $('q').focus();
   } catch (e) {

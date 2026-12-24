@@ -641,11 +641,11 @@ export function createPanel(app) {
   // ---------- events ----------
   async function hide(a, hidden) {
     try {
-      await app.patch(a.id, { hidden: hidden ? true : null });
+      await app.patch(a.id, { hidden });
       if (hidden) {
         if (S.selected === a.id && !S.filters.showHidden) app.select(null);
         const n = (S.data?.agents || []).filter(x => x.hidden).length;
-        app.toast(`${a.name} hidden. Find it under “${n} hidden” at the top of the list.`, { label: 'Undo', run: () => app.patch(a.id, { hidden: null }).catch(e => app.toast(`Couldn't unhide — ${e.message}`)) }, 8000);
+        app.toast(`${a.name} hidden. Find it under “${n} hidden” at the top of the list.`, { label: 'Undo', run: () => app.patch(a.id, { hidden: false }).catch(e => app.toast(`Couldn't unhide — ${e.message}`)) }, 8000);
       } else app.say(`${a.name} is shown again`);
     } catch (e) {
       app.toast(saveError(e));
