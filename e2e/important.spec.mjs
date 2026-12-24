@@ -168,6 +168,17 @@ test('Models: "Hide resting" (the default) keeps Important agents', async ({ pag
   await expect(mr('rest-solo-0')).toHaveCount(0)
 })
 
+/** No row covers another once the slide to their new places (150 ms) is over. */
+async function rowsApart(page) {
+  const rows = await (await page.waitForFunction(() => {
+    const list = document.getElementById('list')
+    if (list.getAnimations({ subtree: true }).some((x) => !(x instanceof CSSAnimation || x instanceof CSSTransition))) return null
+    return [...list.querySelectorAll('.row')].map((e) => { const r = e.getBoundingClientRect(); return { id: e.dataset.id, top: r.top, bottom: r.bottom } }).sort((x, y) => x.top - y.top)
+  })).jsonValue()
+  expect(rows.length).toBeGreaterThan(3)
+  expect(rows.filter((r, i) => i && r.top < rows[i - 1].bottom - 0.5)).toEqual([])
+}
+
 test('a resting agent with a notice nobody has read is a row; opened, it stays while it is open and then folds', async ({ page }, ti) => {
   const st = await open(page)
   const notice = { title: 'Agents stopped', message: 'Every account is out until 9:00 AM.', at: Date.now(), count: 1 }
@@ -178,6 +189,7 @@ test('a resting agent with a notice nobody has read is a row; opened, it stays w
   await expect(solos).toHaveAttribute('aria-label', 'Show 7 resting solo agents')
   await expect(row(page, 'lead-a-w1')).toContainText('Lead Alpha') // under its folded lead
   await expect(row(page, 'lead-a-w2')).toHaveCount(0)
+  await rowsApart(page)
   await shot(page, ti, 'notice')
   await page.locator('#list .chev[data-id="lead-a"]').click()
   await expect(page.locator('#list .more button[data-id="lead-a"]')).toHaveText('+ 1 resting') // three, less the notice and the hidden one
@@ -186,8 +198,10 @@ test('a resting agent with a notice nobody has read is a row; opened, it stays w
   await expect(row(page, 'lead-a-w1')).toHaveAttribute('aria-current', 'true')
   await page.waitForResponse('**/api/agents*'); await page.waitForResponse('**/api/agents*')
   await expect(row(page, 'lead-a-w1')).toContainText('Every account is out until 9:00 AM.')
+  await rowsApart(page)
   await row(page, 'lead-a-w1').click()
   await expect(row(page, 'lead-a-w1')).toHaveCount(0)
   await expect(page.locator('#list .more button[data-id="lead-a"]')).toHaveText('+ 2 resting')
   await expect(row(page, 'rest-solo-0')).toBeVisible() // not read yet
+  await rowsApart(page)
 })
