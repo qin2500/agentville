@@ -555,7 +555,7 @@ test('a switch line from before the restarts were logged on their own cannot tel
 })
 
 test('early: a "continue" waits for the verdict on the pool, and for a restart that still comes', async () => {
-  const r = onThePool([refused('j1', NOW - MIN), job('j2')])
+  const r = onThePool([refused('j1', NOW - MIN), job('j2')], { restartDue: (jobId) => jobId === 'j1' })
   try {
     await r.tick()
     const [a] = r.env.agents
@@ -563,7 +563,8 @@ test('early: a "continue" waits for the verdict on the pool, and for a restart t
     assert.equal(await r.sampler.early({ ...a, refusedReset: NOW + H }), false, 'its reset says when')
     r.env.at += POOL_DOUBT_MS
     assert.equal(await r.sampler.early(a), false)
-    assert.equal(await r.sampler.early({ ...a, liveSince: SINCE - MIN }), false, 'no restart is coming')
+    for (const [jobId, due] of [['j1', true], ['j2', false]]) assert.equal(await r.sampler.early({ ...a, jobId, liveSince: SINCE - MIN }), due, 'still on the login before: only if its restart is coming')
+    for (const [jobId, due] of [['j1', true], ['j2', false]]) assert.equal(await r.sampler.early({ ...a, jobId, live: false, liveSince: 0 }), due, 'not running: in the middle of its restart, or stopped')
   } finally { r.done() }
 })
 

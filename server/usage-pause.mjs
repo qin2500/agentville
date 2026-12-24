@@ -32,6 +32,9 @@
  *                (up to DEFER_MAX_MS), so a handoff that later fails or is cancelled still gets its resume.
  * An agent told to go on during the pause (the probe, autoswitch.mjs) that hasn't answered yet when it lifts is kept there
  * too, for ANSWER_MS: a second message would only interrupt it. It gets the resume text only if no answer comes.
+ * So is one whose restart onto the new login is still to come (`early(agent)`), as the old login would refuse it and the restart
+ * cut it off: until that is done (up to DEFER_MAX_MS), and it is told only if nobody told it anything meanwhile. One that is no
+ * longer running gets ANSWER_MS to come back, which a restart takes; after that it was stopped, and is left alone.
  * `covered(id)` (handoff.covers) only keeps agents out of a NEW pause; the resume side always sees every agent.
  */
 import fs from 'node:fs'
@@ -118,15 +121,17 @@ const fresh = () => ({ state: 'running', since: null, until: null, reason: null,
  * `deliverTo(id, text)`: resolves true when delivered (fleet inbox); `canRequest()`: resolves true when the
  * active account has room; `log(entry)`: one fleet-log line (object, ids and statuses only); `selfId`:
  * Agentville's own agent id; `sleep(ms)`: for the resume stagger (tests pass a fake); `toldAt(id)`: when that agent last
- * got a "continue" from any path (limit-resume.mjs), 0 for never.
+ * got a "continue" from any path (limit-resume.mjs), 0 for never; `early(agent)`: a "continue" now would be lost or refused
+ * (autoswitch.mjs).
  */
 export function createUsagePause({ dataDir, provider = 'claude', file: fileName = 'usage-pause.json', text = {}, agents, blocked, deliverTo, canRequest, log = () => {}, now = Date.now, selfId = null,
   staggerMs = STAGGER_MS, sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
-  covered = () => false, owner = () => 'pause', toldAt = () => 0, deferMaxMs = DEFER_MAX_MS }) {
+  covered = () => false, owner = () => 'pause', toldAt = () => 0, early = () => false, deferMaxMs = DEFER_MAX_MS }) {
   const file = path.join(dataDir, fileName)
   const pauseText = text.pause ?? PAUSE_TEXT, resumeText = text.resume ?? RESUME_TEXT
   let state = loadSync()
   let running = null
+  const gone = new Map() // agent waiting for its restart -> since when it isn't running
 
   function loadSync() {
     let s = null
@@ -142,7 +147,7 @@ export function createUsagePause({ dataDir, provider = 'claude', file: fileName 
     const list = (v) => (Array.isArray(v) ? v.filter((x) => x && typeof x.id === 'string') : [])
     out.agents = list(s.agents).map((a) => ({ id: a.id, name: typeof a.name === 'string' ? a.name : '', ...(a.stopped === true && { stopped: true }), ...(Number(a.at) > 0 && { at: Number(a.at) }) }))
     out.resumed = list(s.resumed).map((r) => ({ id: r.id, status: typeof r.status === 'string' ? r.status : 'failed', ...(Number(r.at) > 0 && { at: Number(r.at) }) }))
-    out.deferred = list(s.deferred).map((d) => ({ id: d.id, name: typeof d.name === 'string' ? d.name : '', since: Number(d.since) || 0, at: Number(d.at) || 0, ...(Number(d.asked) > 0 && { asked: Number(d.asked) }) }))
+    out.deferred = list(s.deferred).map((d) => ({ id: d.id, name: typeof d.name === 'string' ? d.name : '', since: Number(d.since) || 0, at: Number(d.at) || 0, ...(Number(d.asked) > 0 && { asked: Number(d.asked) }), ...(d.early === true && { early: true }) }))
     return out
   }
   async function save() {
@@ -157,6 +162,7 @@ export function createUsagePause({ dataDir, provider = 'claude', file: fileName 
     try { const l = await agents(); return Array.isArray(l) ? l : [] } catch { return [] }
   }
   const ownerOf = (id, since) => { try { return owner(id, since) || 'pause' } catch { return 'pending' } }
+  const tooEarly = async (a) => { try { return Boolean(a && await early(a)) } catch { return false } }
   const isCovered = (id) => { try { return Boolean(covered(id)) } catch { return true } }
   /** Agents to tell to pause now: the pause targets the handoff flow isn't handling. */
   const toPause = async () => pauseTargets(await list(), selfId, provider).filter((a) => !isCovered(a.id))
@@ -217,6 +223,11 @@ export function createUsagePause({ dataDir, provider = 'claude', file: fileName 
       state.deferred.push({ id: a.id, name: a.name, since: state.since || 0, at: now(), asked })
       results.push({ id: a.id, status: 'deferred' })
     }
+    for (const a of mine) {
+      if (state.resumed.some((r) => r.id === a.id) || state.deferred.some((d) => d.id === a.id) || !(await tooEarly(byId.get(a.id)))) continue
+      state.deferred.push({ id: a.id, name: a.name, since: state.since || 0, at: now(), early: true })
+      results.push({ id: a.id, status: 'deferred' })
+    }
     const deferredIds = new Set(state.deferred.map((d) => d.id))
     const targets = resumeTargets({ agents: mine.filter((a) => !deferredIds.has(a.id)), resumed: state.resumed }, current, selfId, provider)
     for (let i = 0; i < targets.length; i++) {
@@ -238,7 +249,7 @@ export function createUsagePause({ dataDir, provider = 'claude', file: fileName 
     safeLog({ at, action: 'usage-resume', source: 'usage-pause', results })
   }
 
-  /** Agents whose handoff was in flight at resume time: resumed here once their handoff settles on 'pause'. */
+  /** Agents whose handoff was in flight at resume time, resumed here once it settles on 'pause', and the others kept waiting (see the header). */
   async function settleDeferred() {
     const t = now()
     const results = []
@@ -253,6 +264,16 @@ export function createUsagePause({ dataDir, provider = 'claude', file: fileName 
         if (!answered && t - d.asked < ANSWER_MS) continue
         if (answered) { state.deferred = state.deferred.filter((x) => x !== d); await save(); results.push({ id: d.id, status: 'working' }); continue }
       }
+      if (d.early) {
+        current ??= await list()
+        const a = current.find((x) => x.id === d.id)
+        if (a?.live) gone.delete(d.id)
+        else if (!gone.has(d.id)) gone.set(d.id, t)
+        // A prompt alone may be a command like /compact, or was refused by the old login: only one that it works on, or a reply too.
+        if (toldAt(d.id) > d.at || (a?.promptAt > d.at && (a.replyAt > d.at || a.bucket === 'building'))) { gone.delete(d.id); state.deferred = state.deferred.filter((x) => x !== d); await save(); results.push({ id: d.id, status: 'working' }); continue }
+        if (a?.live ? t - d.at < deferMaxMs && await tooEarly(a) : t - gone.get(d.id) < ANSWER_MS) continue
+        gone.delete(d.id)
+      }
       const o = ownerOf(d.id, d.since)
       if (o === 'pending' && t - d.at < deferMaxMs) continue
       state.deferred = state.deferred.filter((x) => x !== d)
@@ -263,7 +284,8 @@ export function createUsagePause({ dataDir, provider = 'claude', file: fileName 
       if (results.some((r) => r.status === 'sent' || r.status === 'failed') && staggerMs > 0) await sleep(staggerMs)
       // Removed from `deferred` and saved before the send: a restart in between skips it rather than sending it twice.
       await save()
-      results.push({ id: d.id, status: (await send(d.id, resumeText)) ? 'sent' : 'failed' })
+      // limit-resume.mjs may have told it while the ones before it were told.
+      results.push({ id: d.id, status: toldAt(d.id) > d.at ? 'working' : (await send(d.id, resumeText)) ? 'sent' : 'failed' })
     }
     if (results.length) safeLog({ at: t, action: 'usage-resume', source: 'usage-pause', deferred: true, results })
   }

@@ -387,6 +387,30 @@ test('the pool cannot sign in to one of its accounts: the job it refused is told
   assert.equal(w.server.usagePause.info().state, 'running')
 })
 
+test('the pause ends while a job from before the change to the pool still waits for its restart: it is told to continue after that, the others at once', async (t) => {
+  const w = await world(t, { jobs: { [J1]: -H, [J2]: MIN, [J3]: MIN }, restart: [J1] }), { usagePause } = w.server
+  process.env.FAKE_RESPAWN_FAIL = '1'
+  for (const short of [J1, J2, J3]) w.fails(short, OUT, w.now - 10 * MIN)
+  await w.tick()
+  assert.equal(usagePause.info().state, 'paused')
+  await until(() => w.log().some((e) => e.action === 'restart'), 'the first try')
+  w.pass(MIN)
+  w.reply(J2) // the pool works again
+  await w.tick()
+  assert.deepEqual([usagePause.info().state, w.got], ['running', { [J1]: [], [J2]: [RESUME_TEXT], [J3]: [RESUME_TEXT] }])
+  assert.deepEqual(usagePause.info().deferred.map((d) => d.id), [id(J1)])
+
+  process.env.FAKE_RESPAWN_FAIL = ''
+  w.pass(3 * MIN)
+  await w.tick()
+  await until(() => w.log().filter((e) => e.action === 'restart').length === 2, 'the second try')
+  w.started[J1] = w.now
+  w.fails(J1, OUT, w.now - 14 * MIN) // as it was, on its new process
+  for (let i = 0; i < 3; i++) { w.pass(MIN); await w.tick() }
+  assert.deepEqual(w.got, { [J1]: [RESUME_TEXT], [J2]: [RESUME_TEXT], [J3]: [RESUME_TEXT] })
+  assert.deepEqual(usagePause.info().deferred, [])
+})
+
 test('a job from before the change to the pool whose restart is still to come is not told to continue; the sampler\'s tick restarts it', async (t) => {
   const w = await world(t, { jobs: { [J1]: -H, [J2]: -H }, restart: [J1] }), { limitResume, sampler } = w.server
   process.env.FAKE_RESPAWN_FAIL = '1' // the first try fails, so the job still waits for its restart

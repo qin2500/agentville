@@ -1700,7 +1700,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
    */
   async function early(a) {
     const l = await login()
-    if (onLoginFrom(a, l) === Infinity) return Boolean(a.jobId && account.restartDue?.(a.jobId))
+    if (!a.live || onLoginFrom(a, l) === Infinity) return Boolean(a.jobId && account.restartDue?.(a.jobId)) // not running: maybe in the middle of it
     return Boolean(latest?.pool && !a.refusedReset && stateOn(a, l) === 'stopped' && now() - refusedAt(a) < POOL_DOUBT_MS)
   }
   return { sample, tick, enforce, park, projection, info, setEnabled, samples, reading, login, over, early }
