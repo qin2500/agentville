@@ -6,7 +6,7 @@
  *
  * Automatic use: when every account is out, a reset is spent before the shared pool (autoswitch.mjs). The grant
  * that ends soonest goes first (so none expires unused), on an account it actually refills (a weekly-out account
- * needs one that clears `seven_day`; one where every model the agents use is out needs one that names their windows),
+ * needs one that clears `seven_day`; one that is out for most of the agents' models needs one that names their windows),
  * preferring the account whose own limit is furthest from resetting by itself.
  */
 
@@ -40,7 +40,7 @@ const lifts = (g, models) => models.every((m) => g.clears?.includes(MODEL_WINDOW
 
 /**
  * The account and grant to spend a reset on, or null. `accounts`: the usage list (`[{ id, fiveHour, weekly, resets,
- * error?, modelsOut? }]`, `modelsOut`: the models the agents use, when each of them is out there); `skip`: ids never to use
+ * error?, modelsOut? }]`, `modelsOut`: the models that are out there, when most of the agents need them); `skip`: ids never to use
  * (company seats, quarantine on the work Wi-Fi, ...); `tried`: Map id -> time of the last attempt that used nothing, or
  * was for a model (skipped for RESET_RETRY_MS). An account that is not out is not a candidate: the switch logic would simply
  * move to it.

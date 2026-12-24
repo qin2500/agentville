@@ -60,12 +60,14 @@
  * What a stop says is decided by login-evidence.mjs: only one on the login it is about counts. On an account it counts at
  * once, until another agent gets a reply there (from that model, for a limit on one model).
  *
- * `state.modelOut` remembers on which account which model is out. An account on which every model the live agents use is out
- * can run none of them, so it counts as out: it is left (for the pool too), and never a target. While one of them still works
- * there a model's limit neither leads to the pool, a company seat or a free reset, nor keeps the fleet on the pool: it only
- * moves the agents to another personal account that has the model, at most once in MODEL_HOP_MS. Of the accounts the user's
- * settings treat alike one with all the models comes first (`lacks`), and an optional move (rebalance) is made to no other. A
- * model's limit never pauses the fleet: each agent goes on at its own reset (limit-resume.mjs).
+ * `state.modelOut` remembers on which account which model is out. An account counts as out when more than half of the live
+ * agents (sub-agents aside) use a model that is out there: it is left (for the pool too), and never a target. With half of them
+ * or fewer a model's limit neither leads to the pool, a company seat or a free reset, nor keeps the fleet on the pool: it only
+ * moves the agents to another personal account that has the model. The fleet moves for a model at most once in MODEL_HOP_MS, off
+ * an account as well as off a pool that works to an account that lacks one, or one agent more or less could send it to and fro.
+ * Of the accounts the user's settings treat alike one with all the models comes first (`lacks`), and an optional move
+ * (rebalance) is made to no other. A model's limit never pauses the fleet: each agent goes on at its own reset
+ * (limit-resume.mjs), and with nowhere to go the user is told (`state.halted`, STUCK_NOTICE).
  *
  * The pool has no reading. It refuses one model at a time ("Quota exhausted for <model> (reset after 48m)"), and throttles
  * often, which says nothing (claude-code.mjs poolError). It is out once an agent was refused and nobody on it got a reply
@@ -754,11 +756,16 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
   }
   /** Is `model` known to be out on account `id` (`state.modelOut`), which reads `x`? Used less before the week's own end: a free reset. */
   const modelOutOn = (id, x, model, at) => { const e = state.modelOut?.[id]?.[model]; return Boolean(e?.until > at && !(e.ends > at && e.week - x?.weekly?.used >= RESET_DROP)) }
-  /** None of these models works on account `id`, as far as known. */
-  const allOut = (id, x, models, at) => models.length > 0 && models.every((m) => modelOutOn(id, x, m, at))
-  /** The accounts to move to, for agents that use `models`: without those where all of them (or all of `need`) are out, one that lacks some marked for decide. */
-  const targetsOf = (usage, models, at, need = models) => new Map([...usage].filter(([id, x]) => !allOut(id, x, need, at))
-    .map(([id, x]) => [id, models.some((m) => modelOutOn(id, x, m, at)) ? { ...x, lacks: true } : x]))
+  /** More than half of the agents `up` (sub-agents aside) use a model that is known to be out on account `id` (not counting `except`). */
+  const mostOut = (id, x, up, at, except = []) => {
+    const own = up.filter((a) => !problem(a))
+    return own.filter((a) => { const m = modelOf(a); return m && !except.includes(m) && modelOutOn(id, x, m, at) }).length * 2 > own.length
+  }
+  /** The accounts to move to, for the agents `up`: without those that are out for most of them, or lack all of `need`; one that lacks some model is marked for decide. */
+  const targetsOf = (usage, up, at, need = []) => new Map([...usage].filter(([id, x]) => !mostOut(id, x, up, at) && !(need.length && need.every((m) => modelOutOn(id, x, m, at))))
+    .map(([id, x]) => [id, inUse(up).some((m) => modelOutOn(id, x, m, at)) ? { ...x, lacks: true } : x]))
+  /** The fleet moved for a model's limit less than MODEL_HOP_MS ago: not again yet. */
+  const hopped = (at) => Boolean(state.lastModelHopAt && at - state.lastModelHopAt < MODEL_HOP_MS)
   /** Keep `state.modelOut` in step with what agents on account `id` were refused and got: model -> { at, until, week, ends }. */
   async function noteModels(id, { limited, up, login, u, at }) {
     if (!id) return
@@ -972,8 +979,8 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
   /**
    * The notices no night may pass without (2026-12-23): each saved account found with a dead login, active or not,
    * once per expiry (persisted in `state.deadLogins`, cleared with its notice once the account reads well again, i.e.
-   * after a sign-in); and, while auto-switch has nowhere to move the agents (`state.stuck`), the loud STUCK_NOTICE,
-   * again every STUCK_NOTICE_EVERY_MS until it lifts. Not over POOL_DOWN_NOTICE (an agent shows its last notice only), which
+   * after a sign-in); and, while auto-switch has nowhere to move the agents (`state.stuck`, `state.halted`), the loud
+   * STUCK_NOTICE, again every STUCK_NOTICE_EVERY_MS until it lifts. Not over POOL_DOWN_NOTICE (an agent shows its last notice only), which
    * says who can help.
    */
   async function afterTick(d) {
@@ -1010,15 +1017,16 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     for (const id of Object.keys(dead)) if (!list.some((a) => a.id === id)) delete dead[id] // removed
     let changed = JSON.stringify(dead) !== JSON.stringify(state.deadLogins || {})
     if (changed) state.deadLogins = dead
-    if (state.stuck && !(latest?.pool && state.poolDown) && at - (state.stuckNoticeAt || 0) >= STUCK_NOTICE_EVERY_MS) {
+    const stuck = state.stuck || state.halted
+    if (stuck && !(latest?.pool && state.poolDown) && at - (state.stuckNoticeAt || 0) >= STUCK_NOTICE_EVERY_MS) {
       state.stuckNoticeAt = at
       const ids = await raiseNotice(STUCK_NOTICE, [], await scanned())
       console.warn('auto-switch: every account is out or signed out; nowhere to move the agents')
-      const line = { at, ...(provider !== 'claude' && { provider }), action: 'autoswitch_stuck_notice', why: state.stuck.why, until: state.stuck.until ?? null, noticed: ids.length }
+      const line = { at, ...(provider !== 'claude' && { provider }), action: 'autoswitch_stuck_notice', why: stuck.why, until: stuck.until ?? null, noticed: ids.length }
       await fsp.mkdir(dataDir, { recursive: true })
       await fsp.appendFile(path.join(dataDir, 'account-log.jsonl'), JSON.stringify(line) + '\n', { mode: 0o600 }).catch(() => {})
       changed = true
-    } else if (!state.stuck && state.stuckNoticeAt) { delete state.stuckNoticeAt; changed = true }
+    } else if (!stuck && state.stuckNoticeAt) { delete state.stuckNoticeAt; changed = true }
     if (changed) await save()
   }
   // Outcomes that say nothing new about whether there is somewhere to go: keep a recorded block as it is.
@@ -1037,7 +1045,9 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
       }
       return
     }
-    if (state.stuck && (d.action === 'switch' || !UNDECIDED.has(d.why))) { delete state.stuck; await save() }
+    const decided = d.action === 'switch' || !UNDECIDED.has(d.why)
+    if (state.stuck && decided) { delete state.stuck; await save() }
+    if (d.halted ? !state.halted : state.halted && decided) { state.halted = d.halted; await save() }
   }
 
   /**
@@ -1216,17 +1226,17 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     // A model-specific limit ("hit your Opus limit") is not the account running out: hop at most once an hour for it.
     const models = [...new Set(limitAgents.map(refusedFor))].sort()
     const model = models.length && models.every(Boolean) ? models.join(', ') : ''
-    // `allModels`: every model in use is out here, so this account is (not on a refusal that may be the login before's).
+    // `most`: more than half of the agents can't go on here, so this account is out (not on refusals that may be the login before's).
     const byReading = blind || loginExpired || Boolean(hardOut(reserveFor(eff, u.id, lowOf(list), company, reservesOf(list), seat.company), false, tuning))
     const unsure = (a) => at - since <= STALE_LOGIN_MS && maybeBefore(a, login) && !(state.stale?.for === since && a.id in state.stale.nudged)
-    const allModels = Boolean(model) && !byReading && allOut(u.id, u, inUse(up), at) && !models.some((m) => limitAgents.filter((a) => refusedFor(a) === m).every(unsure))
-    const forModel = Boolean(model) && !byReading && !allModels && !seat.company // only a model's limit, and another model works here
-    if (model && !allModels && state.lastModelHopAt && at - state.lastModelHopAt < MODEL_HOP_MS) limitAgents = []
+    const most = Boolean(model) && !byReading && mostOut(u.id, u, up, at, models.filter((m) => limitAgents.filter((a) => refusedFor(a) === m).every(unsure)))
+    const forModel = Boolean(model) && !byReading && !most && !seat.company // only a model's limit, and most agents can go on here
+    if (model && hopped(at)) limitAgents = []
     const limitIds = limitAgents.map((a) => a.id)
     const base = { enabled: state.enabled, active: u.id, saved: forModel ? saved.filter((id) => !company.has(id)) : saved, activeUsage: eff, limitHit: limitIds.length > 0 || blind, loginExpired, busy: account.isBusy(), lastAutoAt: state.lastAutoAt, poolAvailable: online && !blind && !forModel && await poolOk(at), now: at,
       onWork: net.work, quarantine: new Set(list.filter((a) => a.quarantine).map((a) => a.id)), lowPriority: lowOf(list), reserves: reservesOf(list), company, activeCompany: seat.company, extraRose: rose, projectedMs, manual, retryAt: state.retryAt || 0 }
     const info = { active: { id: u.id, fiveHour: eff?.fiveHour?.used ?? null, weekly: eff?.weekly?.used ?? null, ageMs }, limitHit: limitIds, authHit, model }
-    const targets = (rows) => targetsOf(usageMap(rows, company, at), inUse(up), at, forModel ? models : undefined)
+    const targets = (rows) => targetsOf(usageMap(rows, company, at), up, at, forModel ? models : [])
     // The company rule first (before the toggle, backoff, tooBig and "not a saved account"): a seat that isn't usable
     // is left for a personal account with room, else parked on the one that frees up soonest, then blocked (B1, B3).
     const block = seat.company ? activeCompanyBlock({ activeUsage: eff, now: at, extraRose: rose, limitHit: base.limitHit }) : ''
@@ -1280,15 +1290,17 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     const usage = targets(all.accounts)
     const d = decideT({ ...base, usage, busy: account.isBusy() })
     if (d.waitUntil && state.waitUntil !== d.waitUntil) { state.waitUntil = d.waitUntil; state.waitSetAt = at; await save() }
-    if (forModel && d.action !== 'switch') return d // the agents on another model go on
+    // Stopped on a model's limit with nowhere to go: no pause, as the others go on, and each of these at its model's reset.
+    const halted = (x) => ({ ...x, halted: { why: `out of ${model}` } })
+    if (forModel && d.action !== 'switch') return d.why === NO_TARGET_WHY ? halted(d) : d
     const nowhere = d.why === NO_TARGET_WHY && (loginExpired || hardOut(reserveFor(eff, u.id, base.lowPriority, company, base.reserves, seat.company), base.limitHit, tuning))
     // Every account is out: spend a free reset (on this account or another) before the shared pool.
     // Not while one agent is asked whether this one works again (askOne): it most likely does.
     if ((nowhere || (d.action === 'switch' && d.to === 'pool')) && !account.isBusy() && !blind) {
-      const r = await resetFirst({ at, from: u.id, info, all, why: d.action === 'switch' ? d.why : loginExpired ? 'login_expired' : 'limit', skip: resetSkip(company, base), models: inUse(up) })
+      const r = await resetFirst({ at, from: u.id, info, all, why: d.action === 'switch' ? d.why : loginExpired ? 'login_expired' : 'limit', skip: resetSkip(company, base), up })
       if (r) return r
     }
-    if (nowhere && allModels) return d // each agent goes on at its model's reset
+    if (nowhere && most) return halted(d)
     if (nowhere) { // really out, and every other account is too: say so
       return { ...d, blocked: { why: 'all accounts low', until: blockedUntil({ ...base, activeUsage: eff, usage }), account: u.id, accounts: saved.length } }
     }
@@ -1296,7 +1308,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     const again = () => decideT({ ...base, usage: targets(all.accounts), busy: account.isBusy() })
     const r = await switchOrNext(d, again, u.id, at, info, all)
     // The pool couldn't be reached, or every target's login failed its check: nowhere to go, so say so (the usage pause starts).
-    if (!forModel && !allModels && (((d.to === 'pool' || r.to === 'pool') && !switched(r)) || (r.action === 'none' && r.why === NO_TARGET_WHY))) return { ...r, blocked: { why: 'all accounts low', until: blockedUntil({ ...base, activeUsage: eff, usage }), account: u.id, accounts: saved.length } }
+    if (((d.to === 'pool' || r.to === 'pool') && !switched(r)) || (r.action === 'none' && r.why === NO_TARGET_WHY)) return forModel || most ? halted(r) : { ...r, blocked: { why: 'all accounts low', until: blockedUntil({ ...base, activeUsage: eff, usage }), account: u.id, accounts: saved.length } }
     return r
   }
 
@@ -1357,7 +1369,8 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     // its count of tries again (`true`), or with resets that aren't kept that would never end.
     const resetAt = (a) => (!(a.refusedReset <= at && a.refusedReset) ? 0 : refusalsOf(a).filter((t) => t > onLoginFrom(a, login)).length > 1 || a.refusedReset)
     view = { since: login.since, resetAt, answered: (a) => lastReplyOn(up, login, refusedFor(a)) > refusedAt(a) }
-    const targets = (rows) => targetsOf(usageMap(rows, company, at), inUse(up), at)
+    // Off a pool that works for an account that lacks a model: a move for a model, so not soon after another one.
+    const targets = (rows) => new Map([...targetsOf(usageMap(rows, company, at), up, at)].filter(([, x]) => !(x.lacks && !poolOut && hopped(at))))
     if (poolOut) {
       const { since, until, models } = state.poolOut, last = state.probe?.since === login.since ? state.probe.at : 0
       // Asked in vain since it is out: the reset wasn't kept, so not at the next one if that comes sooner.
@@ -1374,12 +1387,16 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
       usage = targets(all.accounts)
       d = decideT({ ...base, usage, busy: account.isBusy() })
       const again = () => decideT({ ...base, usage: targets(all.accounts), busy: account.isBusy() })
-      if (d.action === 'switch') return switchOrNext(d, again, 'pool', at, { active: { id: 'pool' }, limitHit: [] }, all)
+      if (d.action === 'switch') {
+        const r = await switchOrNext(d, again, 'pool', at, { active: { id: 'pool' }, limitHit: [] }, all)
+        if (!poolOut && switched(r) && usage.get(r.to)?.lacks) { state.lastModelHopAt = at; await save() }
+        return r
+      }
     }
     if (d.why !== 'on the pool: no account has room yet') return d
     // On the pool with nowhere to go: a free reset (each account tried at most every RESET_RETRY_MS) gets off it.
     if (!account.isBusy()) {
-      const r = await resetFirst({ at, from: 'pool', info: { active: { id: 'pool' }, limitHit: [] }, all: await account.accounts.usage(), why: 'off_pool', skip: resetSkip(company, base), models: inUse(up) })
+      const r = await resetFirst({ at, from: 'pool', info: { active: { id: 'pool' }, limitHit: [] }, all: await account.accounts.usage(), why: 'off_pool', skip: resetSkip(company, base), up })
       if (r) return r
     }
     if (!poolOut) return d
@@ -1414,17 +1431,17 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
 
   /**
    * Every account is out: spend a free reset (free-reset.mjs pickReset: the grant ending soonest, on an account it
-   * refills) and go there, before the pool. Where every one of `models`, those the agents use, is out, only one that lifts
-   * that too. At most two attempts per tick (each runs Claude Code for up to a minute).
+   * refills) and go there, before the pool. Where most of the agents `up` can't go on for a model's limit, only one that lifts
+   * the limits of all the models they use there too. At most two attempts per tick (each runs Claude Code for up to a minute).
    * Returns the tick's result, or null when no reset was used (the caller goes on to the pool, or says blocked).
    * `state.lastReset` records the latest attempt for the menu.
    */
-  async function resetFirst({ at, from, info, all, why, skip, models }) {
+  async function resetFirst({ at, from, info, all, why, skip, up }) {
     if (!freeReset || provider !== 'claude') return null
     const labels = new Map((await account.accounts.load()).map((a) => [a.id, a.label]))
     if (state.lastReset?.models) resetTried.set(state.lastReset.id, state.lastReset.at)
     for (let n = 0; n < 2; n++) {
-      const pick = pickReset({ accounts: (all?.accounts || []).map((x) => (allOut(x.id, x, models, at) ? { ...x, modelsOut: models } : x)), skip, tried: resetTried, now: at })
+      const pick = pickReset({ accounts: (all?.accounts || []).map((x) => (mostOut(x.id, x, up, at) ? { ...x, modelsOut: inUse(up).filter((m) => modelOutOn(x.id, x, m, at)) } : x)), skip, tried: resetTried, now: at })
       if (!pick) return null
       let r
       try { r = await freeReset.spend(pick.id, pick.grant.id) } catch (e) { r = { outcome: 'failed', message: e?.message || 'Failed' } }
@@ -1582,8 +1599,8 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
       all = await account.accounts.usage({ fresh: true })
       d = decideOn(all.accounts)
     }
-    // By choice (not off the work Wi-Fi's ban) never to an account that can run none of the agents' models.
-    if (d.why === 'prefer' && d.action === 'switch' && allOut(d.to, all.accounts.find((x) => x.id === d.to), inUse((await agents()).filter((a) => a.live && a.bucket !== 'resting')), at)) return { action: 'none', why: 'its models are out' }
+    // By choice (not off the work Wi-Fi's ban) never to an account that is out for most of the agents.
+    if (d.why === 'prefer' && d.action === 'switch' && mostOut(d.to, all.accounts.find((x) => x.id === d.to), (await agents()).filter((a) => a.live && a.bucket !== 'resting'), at)) return { action: 'none', why: 'its models are out' }
     const mine = all.accounts.find((x) => x.id === active)
     return d.action === 'switch' ? autoSwitch(d, active, at, { active: { id: active, fiveHour: mine?.fiveHour?.used ?? null, weekly: mine?.weekly?.used ?? null, ageMs: null }, limitHit: [] }, all) : d
   }

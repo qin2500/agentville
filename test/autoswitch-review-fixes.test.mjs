@@ -171,20 +171,16 @@ test('limitModel names the model, not plain windows', () => {
 test('model-specific limits hop at most once an hour and record the model; plain limits are never held back', async () => {
   const OPUS = "You've hit your Opus weekly limit"
   const r = rig({ log: [AUTO(NOW - 3 * H)] })
-  const s1 = { id: 's1', live: true, bucket: 'building', replyModel: 'sonnet', limitStopAt: 0 } // still works on A
   try {
-    r.env.agents = [job('j1', NOW - MIN, OPUS), s1]
+    r.env.agents = [job('j1', NOW - MIN, OPUS)]
     assert.equal((await r.tick()).why, 'limit')
     assert.equal(r.calls[0].opts.why.model, 'opus')
     r.env.active = 'A'; r.advance(COOLDOWN_MS + MIN) // back on A; a new Opus stop within the hour does not hop again
-    r.env.agents = [job('j1', r.now() - MIN, OPUS), s1]
+    r.env.agents = [job('j1', r.now() - MIN, OPUS)]
     assert.equal((await r.tick()).why, 'not out')
     r.advance(MODEL_HOP_MS)
-    r.env.agents = [job('j1', r.now() - MIN, OPUS), s1]
-    assert.equal((await r.tick()).why, 'limit')
-    r.env.active = 'A'; r.advance(COOLDOWN_MS + MIN)
     r.env.agents = [job('j1', r.now() - MIN, OPUS)]
-    assert.equal((await r.tick()).why, 'limit', 'with nobody on another model the account is out: at once')
+    assert.equal((await r.tick()).why, 'limit')
   } finally { r.done() }
   const p = rig({ log: [AUTO(NOW - 3 * H)], state: { enabled: true, lastModelHopAt: NOW - MIN } })
   try { p.env.agents = [job('j1', NOW - MIN)]; assert.equal((await p.tick()).why, 'limit') } finally { p.done() }

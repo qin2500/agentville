@@ -187,7 +187,7 @@ function rig({ active, profile = 'personal', reading, usage, list, poolAvailable
   }
   env.agents = agents
   const sampler = createSampler({ dataDir, account, network: null, agents: async () => env.agents, now: () => env.at, ...extra })
-  return { sampler, env, calls, dataDir, done: () => fs.rmSync(dataDir, { recursive: true, force: true }) }
+  return { sampler, env, calls, dataDir, list, done: () => fs.rmSync(dataDir, { recursive: true, force: true }) }
 }
 const LIST = [{ id: 'A', label: 'a', orgKind: 'personal' }, { id: 'B', label: 'b', orgKind: 'personal' }, { id: 'L', label: 'l', orgKind: 'personal', lowPriority: true }]
 
@@ -536,11 +536,89 @@ const known = (o) => Object.fromEntries(Object.entries(o).map(([m, until]) => [m
 const LIST_CO = [...LIST, { id: 'C', label: 'c', orgKind: 'team' }]
 /** On account A, where the agents were refused; B, the low-priority L and the company seat C have room, but no opus for days (`out`). */
 const opusOutEverywhere = (agents, { out = { B: known({ opus: NOW + DAY }), L: known({ opus: NOW + 3 * DAY }), C: known({ opus: NOW + 3 * DAY }) }, ...extra } = {}) => {
-  const r = onAccount(agents, [['A', ROOMY], ['B', ROOMY], ['L', ROOMY], ['C', cu(w(0, 4 * H), w(50, 5 * DAY))]], { list: LIST_CO, poolAvailable: true, ...extra })
+  const r = onAccount(agents, [['A', ROOMY], ['B', ROOMY], ['L', ROOMY], ['C', cu(w(0, 4 * H), w(50, 5 * DAY))]], { list: [...LIST_CO], poolAvailable: true, ...extra })
   fs.writeFileSync(path.join(r.dataDir, 'autoswitch.json'), JSON.stringify({ enabled: true, modelOut: out }))
   return r
 }
 const sonnet = (id, extra = {}) => job(id, { replyModel: 'sonnet', ...extra })
+
+test('opus out everywhere: into the pool once more than half of the live agents use opus, whatever a few others do', async () => {
+  const opus = (n) => Array.from({ length: n }, (_, i) => (i ? job(`j${i}`) : opusOut('j0', NOW - MIN))), sonnets = (n) => Array.from({ length: n }, (_, i) => sonnet(`s${i}`))
+  for (const [name, agents, to] of [
+    ['20 on opus, 1 on sonnet', [...opus(20), sonnet('s')], 'pool'], ['2 and 1', [...opus(2), sonnet('s')], 'pool'],
+    ['2 and 2', [...opus(2), ...sonnets(2)], ''], ['1 and 3', [...opus(1), ...sonnets(3)], ''],
+    ['the others rest or are gone', [...opus(1), sonnet('s1', { bucket: 'resting' }), sonnet('s2', { live: false })], 'pool'],
+    ['nobody knows what the others use', [...opus(2), job('x', { replyModel: '' }), job('y', { replyModel: '' })], ''],
+    ['their sub-agents do not count', [...opus(1), job('x', { id: 'claude-code:j0:sub:x', kind: 'subagent', role: 'sub', replyModel: undefined })], 'pool'],
+  ]) {
+    const r = opusOutEverywhere(agents)
+    try { assert.equal(await r.tick(), to, name) } finally { r.done() }
+  }
+})
+
+test('the fleet moves for a model once an hour at most, into the pool as well as off it; not held back off a pool that is out, nor for an account that has every model', async () => {
+  const roomy = (id) => [id, u(w(0, 30 * H), w(60, 6 * DAY))], started = { liveSince: NOW + MIN, replyAt: NOW + 2 * MIN }
+  const into = async (extra) => {
+    const r = opusOutEverywhere([opusOut('j1', NOW - MIN), job('j2'), sonnet('s1')], extra)
+    r.env.usage = new Map([...r.env.usage, roomy('B')])
+    assert.equal(await r.tick(), 'pool')
+    r.env.usage.set('A', OUT)
+    r.env.agents = [job('j1', started), job('j2', started), sonnet('s1', started)]
+    return r
+  }
+  let r = await into()
+  try {
+    assert.equal(await r.tick(30 * MIN), '')
+    r.env.agents.pop() // the one on sonnet rests, another starts
+    r.env.agents.push(sonnet('s1', started), sonnet('s2', started))
+    assert.equal(await r.tick(29 * MIN), '', 'half of them could go on elsewhere')
+    assert.equal(await r.tick(MIN), 'B')
+    r.env.agents = [opusOut('j1', r.env.at + MIN), job('j2'), sonnet('s1')]
+    assert.equal(await r.tick(59 * MIN), '', 'opus is out there, and most use it again')
+    assert.equal(await r.tick(MIN), 'pool')
+  } finally { r.done() }
+  r = await into()
+  try {
+    r.env.usage = new Map([...r.env.usage, roomy('D')])
+    r.env.agents = [job('j1', started), sonnet('s1', started)]
+    assert.equal(await r.tick(20 * MIN), '')
+    r.list.push({ id: 'D', label: 'd', orgKind: 'personal' })
+    assert.equal(await r.tick(MIN), 'D', 'it has opus and sonnet')
+    r.env.agents = [opusOut('j1', r.env.at + MIN), job('j2'), sonnet('s1')]
+    assert.equal(await r.tick(38 * MIN), '')
+    assert.equal(await r.tick(MIN), 'pool', 'an hour after the first, as that one was not for a model')
+  } finally { r.done() }
+  r = await into()
+  try {
+    r.env.agents = [refused('j1', NOW + 9 * MIN, NOW + 9 * H, { liveSince: NOW + MIN }), refused('s1', NOW + 9 * MIN, NOW + 9 * H, { liveSince: NOW + MIN, replyModel: 'sonnet' })]
+    assert.equal(await r.tick(10 * MIN), 'B', 'the pool is out')
+    r.list.push({ id: 'D', label: 'd', orgKind: 'personal' })
+    r.env.usage = new Map([...r.env.usage, roomy('D')])
+    r.env.agents = [opusOut('j1', r.env.at + MIN), job('j2'), sonnet('s1')]
+    assert.equal(await r.tick(49 * MIN), '')
+    assert.equal(await r.tick(MIN), 'D', 'nor was this one')
+  } finally { r.done() }
+})
+
+test('stopped on a model\'s limit with nowhere to go: the user is told once an hour, and nobody is paused', async () => {
+  for (const [name, agents, extra, title] of [['half of them', [opusOut('j1', NOW - MIN), sonnet('s1')], {}, 'Agents stopped'], ['most of them, no pool', [opusOut('j1', NOW - MIN)], { poolAvailable: false }, 'Agents stopped'],
+    ['most of them, the switch to the pool fails', [opusOut('j1', NOW - MIN)], { switchFails: true }, 'Agents stopped'], ['nobody is stopped on it', [job('j1'), sonnet('s1')], {}],
+    ['one has it, but the switch there fails', [opusOut('j1', NOW - MIN), sonnet('s1')], { out: { L: known({ opus: NOW + DAY }) }, switchFails: true }]]) {
+    const notices = []
+    const r = opusOutEverywhere(agents, { ...extra, sampler: { notice: async (ids, n) => { notices.push([r.env.at - NOW, n.title]); return ids } } })
+    try {
+      for (let i = 0; i < 12; i++) { await r.tick(i && 10 * MIN); assert.equal((await r.sampler.info()).blocked, null, `${name}, ${i}`) }
+      assert.deepEqual(notices, title ? [[0, title], [H, title]] : [], name)
+      if (!title) continue
+      r.env.agents = [job('j1', { replyAt: r.env.at }), sonnet('s1')]
+      await r.tick(MIN)
+      r.env.agents = [opusOut('j1', r.env.at), sonnet('s1')]
+      r.env.switchFails = true
+      await r.tick(MIN)
+      assert.equal(notices.length, 3, `${name}: it worked in between`)
+    } finally { r.done() }
+  }
+})
 
 test('every agent on opus and no account with opus left: into the pool, until one has opus again and room for it', async () => {
   const r = opusOutEverywhere([opusOut('j1', NOW - MIN), job('j2')])
@@ -603,6 +681,16 @@ test('every agent on opus and opus out everywhere: a free reset is spent only if
       assert.equal(JSON.parse(fs.readFileSync(path.join(r.dataDir, 'autoswitch.json'), 'utf8')).modelOut.A, undefined)
     } finally { r.done() }
   }
+})
+
+test('most agents on opus and opus out everywhere: a free reset has to lift that, not the limit of a model that still works', async () => {
+  const spent = []
+  const r = opusOutEverywhere([opusOut('j1', NOW - MIN), job('j2'), sonnet('s1')], { sampler: { freeReset: { spend: async (id) => { spent.push(id); return { outcome: 'used' } } } } })
+  r.env.usage.set('A', { ...ROOMY, resets: { grants: [{ id: 'g', left: 1, usableNow: true, clears: ['seven_day_opus'] }] } })
+  try {
+    assert.equal(await r.tick(), '')
+    assert.deepEqual(spent, ['A'])
+  } finally { r.done() }
 })
 
 test('a free reset for a model takes a minute: what is refused meanwhile is over too, and no second one is spent there soon', async () => {
