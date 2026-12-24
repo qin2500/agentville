@@ -1,11 +1,13 @@
 /**
  * An account switch that is cut short: the switch line is written before any restart and names the jobs to restart, so
- * a server that dies in between (or a `claude respawn` that fails) leaves restarts that resumeRestarts finishes later.
+ * a server that dies in between (or a `claude respawn` that fails) leaves restarts that resumeRestarts finishes later. One
+ * that dies before that line has left a 'switching' line, from which the next one works out what happened (at the end).
  * The real createAccount over a temp folder; the accounts, `claude`, the jobs, the clock and the queue's sleep are fake.
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import fsp from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { createAccount } from '../server/account.mjs'
@@ -40,17 +42,34 @@ function world(t, { pool = true, jobs = [J1, J2], flagged = [], respawnMs = 5000
   }
   /** The user has `short` open in a terminal: a live interactive session of its session id. */
   w.openTerminal = (short) => fs.writeFileSync(path.join(home, 'sessions', `${short}.json`), JSON.stringify({ pid: process.pid, kind: 'interactive', sessionId: `${short}-s` }))
-  w.log = () => fs.readFileSync(logFile, 'utf8').split('\n').flatMap((l) => { try { return JSON.parse(l) ?? [] } catch { return [] } })
+  w.closeTerminal = (short) => fs.rmSync(path.join(home, 'sessions', `${short}.json`))
+  w.lines = () => fs.readFileSync(logFile, 'utf8').split('\n').flatMap((l) => { try { return JSON.parse(l) ?? [] } catch { return [] } })
+  /** Without what each switch says before it changes anything. */
+  w.log = () => w.lines().filter((e) => e.action !== 'switching')
   w.write = (...lines) => fs.writeFileSync(logFile, lines.map((l) => (typeof l === 'string' ? l : JSON.stringify(l)) + '\n').join(''))
   w.scan = () => Object.entries(w.jobs).map(([short, j]) => ({ id: `agent-${short}`, jobId: short, harness: 'claude-code', kind: 'job', live: j.live, liveSince: j.liveSince, limitStopAt: j.limitStopAt || 0, ...j.extra }))
 
-  let live = 'A'
+  w.live = 'A'
   const accounts = {
     load: async () => ['A', 'B'].map((id) => ({ id, label: id, orgKind: 'personal' })),
-    readLive: async () => live, identify: async (x) => x, syncSlot: async () => {}, activate: async (id) => { live = id },
-    checkActive: async () => { w.t += CHECK_MS; return w.check?.() ?? { ok: true } }, restoreLive: async (x) => { live = x },
+    readLive: async () => w.live, identify: async (x) => (w.identify ? w.identify(x) : x), syncSlot: async () => {}, activate: async (id) => { await w.onActivate?.(); w.live = id },
+    checkActive: async () => { w.t += CHECK_MS; return w.check?.() ?? { ok: true } }, restoreLive: async (x) => { await w.onRestore?.(); w.live = x },
     readOauthAccount: async () => ({}), writeOauthAccount: async () => {},
   }
+  /** `w.onWrite(file)` runs before each file under the fake home is written: a name like 'settings.json' or 'aaaa0001/state.json'. */
+  const write = fsp.writeFile
+  t.mock.method(fsp, 'writeFile', async (file, ...rest) => {
+    const name = path.relative(home, String(file)).replace(/\.agentville-\d+\.tmp$/, '').split(path.sep).join('/').replace(/^jobs\//, '')
+    if (!name.startsWith('..')) await w.onWrite?.(name)
+    return write(file, ...rest)
+  })
+  /** `w.onLine(entry)` runs before each line of the log is written. */
+  const append = fsp.appendFile
+  t.mock.method(fsp, 'appendFile', async (file, line, ...rest) => { await w.onLine?.(JSON.parse(line)); return append(file, line, ...rest) })
+  w.settings = () => JSON.parse(fs.readFileSync(path.join(home, 'settings.json'), 'utf8')).env
+  /** Writes `text` (default: no JSON). -> what was there. */
+  w.breakSettings = (text = '{') => { const file = path.join(home, 'settings.json'), was = fs.readFileSync(file, 'utf8'); fs.writeFileSync(file, text); return was }
+  w.job = (short) => JSON.parse(fs.readFileSync(path.join(home, 'jobs', short, 'state.json'), 'utf8'))
   let naps = [], parked = () => {}
   /** A server over the same folder: the first one, or a new one after the last died (nothing of that one runs on). */
   w.start = (options = {}) => {
@@ -102,7 +121,7 @@ function world(t, { pool = true, jobs = [J1, J2], flagged = [], respawnMs = 5000
       at(() => { dead(); return never() })
       w.switchTo(to, meta).then(() => failed(new Error('the switch finished')), failed)
     })
-    w.onCheck = null; w.respawnOf = () => 'ok'
+    w.onCheck = w.onWrite = w.onLine = w.onActivate = w.check = null; w.respawnOf = () => 'ok'
     w.start()
   }
   w.restarted = () => w.respawns.map((r) => r.short)
@@ -150,7 +169,9 @@ test('lastChangeAt: the same after an Undo, a failed switch that was put back ch
   w.check = () => ({ ok: false, reason: 'signed in to a different account' })
   assert.equal((await w.switchTo('B')).restored, true)
   assert.equal(await w.account.lastChangeAt(), S)
+  const lines = w.lines().length
   assert.deepEqual(await Promise.all([w.start().lastChangeAt(), w.account.lastChangeAt()]), [S, S])
+  assert.equal(w.lines().length, lines, 'the line that says so ends it')
   await w.account.undo()
   const undone = w.log().at(-1)
   assert.equal(undone.action, 'undo')
@@ -529,4 +550,244 @@ test('restartDue: a switch that was put back leaves the older change and its res
   w.check = () => ({ ok: false, reason: 'signed in to a different account' })
   assert.equal((await w.switchTo('B')).restored, true)
   assert.deepEqual(due(w), [J1, J2])
+})
+
+// ---- the server dies before the switch line ----
+
+/** Whose model each job's file names: the pool's, one of the login itself ('own'), or none (''). */
+const models = (w) => Object.keys(w.jobs).map((short) => ({ 'cc/claude-opus-5-5': 'pool', 'claude-opus-5-5': 'own' })[w.job(short).respawnFlags[1]] || '')
+/** Dies before the switch line is written: the login and every file are changed. */
+const atLine = (w) => (stop) => { w.onLine = (e) => (e.action === 'switch' ? stop() : 0) }
+/** Dies before file `name` is written. */
+const atFile = (w, name) => (stop) => { w.onWrite = (x) => (x === name ? stop() : 0) }
+
+test('the \'switching\' line is on disk before anything is changed, and names what will be', async (t) => {
+  const w = world(t, { jobs: [J1, J2, J3] })
+  w.openTerminal(J3)
+  let seen
+  w.onActivate = () => { seen = w.lines() }
+  await w.switchTo('B', { reason: 'off_pool' })
+  assert.deepEqual(seen, [{ at: NOW, action: 'switching', backup: fs.readdirSync(path.join(w.dataDir, 'account-backups'))[0],
+    line: { action: 'switch', from: 'pool', to: 'personal', account: 'B', auto: true, restart: { jobs: [J1, J2], profile: true, defer: true } }, late: [], terminal: [J3] }])
+})
+
+test('died before the switch line, off the pool: the next start writes it with the time of the switch, and restarts the jobs but none restarted since', async (t) => {
+  const notes = [], sent = []
+  const w = world(t, { jobs: [J1, J2, J3] })
+  w.openTerminal(J3)
+  w.onActivate = () => { w.t += 20_000 } // it renews the login first
+  const S = NOW + 20_000
+  await w.dieDuring('B', atLine(w))
+  assert.deepEqual([w.log(), w.restarted(), w.live, w.t], [[], [], 'B', S + CHECK_MS])
+  w.t = S + 5 * MIN
+  w.jobs[J1].liveSince = w.t // the user restarted it
+  w.t += 5 * MIN
+  w.identify = () => { throw new Error('offline') } // the settings tell enough
+  w.start({ onLoginChanged: (x) => { notes.push(x); return { seq: 7 } }, onSwitched: async (x) => { sent.push(x) } })
+  assert.deepEqual(await Promise.all([w.account.lastChangeAt(), w.account.lastChangeAt()]), [S, S])
+  assert.deepEqual(w.log(), [{ at: S, action: 'switch', from: 'pool', to: 'personal', account: 'B', auto: true, restored: false, cutShort: true, restart: { jobs: [J1, J2], profile: true } }], 'once')
+  assert.deepEqual([w.told, notes, sent], [[[J3]], [{ at: S, profile: 'personal', reason: 'switch' }], [{ at: w.t, profile: 'personal', reason: 'switch', seq: 7 }]])
+  assert.equal(w.account.isBusy(), false)
+  await w.minutes(20)
+  assert.deepEqual(w.restarted(), [J2])
+  w.start()
+  assert.equal(await w.account.lastChangeAt(), S)
+  await w.minutes(20)
+  assert.deepEqual([w.restarted(), w.log().filter((e) => e.action === 'switch').length, w.told.length], [[J2], 1, 1], 'nor again by a later start')
+})
+
+test('died before the switch line, to the pool: the same', async (t) => {
+  const w = world(t, { flagged: [J1, J2], jobs: [J1, J2, J3] })
+  await w.switchTo('personal')
+  await w.pass(H)
+  const S = w.t
+  w.openTerminal(J3)
+  await w.dieDuring('pool', atLine(w))
+  w.closeTerminal(J3)
+  w.respawns.length = 0
+  w.t += 30 * MIN
+  assert.equal(await w.account.lastChangeAt(), S)
+  assert.deepEqual(w.told, [], 'closed by now')
+  assert.deepEqual([w.log().at(-1).to, w.log().at(-1).restart], ['pool', { jobs: [J1, J2], profile: true }])
+  await w.minutes(20)
+  assert.deepEqual([w.restarted(), models(w)], [[J1, J2], ['pool', 'pool', '']])
+})
+
+test('died halfway through the jobs\' files: the rest is written before anything is restarted, off the pool and to it', async (t) => {
+  const w = world(t, { flagged: [J1, J2, J3], jobs: [J1, J2, J3] })
+  await w.dieDuring('B', atFile(w, `${J2}/state.json`))
+  assert.deepEqual([w.settings().ANTHROPIC_AUTH_TOKEN, models(w)], ['', ['own', 'pool', 'pool']])
+  w.t += 10 * MIN
+  let seen
+  await new Promise((dead) => { // so does the next one
+    w.onWrite = (name) => { if (name === `${J3}/state.json`) { seen = w.account.isBusy(); dead(); return never() } }
+    w.account.lastChangeAt().then(dead)
+  })
+  assert.deepEqual([seen, models(w), w.log()], [true, ['own', 'own', 'pool'], []], 'no switch may start meanwhile')
+  w.onWrite = seen = null
+  w.start()
+  w.t += 10 * MIN
+  w.onCheck = () => { seen ??= models(w) }
+  await w.minutes(20)
+  assert.deepEqual([seen, w.restarted(), await w.account.lastChangeAt()], [['own', 'own', 'own'], [J1, J2, J3], NOW])
+
+  await w.pass(H)
+  const S = w.t
+  await w.dieDuring('pool', atFile(w, `${J2}/state.json`))
+  assert.deepEqual([w.settings().ANTHROPIC_AUTH_TOKEN, models(w)], ['tok', ['pool', 'own', 'own']])
+  w.t += 10 * MIN
+  w.respawns.length = 0; seen = null
+  w.onCheck = () => { seen ??= models(w) }
+  await w.minutes(20)
+  assert.deepEqual([seen, w.restarted(), await w.account.lastChangeAt()], [['pool', 'pool', 'pool'], [J1, J2, J3], S])
+  assert.equal(fs.existsSync(path.join(w.dataDir, 'pool-profile.json')), false, 'as after a switch that went through')
+})
+
+test('died before anything changed, or with only the stored login changed: still on the pool, and nothing is restarted', async (t) => {
+  for (const at of [(w) => (stop) => { w.onActivate = stop }, (w) => atFile(w, 'settings.json')]) {
+    const w = world(t)
+    w.write(NEW, { ...NEW, at: NOW - 500, from: 'personal', to: 'pool' }, { at: NOW - 400, action: 'restart', results: [] })
+    for (const j of Object.values(w.jobs)) j.liveSince = NOW - 300
+    await w.dieDuring('B', at(w))
+    w.t += 10 * MIN
+    assert.deepEqual(await w.minutes(20), [])
+    assert.deepEqual([w.restarted(), await w.account.lastChangeAt(), w.settings().ANTHROPIC_AUTH_TOKEN], [[], NOW - 500, 'tok'])
+    const last = w.log().at(-1)
+    assert.deepEqual([last.action, last.restored, last.reason, last.restart], ['switch', true, 'Agentville stopped before the login had changed', undefined])
+    w.live = 'A'
+    await w.switchTo('B')
+    assert.deepEqual([switchLine(w).to, switchLine(w).restored, w.restarted()], ['personal', false, [J1, J2]], 'the next switch is a normal one')
+  }
+})
+
+test('account -> account: only the live login tells whether it went through; until that is known nothing is decided', async (t) => {
+  const FIRST = { at: NOW - H, action: 'switch', from: 'personal', to: 'personal', account: 'A', auto: true, verified: true, restored: false, restart: { jobs: [] } }
+  /** The next server finds the login `who(live)` (it throws: can't be told). J2 carries old pool settings, which such a switch cleans up. */
+  const died = async (at, who = (live) => live) => {
+    const w = world(t, { pool: false, flagged: [J2] })
+    w.write(FIRST)
+    await w.dieDuring('B', at(w))
+    w.t += 10 * MIN
+    w.identify = who
+    return w
+  }
+  const there = await died(atLine)
+  assert.equal(await there.account.lastChangeAt(), NOW)
+  assert.deepEqual([switchLine(there).account, switchLine(there).restart], ['B', { jobs: [J2] }])
+  await there.minutes(20)
+  assert.deepEqual(there.restarted(), [J2])
+
+  const half = await died((w) => atFile(w, `${J2}/state.json`)) // its settings are cleaned up by the next server
+  assert.equal(await half.account.lastChangeAt(), NOW)
+  assert.deepEqual([switchLine(half).restart, models(half)], [{ jobs: [J2] }, ['', 'own']])
+
+  const old = await died((w) => (stop) => { w.onActivate = stop })
+  assert.equal(await old.account.lastChangeAt(), NOW - H)
+  assert.equal(switchLine(old).restored, true)
+  const other = await died(atLine, () => 'A') // signed in by hand since
+  assert.equal(await other.account.lastChangeAt(), NOW - H)
+  assert.equal(switchLine(other).restored, true)
+  const none = await died(atLine)
+  none.live = null // signed out
+  assert.equal(await none.account.lastChangeAt(), NOW - H)
+  assert.equal(switchLine(none).restored, true)
+
+  for (const unsure of [() => { throw new Error('offline') }, () => null]) { // null: the answer fits no saved account
+    const w = await died(atLine, unsure)
+    assert.equal(await w.account.lastChangeAt(), NOW - H)
+    assert.deepEqual((await w.account.resumeRestarts(w.scan())).queued, [])
+    assert.equal(w.lines().at(-1).action, 'switching', 'nothing is written')
+    w.identify = null
+    assert.equal(await w.account.lastChangeAt(), NOW - H, 'not asked again at once')
+    w.t += 30_000
+    assert.equal(await w.account.lastChangeAt(), NOW)
+    assert.deepEqual(switchLine(w).restart, { jobs: [J2] })
+  }
+})
+
+test('a switch cut short is left alone while switching is blocked or a permission-mode switch runs, and settled by the next switch', async (t) => {
+  const w = world(t, { flagged: [J1, J2] })
+  await w.dieDuring('B', atFile(w, `${J1}/state.json`))
+  w.blocked = 'off'
+  assert.equal(await w.account.lastChangeAt(), 0)
+  w.blocked = ''; w.permBusy = true
+  assert.equal(await w.account.lastChangeAt(), 0)
+  assert.deepEqual([w.log(), models(w)], [[], ['pool', 'pool']])
+  w.permBusy = false
+  w.t += MIN
+  let busy
+  w.onActivate = () => { busy = w.account.isBusy() }
+  await w.switchTo('A')
+  assert.equal(busy, true, 'the switch still holds the lock')
+  const [first, second] = w.log().filter((e) => e.action === 'switch')
+  assert.deepEqual([first.at, first.account, first.cutShort], [NOW, 'B', true])
+  assert.deepEqual([second.account, second.restart], ['A', { jobs: [J1, J2], profile: true }], 'they still ran on the pool')
+  assert.deepEqual([w.restarted(), models(w)], [[J1, J2], ['own', 'own']])
+})
+
+test('jobs that still waited for the restart off the pool when an account switch was cut short get it from the next start', async (t) => {
+  const w = world(t)
+  w.respawnOf = (short) => (short === J2 ? 'fail' : 'ok')
+  await w.switchTo('personal')
+  await w.dieDuring('B', atLine(w))
+  w.respawns.length = 0
+  await w.minutes(20)
+  assert.deepEqual([switchLine(w).restart, w.restarted()], [{ jobs: [J2], profile: true }, [J2]])
+})
+
+test('recorded: what the server waits for before it exits, over once the line of a switch or an Undo is written, or the switch has failed', async (t) => {
+  const w = world(t)
+  const state = async () => { let over = false; w.account.recorded().then(() => { over = true }); await new Promise(setImmediate); return over }
+  assert.equal(await state(), true)
+  const seen = {}
+  w.onActivate = async () => { seen.activate = await state() }
+  w.onCheck = async () => { seen.restarts ??= [await state(), w.log().map((e) => e.action)] }
+  w.onLine = async (e) => { seen[e.action] ??= await state() }
+  await w.switchTo('B')
+  await w.account.undo()
+  assert.deepEqual(seen, { switching: false, activate: false, switch: false, restarts: [true, ['switch']], restart: true, undo: false }, 'not for the restarts')
+  assert.equal(await state(), true)
+  w.onLine = null; w.onActivate = () => { throw new Error('no') }
+  await assert.rejects(w.switchTo('B'))
+  assert.equal(await state(), true)
+})
+
+test('a switch cut short is not settled in the middle of an Undo, nor while the settings can\'t be read', async (t) => {
+  const w = world(t, { pool: false })
+  w.write({ at: NOW - H, action: 'undo', backup: 'x', profile: 'personal' })
+  await w.dieDuring('B', atLine(w))
+  const lines = w.lines().length
+  let during
+  w.onRestore = async () => { during = w.account.lastChangeAt(); await during }
+  await w.account.undo()
+  assert.deepEqual([await during, w.live, w.lines().slice(lines).map((e) => e.action)], [NOW - H, 'A', ['undo']])
+
+  const broken = world(t)
+  await broken.dieDuring('personal', atLine(broken))
+  const text = broken.breakSettings()
+  assert.deepEqual([await broken.account.lastChangeAt(), broken.account.isBusy()], [0, false])
+  broken.breakSettings(text)
+  broken.t += MIN
+  assert.equal(await broken.account.lastChangeAt(), NOW)
+})
+
+test('a switch cut short whose backup set is gone is settled with the time it began', async (t) => {
+  const w = world(t, { pool: false, flagged: [J2] })
+  await w.dieDuring('B', atFile(w, `${J2}/state.json`))
+  fs.rmSync(path.join(w.dataDir, 'account-backups'), { recursive: true })
+  w.t += H
+  assert.equal(await w.account.lastChangeAt(), NOW)
+  assert.deepEqual([switchLine(w).restart, models(w)], [{ jobs: [J2] }, ['', 'own']])
+})
+
+test('a file that can\'t be finished doesn\'t hold back the line: the login has changed, so the jobs are restarted', async (t) => {
+  const w = world(t, { flagged: [J1, J2] })
+  await w.dieDuring('B', atFile(w, `${J2}/state.json`))
+  w.onWrite = (name) => { if (name === `${J2}/state.json`) throw new Error('disk full') }
+  w.t += MIN
+  assert.equal(await w.account.lastChangeAt(), NOW)
+  assert.deepEqual([switchLine(w).restart, w.account.isBusy()], [{ jobs: [J1, J2], profile: true }, false])
+  w.onWrite = null
+  await w.minutes(20)
+  assert.deepEqual(w.restarted(), [J1, J2])
 })

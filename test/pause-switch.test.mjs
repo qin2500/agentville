@@ -40,7 +40,7 @@ for (const stops of [false, true]) {
     accounts: { A: acct() }, pool: 'up', vpnMs: 20e3 }, async (w) => {
     if (stops) w.stopAfterRestarts(0)
     await w.minute()
-    const [, line, ...rest] = log(w), jobs = w.agents.map((a) => a.jobId)
+    const [, line, ...rest] = log(w).filter((l) => l.action !== 'switching'), jobs = w.agents.map((a) => a.jobId)
     assert.deepEqual([line.action, line.at, line.results], ['switch', w.changedAt, undefined])
     assert.deepEqual([...line.restart.jobs].sort(), jobs)
     if (stops) assert.deepEqual(rest, [])

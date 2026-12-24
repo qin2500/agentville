@@ -2222,10 +2222,11 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
   server.on('close', () => resetWeb.close())
   /**
    * Before the process exits (cli.mjs, on SIGINT/SIGTERM/SIGHUP): get Claude's login off a company seat, since nothing
-   * watches it while the server is down. Bounded by `ms` so a slow network never holds the exit; never throws.
+   * watches it while the server is down. First a switch under way gets to its line in the log (account.mjs), which the next
+   * start would have to work out otherwise. Bounded by `ms` so a slow network never holds the exit; never throws.
    */
   const beforeExit = (ms = 5000) => (accountsBlocked() ? Promise.resolve() : Promise.race([
-    Promise.resolve().then(() => sampler.park('shutdown')).catch(() => {}),
+    Promise.resolve().then(() => account.recorded()).then(() => sampler.park('shutdown')).catch(() => {}),
     new Promise((r) => setTimeout(r, ms).unref?.()),
   ]))
   Object.assign(server, { beforeExit, owners, t3, ownedDelivery, nudgeAgents, limitResumeAgents: async () => { cached = null; return agentsOf('claude') }, sampler, samplers, providerSwitch, handoffs, providerSettings, launches, spend, terms, updater, subLimit, usagePause, limitResume, prewarm: () => snapshot().catch(() => {}) })

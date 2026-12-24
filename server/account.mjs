@@ -19,7 +19,9 @@
  *
  * The switch line in account-log.jsonl is written the moment the new login is in place, before any restart, and names the
  * jobs to restart; the results follow in a 'restart' line. So the restarts left over by a crash, and the ones that
- * failed, are finished later (resumeRestarts).
+ * failed, are finished later (resumeRestarts). Before anything is changed a 'switching' line says what is about to happen: if
+ * Agentville stops between the two, the next one finds out whether the login had changed, finishes the files and writes the
+ * switch line with the time of the switch (lastChange). An Undo has no such line.
  *
  * Every edit is preceded by a backup set (including Claude's credential; newest 10 kept). A
  * rollback or Undo puts back only what that switch changed, and for job files only the
@@ -83,6 +85,8 @@ export const KEEP_BACKUPS = 10
 export const RESPAWN_GUARD_MS = 10 * 60_000
 /** How long a job whose restart failed is left alone before the next try; the last wait repeats. */
 const RETRY_MS = [2, 4, 8, 15].map((min) => min * 60_000)
+/** Whether a switch that was cut short went through can't be told yet: asked again after this. */
+const UNSURE_MS = 30_000
 const IN_TERMINAL = 'Open in a terminal: restart it there'
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 const fail = (status, message) => Object.assign(new Error(message), { status })
@@ -480,17 +484,18 @@ export function createAccount({
       files.push('credential.json', 'oauth-account.json')
     }
     const meta = { at: Date.now(), reason, files, changed: [], credentialAccount: cred.id || null }
-    const writeMeta = () => fsp.writeFile(path.join(dir, 'meta.json'), JSON.stringify(meta) + '\n', { mode: 0o600 })
-    await writeMeta()
+    await writeMeta(dir, meta)
     await prune()
-    /** Record (before writing it) that this switch changes `name` ('settings.json', 'jobs/<short>.json', …). */
-    const touch = async (...names) => {
-      const add = names.filter((n) => !meta.changed.includes(n))
-      if (!add.length) return
-      meta.changed.push(...add)
-      await writeMeta()
-    }
-    return { dir, touch }
+    return { dir, touch: toucher(dir, meta) }
+  }
+  const writeMeta = (dir, meta) => fsp.writeFile(path.join(dir, 'meta.json'), JSON.stringify(meta) + '\n', { mode: 0o600 })
+  /** Record in set `dir` (before writing it) that its switch changes `name` ('settings.json', 'jobs/<short>.json', …), and when. */
+  const toucher = (dir, meta, when = clock) => async (...names) => {
+    const add = names.filter((n) => !meta.changed.includes(n))
+    if (!add.length) return
+    meta.changed.push(...add)
+    meta.touchedAt = when()
+    await writeMeta(dir, meta)
   }
 
   /** Does backup set `name` hold pool gateway settings, not Personal routing neutralizers? */
@@ -589,22 +594,76 @@ export function createAccount({
   // The last change of Claude's account here (a switch that wasn't rolled back, or an Undo); after a start, from the log.
   // `restart`: the switch line's `{ jobs, profile?, defer? }`, null for an Undo and for a line from before it was written.
   // `done`: jobs restarted since, or given up on. `tries`: short -> { n, next } of failed restarts. `told`: onTerminalJobs.
-  let change = null
+  // `settling`: a switch cut short that is being looked into (settle), `unsureAt`: when that last had no answer.
+  let change = null, settling = null, unsureAt = -Infinity
   const changeOf = (e, told = new Set()) => (e?.action === 'undo' || (e?.action === 'switch' && !e.restored)
     ? { at: e.at, restart: Array.isArray(e.restart?.jobs) ? e.restart : null, done: new Set(), tries: new Map(), told } : null)
-  async function lastChange() {
+  /**
+   * That last change. A 'switching' line without a switch line after it is a switch that was cut short: settled first. While
+   * that can't be done (`locked`: the caller is a switch itself, which holds `busy`) it is the change before, and not kept.
+   */
+  async function lastChange({ locked = false } = {}) {
     if (change) return change
     const told = new Set()
-    let found = null
+    let found = null, cut = null, ended = false
     const log = await fsp.readFile(path.join(dataDir, 'account-log.jsonl'), 'utf8').catch(() => '')
     for (const line of log.trim().split('\n').reverse()) {
       let e
       try { e = JSON.parse(line) } catch { continue }
+      if (e?.action === 'switching' && !ended) cut ??= e
+      if (e?.action === 'switch') ended = true
       if ((found = changeOf(e, told))) break
       if (e?.action === 'restart' && Array.isArray(e.results)) for (const r of e.results) if (r?.detail === IN_TERMINAL) told.add(r.id)
     }
-    // A switch recorded while the file was read is newer. No change at all: at 0, and nothing to restart.
-    return (change ??= found || changeOf({ action: 'undo', at: 0 }))
+    if (change || settling) return change || settling // a switch recorded, or another caller that got here first
+    found ??= changeOf({ action: 'undo', at: 0 }) // no change at all: at 0, and nothing to restart
+    if (!Array.isArray(cut?.line?.restart?.jobs)) return (change = found)
+    if ((busy && !locked) || permBusy() || isBlocked() || clock() - unsureAt < UNSURE_MS) return found
+    settling = settle(cut, found).catch((e) => {
+      console.warn(`[account] a switch that was cut short is not settled: ${stderrLine(e?.message)}`)
+      unsureAt = clock()
+      return found
+    }).finally(() => { settling = null })
+    return settling
+  }
+
+  /**
+   * The switch that `cut` announced has no line of its own: Agentville stopped before it was written. Did the login change?
+   * Then finish the files that were still to be written and add the line, with the time of the switch: a job restarted since
+   * is on the new login already. `before`: the change before it. -> the last change.
+   */
+  async function settle(cut, before) {
+    const { line, late = [], terminal = [] } = cut, { from, to, account: id } = line, moved = from !== to
+    const mine = !busy // no switch starts meanwhile
+    busy = true
+    try {
+      let there = profileOf(await readSettings()) === to // the stored login alone may have changed: not in use on the pool
+      if (there && !moved && id) {
+        const live = await accounts.readLive().then((text) => (text ? accounts.identify(text, { network: true }) : '')).catch(() => null)
+        if (live === null) { unsureAt = clock(); return before }
+        there = live === id
+      }
+      if (!there) {
+        change = before
+        await audit({ ...line, restart: undefined, restored: true, reason: 'Agentville stopped before the login had changed', results: [] }).catch(unlogged)
+        return change
+      }
+      const dir = path.join(backupRoot, path.basename(String(cut.backup)))
+      const meta = await fsp.readFile(path.join(dir, 'meta.json'), 'utf8').then(JSON.parse).catch(() => ({ changed: [] }))
+      const at = meta.touchedAt || cut.at, record = toucher(dir, meta, () => at)
+      const touch = (...names) => record(...names).catch(() => {}) // the set may be gone: only an Undo needs it
+      const jobs = await activeJobs(new Set(line.restart.jobs))
+      try {
+        if (to === 'personal') await catchUpToPersonal(jobs, touch)
+        else if (fs.existsSync(stashFile)) await applyToPool(jobs, touch) // it removes the stash last
+      } catch (e) { console.warn(`[account] a switch that was cut short is not finished: ${stderrLine(e?.message)}`) } // the login has changed: go on
+      const restart = { ...line.restart, jobs: line.restart.jobs.filter((short) => moved || late.includes(short) || meta.changed.includes(`jobs/${short}.json`)) }
+      const note = loginChanged({ at, profile: to, reason: 'switch' })
+      await audit({ ...line, at, restored: false, cutShort: true, restart }).catch(unlogged)
+      if (moved) { const open = await openInTerminal(jobs); tellTerminal(terminal.filter((short) => open.has(short))) }
+      switched({ profile: to, reason: 'switch', seq: note?.seq }) // not waited for
+      return change
+    } finally { if (mine) busy = false }
   }
   const lastChangeAt = async () => (await lastChange()).at
   async function audit(entry) {
@@ -613,6 +672,13 @@ export function createAccount({
     await fsp.mkdir(dataDir, { recursive: true })
     await fsp.appendFile(path.join(dataDir, 'account-log.jsonl'), JSON.stringify(line) + '\n', { mode: 0o600 })
   }
+
+  const unlogged = (e) => console.warn(`[account] switch not logged: ${stderrLine(e?.message)}`) // the login has changed: go on
+
+  // Settled unless a switch or an Undo is on its way to its line in the log: what the server waits for before it exits.
+  let recorded = Promise.resolve()
+  /** One begins. -> what to call once its line is written, or it is over without one. */
+  const recording = () => { let done; recorded = new Promise((ok) => { done = ok }); return done }
 
   /** Tell onTerminalJobs about jobs it hasn't heard of since the last change. Never throws. */
   function tellTerminal(shorts) {
@@ -1091,7 +1157,9 @@ export function createAccount({
     generation++
     const meta = { auto: auto === true, ...(plainWhy(why) && { why: plainWhy(why) }) }
     const defer = ['rebalance', 'off_pool'].includes(reason ?? (auto ? 'out' : 'manual'))
+    const logged = recording()
     try {
+      const before = await lastChange({ locked: true }) // it may still have files to finish
       const settings = await readSettings()
       const from = profileOf(settings)
       const toProfile = body.to === 'pool' ? 'pool' : 'personal'
@@ -1133,7 +1201,18 @@ export function createAccount({
       if (!auto) plans.delete(body.confirm)
       switches.push(now)
 
+      // Routing hot-reloads, but remaining model/provider launch state may require an idle
+      // restart on a profile change. Account -> account restarts only jobs with changed settings.
+      const profileChange = toProfile !== from
+      // A job that still waits for its restart from the change before (to or from the pool) needs it all the more.
+      const waits = (id) => before.restart?.profile && before.restart.jobs.includes(id) && !before.done.has(id) && (agents || []).some((a) => a?.jobId === id && a.liveSince > 0 && a.liveSince < before.at)
+      const late = jobs.map((j) => j.short).filter((id) => !profileChange && waits(id))
+      // A profile change (to or from the pool) only reaches a job through a restart: such a job is never given up on.
+      const how = { ...((profileChange || late.length > 0) && { profile: true }), ...(defer && { defer: true }) }
+
       const { dir, touch } = await backup(allJobs, `switch to ${toAccount ? 'account' : body.to}`, { text: liveText, id: liveId })
+      // What is about to change, for the next start if this one ends before the switch line below (settle).
+      await audit({ at: clock(), action: 'switching', backup: path.basename(dir), line: { action: 'switch', from, to: toProfile, account: toAccount, ...meta, restart: { jobs: jobs.map((j) => j.short), ...how } }, late, terminal }).catch(unlogged)
       let changedJobs
       try {
         // The stored login's tokens may have rotated since it was saved: keep its slot current.
@@ -1178,18 +1257,9 @@ export function createAccount({
       // still restarted (resumeRestarts).
       const changedAt = clock()
       const note = loginChanged({ at: changedAt, profile: toProfile, reason: 'switch' })
-      // Routing hot-reloads, but remaining model/provider launch state may require an idle
-      // restart on a profile change. Account -> account restarts only jobs with changed settings.
-      const profileChange = toProfile !== from
-      // A job that still waits for its restart from the change before (to or from the pool) needs it all the more.
-      const before = await lastChange()
-      const waits = (id) => before.restart?.profile && before.restart.jobs.includes(id) && !before.done.has(id) && (agents || []).some((a) => a?.jobId === id && a.liveSince > 0 && a.liveSince < before.at)
-      const late = jobs.map((j) => j.short).filter((id) => !profileChange && waits(id))
       const toRestart = jobs.map((j) => j.short).filter((id) => profileChange || changedJobs.includes(id) || late.includes(id))
-      // A profile change (to or from the pool) only reaches a job through a restart: such a job is never given up on.
-      const how = { ...((profileChange || late.length > 0) && { profile: true }), ...(defer && { defer: true }) }
-      const unlogged = (e) => console.warn(`[account] switch not logged: ${stderrLine(e?.message)}`) // the login has changed: go on
       await audit({ at: changedAt, action: 'switch', from, to: toProfile, account: toAccount, ...meta, ...verified, restored: false, restart: { jobs: toRestart, ...how } }).catch(unlogged)
+      logged()
       if (profileChange) tellTerminal(terminal)
 
       // A new login (another saved account): its organization can't use the old prompt cache, so each large idle agent is
@@ -1230,7 +1300,7 @@ export function createAccount({
       // Agentville Code's threads next to the terminal sessions (F6): what the fork did with each.
       const t3 = await switched({ profile: toProfile, reason: 'switch', seq: note?.seq })
       return { to: body.to, restored: false, results, sessions, t3, ...verified, compaction, ...(vpn && { vpn }) }
-    } finally { busy = false }
+    } finally { busy = false; logged() }
   }
 
   /** Resolves when no restart is waiting any more, with that background pass's results ([] if none). */
@@ -1260,6 +1330,7 @@ export function createAccount({
     }
     busy = true
     generation++
+    const logged = recording()
     try {
       // The switch being undone no longer needs its restarts.
       restartQueue.clear()
@@ -1271,8 +1342,8 @@ export function createAccount({
       const note = loginChanged({ profile, reason: 'undo' })
       switched({ profile, reason: 'undo', seq: note?.seq }) // not waited for: an Undo returns at once
       return { profile, restoredFrom: meta.reason }
-    } finally { busy = false }
+    } finally { busy = false; logged() }
   }
 
-  return { status, switchTo, undo, settled, respawnStale, resumeRestarts, restartDue, noteDrift, accounts, compactor, isBusy: () => busy, lastChangeAt, poolAvailable: () => fs.existsSync(stashFile), profile: async () => profileOf(await readSettings()) }
+  return { status, switchTo, undo, settled, respawnStale, resumeRestarts, restartDue, noteDrift, accounts, compactor, isBusy: () => busy, lastChangeAt, recorded: () => recorded, poolAvailable: () => fs.existsSync(stashFile), profile: async () => profileOf(await readSettings()) }
 }
