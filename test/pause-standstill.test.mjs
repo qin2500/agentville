@@ -256,3 +256,40 @@ test('the notice that nobody is left to ask does not come again with every retur
   for (const a of w.agents) assert.equal(told(a).length, 1, `${a.name}: told at ${told(a)}`)
   w.done()
 })
+
+test('the reset that "Agents stopped" names is one after which somebody can go on, not that of one model on an account that is out', async () => {
+  // Minute 5: j1's model is out until 100, and there is no other account. Minute 30: this one is out until 240, so at 100 nobody can work.
+  const w = createWorld({ accounts: { A: acct({ five: 5, week: 10 }) }, active: 'A', pool: 'none', agents: NAMES, ends: [], stopped: [], models: { j2: 'sonnet', j3: 'sonnet' } })
+  const { start, to, min, stopped } = clock(w), [j1] = w.agents, inWords = (at) => new Date(at).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })
+  const names = () => w.notices.filter((n) => n.title === 'Agents stopped').map((n) => [100, 240].filter((m) => n.message.includes(inWords(start + m * MIN))).join())
+  w.burn = 0.01
+  await to(5)
+  w.accounts.A.opusOut = start + 100 * MIN
+  w.message(j1, false, true)
+  await to(30)
+  assert.deepEqual(names(), ['100'])
+  w.accounts.A.five = 100
+  for (const a of w.agents.slice(1)) w.message(a, false, true)
+  await to(95)
+  assert.deepEqual(names(), ['100', '240'], `told at ${stopped()}`)
+  assert.equal(min(w.accounts.A.fiveAt), 240)
+  w.done()
+})
+
+test('a job that waited for its model while Agentville was off, until more than 12 hours after the reset, is named once', async () => {
+  // Minute 5: j1's model is out until 60, the others work on. From 30 to 810 Agentville is off. The processes stay.
+  const w = createWorld({ accounts: { A: acct({ five: 5, week: 10 }) }, active: 'A', pool: 'none', agents: NAMES, ends: [], stopped: [], models: { j2: 'sonnet', j3: 'sonnet' } })
+  const { start, to, min } = clock(w), [j1] = w.agents, own = () => w.notices.filter((n) => n.type === 'left' && (n.ids || [n.id]).includes(j1.id)).map((n) => Math.round(min(n.at)))
+  w.burn = 0.01
+  await to(5)
+  w.accounts.A.opusOut = start + 60 * MIN
+  w.message(j1, false, true)
+  await to(30)
+  w.stop()
+  await to(60 + 12.5 * 60)
+  await w.start()
+  await to(60 + 15 * 60)
+  assert.equal(own().length, 1, `named at ${own().slice(0, 5)}, told at ${w.sent.filter((m) => m.id === j1.id).map((m) => `${min(m.at).toFixed(1)} ${m.by}`)}`)
+  between(own()[0], 60 + 12.5 * 60, 60 + 12.5 * 60 + 10, 'j1 is named')
+  w.done()
+})
