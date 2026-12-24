@@ -1,5 +1,5 @@
-// Days of simulated work: accounts filling up and resetting, one model running out, the network and the pool coming and
-// going, answers cut off (one or all at once), requests throttled, tokens expiring, restarts failing, the server stopping
+// Days of simulated work: accounts filling up and resetting, one model running out, the network, Anthropic's host alone and the
+// pool coming and going, answers cut off (one or all at once), requests throttled, tokens expiring, restarts failing, the server stopping
 // (also halfway through a switch, before or after its line is in the log), the Mac asleep. Nobody helps by hand. Checked
 // every minute, against the world itself and not against what the sampler believes. An account can run the fleet unless more
 // than half of the jobs use a model that is out there:
@@ -7,10 +7,12 @@
 //      called dead (none is), into the pool only when no account, company seat included, can run the fleet, and no two
 //      moves for a model within an hour, unless more than half of the jobs are stopped on such a limit;
 //   2. at most one "continue" per stop, none before a limit's own reset while the job is on the same login, and none to a
-//      job that the network cut off while it is still away (for a minute nobody may know);
+//      job that the network cut off while it is still away (for a minute nobody may know), but for one on the pool that has
+//      waited 2 hours for it: a probe, or the first job of a fleet that the network cut off. The end of a pause doesn't
+//      ask for the network: a job told by it then is told again, and works, once the network is back;
 //   3. the pool counts as out only once everybody there is stopped, or 5 min after a refusal without a reply to anyone;
-//   4. no pause goes on while an account has room (on the pool: a probe's wait after it works again, as long as a job that
-//      can be asked has a try left; `nobodyLeft` counts the pauses without one), and no job stays stopped then. One stopped on a model limit counts once that limit is over, or when another account has room;
+//   4. no pause goes on while an account has room (on the pool: a probe's wait after it works again, and 2 hours at
+//      most for Anthropic's host if the network cut a job off, as long as a job that can be asked has a try left; `nobodyLeft` counts the pauses without one), and no job stays stopped then. One stopped on a model limit counts once that limit is over, or when another account has room;
 //   5. with every job stopped on a plain limit and nothing that can run, the fleet is paused, and that pause does not lift;
 //   6. at most 3 "continue" without a reply, a switch or a reset in between, one probe at a time, and no second pause message
 //      to a job that hasn't worked since the first;
@@ -18,13 +20,15 @@
 //      while the pool takes them. Only a move that half of the jobs or fewer need may wait for the hour after another one;
 //   8. on a pool that is out because it can't sign in to its own accounts the user has heard of it since the last reply there,
 //      and hears of it again only after one, or for a return 5 hours later; while others get replies, once for the same jobs;
-//   9. the log names the login that the settings name, every job gets there, and none is restarted twice for one move.
+//   9. while the network keeps every job from a reply the user hears of it: an hour after the first one was cut off and every
+//      hour from then on, not more often (one about the pool's administrator stands for it);
+//  10. the log names the login that the settings name, every job gets there, and none is restarted twice for one move.
 // Some accounts are a company seat (the last resort), low priority (a reserve is kept) or quarantine (taken first).
 // PAUSE_SIM_SEEDS and PAUSE_SIM_DAYS make it longer, PAUSE_SIM_FIRST is the first seed. A failure names its seed. With
 // PAUSE_SIM_SEEDS the most messages one job got are printed.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { companyBlock, FALLBACK_MIN_ROOM, FALLBACK_MIN_FIVE_ROOM, MODEL_HOP_MS, OUT_AT, POOL_LEAVE_MIN_ROOM, withReserve } from '../server/autoswitch.mjs'
+import { companyBlock, CUT_NOTICE, FALLBACK_MIN_ROOM, FALLBACK_MIN_FIVE_ROOM, MODEL_HOP_MS, OUT_AT, POOL_LEAVE_MIN_ROOM, withReserve } from '../server/autoswitch.mjs'
 import { RESUME_TEXT } from '../server/usage-pause.mjs'
 import { MAX_AGE_MS } from '../server/limit-resume.mjs'
 import { acct, AWAY, createWorld, HALFWAY, NOW, SLEPT, MIN, H, DAY } from './pause-world.mjs'
@@ -32,12 +36,14 @@ import { acct, AWAY, createWorld, HALFWAY, NOW, SLEPT, MIN, H, DAY } from './pau
 const SEEDS = Number(process.env.PAUSE_SIM_SEEDS) || 2, DAYS = Number(process.env.PAUSE_SIM_DAYS) || 4, FIRST = Number(process.env.PAUSE_SIM_FIRST) || 1
 const PAUSE_SLACK = 5 // minutes a pause may outlast an account having room
 const POOL_SLACK = 45 + 5 // and the pool working again: a probe's wait, and its answer
+const HOLD_SLACK = 2 * 60 // and what a question may wait for Anthropic's host after the network cut a job off on the pool, which may work without it
 const STALL_SLACK = 10 // minutes every job may be stopped, with nothing that can run, before the fleet is paused
 const STOP_SLACK = 40 // minutes a job may stay stopped with room (limit-resume repeats at most every 30, and leaves stops over MAX_AGE_MS)
 const HOP_SLACK = 60 + 10 // and one stopped on a model limit, with room on another account only (the fleet moves for that once an hour, as long as no more than half of the jobs are)
 const LIFT_SLACK = 3 // minutes from a reply that shows room to the pause that lifts on it
 const MOVE_SLACK = 15 // minutes to leave the pool, or an account that can run nobody (a refusal just after a switch isn't trusted for 10)
 const NOTICE_SLACK = 2 // minutes from such a pool to the notice
+const NOTICE_EVERY = 60 // minutes between two while the network keeps everybody from a reply
 const NOTICE_FOR = 5 * H // a notice stands for a return to the pool this long after it
 const LOG_SLACK = 5 // minutes the log may name another login than the settings
 const JOIN_SLACK = 60 // and a job may run on the login from before a move to or from the pool (its turn ends first, a failed restart is tried again)
@@ -97,6 +103,8 @@ async function simulate(seed, stats, counts) {
   /** As the pool names them: 2 min to 2 h 47 min, half of them under 48 min. */
   const poolReset = () => (random() < 0.5 ? between(2, 48) : between(48, 167)) * MIN
   const told = new Set(), stoppedWithRoom = new Map(), joining = new Map()
+  /** The jobs that the end of a pause told while the network was away: { at, back }, `back` the minutes with room since it works again. */
+  const wasted = new Map()
   /** The jobs the pool refused because it can't sign in: when last, unless they got another answer there since. */
   const down = new Map()
   let downSince = -Infinity, poolReplyAt = 0
@@ -104,8 +112,10 @@ async function simulate(seed, stats, counts) {
   const known = new Map()
   /** Those the server saw on the login of then: { at, until, weekAt }, for the week it was in and until a reply shows otherwise. */
   const seen = new Map(), sawOut = (id, m, at) => { const e = seen.get(`${id} ${m}`); return e?.until > at && e.weekAt === w.accounts[id].weekAt }
-  let lastHop = 0, mislogged = 0, netUntil = 0, awaySince = 0, adminPlan = [], planned = false, noticeAt = -Infinity, unheard = 0, seenAnswers = 0, seenSent = 0, seenSwitches = 0, seenNotices = 0, lastProbe = 0
-  let pausedWithRoom = 0, stayed = 0, short = 0, wasPaused = false, wasOut = false, wasUp = true, nobodyLeft = false, idle = 0, sinceRoom = 0
+  let lastHop = 0, mislogged = 0, netUntil = 0, awaySince = 0, apiUntil = 0, apiSince = 0, poolSince = 0, adminPlan = [], planned = false, noticeAt = -Infinity, unheard = 0, cutNoticeAt = -Infinity, overdue = 0, toldAt = -Infinity, seenAnswers = 0, seenSent = 0, seenSwitches = 0, seenNotices = 0, lastProbe = 0
+  let pausedWithRoom = 0, held = 0, stayed = 0, short = 0, wasPaused = false, wasOut = false, wasUp = true, nobodyLeft = false, idle = 0, sinceRoom = 0
+  /** No account can be read, and no job on one gets out. */
+  const unread = () => w.offline || w.apiAway
   const fail = (what) => assert.fail(`seed ${seed}, ${((w.t - NOW) / H).toFixed(2)} h: ${what}`)
   try {
     while (w.t < NOW + DAYS * DAY) {
@@ -116,6 +126,15 @@ async function simulate(seed, stats, counts) {
         w.cutOffText = pick(AWAY)
         netUntil = w.t + between(1, 240) * MIN
         if (random() < 0.5) for (const a of w.agents.filter(atWork)) w.cutOff(a, pick(HALFWAY)) // the answers under way
+      }
+      if (w.apiAway && w.t >= apiUntil) w.apiAway = false
+      else if (!w.apiAway && once(w.active === 'pool' ? 600 : 2500)) { // for minutes, or for a whole night
+        w.apiAway = true
+        apiSince = w.t
+        apiUntil = w.t + (random() < 0.5 ? between(1, 60) : between(60, 600)) * MIN
+        if (w.active === 'pool') stats.apiAway++
+        const under = w.agents.filter(atWork) // what blocks that host, a VPN say, cuts the answers under way: all or one, on the pool too
+        if (under.length && random() < 0.7) for (const a of random() < 0.5 ? under : [pick(under)]) w.cutOff(a, pick(HALFWAY))
       }
       if (!w.offline && once(200)) for (const a of random() < 0.3 ? w.agents : [pick(w.agents)]) if (atWork(a)) w.cutOff(a, pick(HALFWAY))
       for (const a of w.agents) if (a.offline > 0) a.offline--; else if (once(6000)) a.offline = Math.ceil(between(1, 90)) // only this one can't get through
@@ -170,6 +189,8 @@ async function simulate(seed, stats, counts) {
       const lastReply = Math.max(0, ...onPool.filter((a) => a.replyAt > since(a)).map((a) => a.replyAt)), first = Math.min(...refusals.filter((x) => x > lastReply))
       const allStopped = onPool.length > 0 && onPool.every((a) => a.poolDownAt > since(a) || (a.refusedOn === 'pool' && a.refusals.at(-1) > since(a)))
       const onUntried = w.active === 'pool' && !refusals.length
+      // On the pool, with a job cut off since the last reply there, and since when Anthropic's host can't be reached.
+      const cutThere = onPool.some((a) => a.failedAt > Math.max(0, ...onPool.map((x) => x.replyAt))), hostGone = Math.min(w.offline ? awaySince : Infinity, w.apiAway ? apiSince : Infinity)
       await w.minute()
 
       for (const s of w.switches.slice(seenSwitches)) {
@@ -196,7 +217,7 @@ async function simulate(seed, stats, counts) {
         }
         // Nobody could know that this model is out there too: the hour to the next move for it starts again.
         for (const a of w.agents) if (s.to !== 'pool' && w.modelReset(s.to, a.model) && !(known.get(`${s.to} ${a.model}`) > s.at)) stoppedWithRoom.delete(a.id)
-        lastProbe = 0
+        lastProbe = poolSince = 0
       }
       seenSwitches = w.switches.length
       for (const m of w.sent.slice(seenSent)) {
@@ -212,7 +233,18 @@ async function simulate(seed, stats, counts) {
         if (m.stopAt && told.has(`${m.id} ${m.stopAt}`)) fail(`a second "continue" to ${m.id} for one stop (${m.by})`)
         told.add(`${m.id} ${m.stopAt}`)
         if (m.cutOff) stats.cutOff++
-        if (m.cutOff && m.offline && m.at - awaySince > MIN) fail(`a "continue" to ${m.id} (${m.by}), which the network cut off, while it is away`)
+        // A question on the pool may go out all the same once it is 2 hours late. It is due at the reset the pool named, else 45 min after the refusal or the last question.
+        const due = Math.max(Math.min(poolSince + 45 * MIN, ...w.agents.filter((a) => a.refusedOn === 'pool' && a.refusedReset && a.refusals.at(-1) > w.changedAt).map((a) => a.refusedReset)), lastProbe > poolSince ? lastProbe + 45 * MIN : 0)
+        // And where the pool refused nobody, one job 2 hours after the newest cut-off or "continue" of any.
+        const newest = Math.max(m.stopAt, ...w.agents.map((a) => (a.failedAt < m.at ? a.failedAt : 0)), ...w.sent.filter((x) => x.at < m.at && x.text === RESUME_TEXT).map((x) => x.at))
+        const late = m.on === 'pool' && (m.by === 'probe' ? poolSince > 0 && m.at - due >= HOLD_SLACK * MIN : m.by === 'limit-resume' && m.at - newest >= HOLD_SLACK * MIN)
+        if (late) stats.late++
+        if (m.cutOff && m.offline && m.by === 'resume') { stats.wasted++; wasted.set(m.id, { at: m.at, back: 0 }) }
+        else if (m.cutOff && m.offline && !late && m.at - Math.min(w.offline ? awaySince : Infinity, m.on !== 'pool' && w.apiAway ? apiSince : Infinity) > MIN) fail(`a "continue" to ${m.id} (${m.by}), which the network cut off, while it is away`)
+        // Nobody can know whether the pool works: the whole fleet gets one question in 2 hours, whoever asks.
+        if (['probe', 'limit-resume'].includes(m.by) && m.on === 'pool' && (m.by === 'probe' || m.cutOff) && cutThere && hostGone <= toldAt && m.at - toldAt < HOLD_SLACK * MIN && !w.poolAnswers.some((x) => x.is === 'reply' && x.at > toldAt && x.at <= m.at))
+          fail(`${m.id} is asked (${m.by}) ${((m.at - toldAt) / MIN).toFixed(0)} min after the last question, and nobody has had a reply since the network cut a job off`)
+        toldAt = m.at
         if (m.by !== 'probe') continue
         stats.probes++
         if (m.at - lastProbe < PROBE_GAP) fail(`two probes ${(m.at - lastProbe) / MIN} min apart`)
@@ -224,16 +256,22 @@ async function simulate(seed, stats, counts) {
       for (const x of [...w.poolAnswers.slice(seenAnswers), ...w.notices.slice(seenNotices).filter((n) => n.type === 'agents' && /administrator/i.test(n.title))].sort((a, b) => a.at - b.at)) {
         if (x.is === 'admin') {
           for (const [id, last] of down) if (x.at - last >= NOTICE_FOR) down.delete(id)
+          poolSince ||= x.at
           if (!down.size) downSince = x.at // the first to be refused, or each one refused before has had another answer since
           down.set(x.id, x.at)
         } else if (x.is) {
           down.delete(x.id)
-          if (x.is === 'reply') poolReplyAt = x.at
+          if (x.is === 'reply') { poolReplyAt = x.at; poolSince = 0 } else poolSince ||= x.at
         } else {
           stats.adminNotices++
           if (!(downSince > noticeAt) && !(w.poolOut() && poolReplyAt > noticeAt) && !(w.active === 'pool' && w.changedAt - noticeAt >= NOTICE_FOR)) fail(`another notice about the pool's administrator, ${((x.at - noticeAt) / MIN).toFixed(0)} min after the last one, for the same outage`)
           noticeAt = x.at
         }
+      }
+      for (const n of w.notices.slice(seenNotices)) if (n.title === CUT_NOTICE.title && n.message === CUT_NOTICE.message) {
+        stats.cutNotices++
+        if (n.at - cutNoticeAt < NOTICE_EVERY * MIN) fail(`two notices about the network ${((n.at - cutNoticeAt) / MIN).toFixed(0)} min apart`)
+        cutNoticeAt = n.at
       }
       seenAnswers = w.poolAnswers.length
       seenNotices = w.notices.length
@@ -249,7 +287,7 @@ async function simulate(seed, stats, counts) {
       }
       if (wasUp && !w.up() && w.logged() !== w.active) stats.unlogged++
       wasUp = w.up()
-      if (!w.up()) { stats.down++; mislogged = unheard = 0; joining.clear(); pausedWithRoom = idle = stayed = short = 0; stoppedWithRoom.clear(); continue } // nobody there to act
+      if (!w.up()) { stats.down++; mislogged = unheard = overdue = 0; joining.clear(); pausedWithRoom = held = idle = stayed = short = 0; stoppedWithRoom.clear(); for (const x of wasted.values()) x.back = 0; continue } // nobody there to act
       mislogged = w.logged() === w.active ? 0 : mislogged + 1
       if (mislogged > LOG_SLACK) fail(`the log names ${w.logged()}, the settings ${w.active}`)
       for (const a of w.agents) {
@@ -263,6 +301,11 @@ async function simulate(seed, stats, counts) {
       const heard = noticeAt > poolReplyAt && w.changedAt - noticeAt < NOTICE_FOR
       unheard = out && !heard && onPool.some((a) => a.poolDownAt > Math.max(since(a), poolReplyAt)) ? unheard + 1 : 0
       if (unheard > NOTICE_SLACK) fail(`the pool is out because it can't sign in, and the user hasn't heard of it since the last reply there`)
+      // Another one that says the fleet stands still counts too (nowhere to go), and the one about a pool that can't sign in stands until a reply there.
+      const replied = Math.max(...w.agents.map((a) => a.replyAt)), firstCut = Math.min(...w.agents.filter((a) => a.failedAt > replied).map((a) => a.failedAt))
+      const lastHeard = Math.max(-Infinity, ...w.notices.filter((n) => n.type === 'agents').map((n) => n.at))
+      overdue = !w.agents.some(atWork) && !(out && heard) && w.t - Math.max(firstCut, lastHeard) > NOTICE_EVERY * MIN ? overdue + 1 : 0
+      if (overdue > NOTICE_SLACK) fail(`no job has had a reply since the network cut the first one off ${((w.t - firstCut) / MIN).toFixed(0)} min ago, and the user's last notice is ${((w.t - lastHeard) / MIN).toFixed(0)} min old`)
       const paused = w.state() !== 'running'
       if (paused && !wasPaused) stats.pauses++
       const plain = ids.filter((id) => !seat(id) && target(id, w.windows(id)))
@@ -275,11 +318,11 @@ async function simulate(seed, stats, counts) {
       sinceRoom = forSome || untried || answers ? 0 : sinceRoom + 1
       if (wasPaused && !paused && sinceRoom > LIFT_SLACK) fail('the pause lifts, but nothing can run')
       const stopped = w.agents.every((a) => a.limitStopAt && !a.poolDownAt && !a.answering && w.t - a.limitStopAt < MAX_AGE_MS && (!a.refusedModel || a.refusedOn === 'pool'))
-      idle = stopped && !forSome && !w.offline && !paused ? idle + 1 : 0
+      idle = stopped && !forSome && !(w.active === 'pool' ? w.offline : unread()) && !paused ? idle + 1 : 0
       if (idle > STALL_SLACK) fail(`every job stopped for ${idle} minutes on ${w.active}, nothing can run, and no pause`)
       const wasOnPool = w.active === 'pool'
       const resetPassed = !w.agents.some((a) => a.refusedOn === 'pool' && a.refusedReset > w.t)
-      const room = !w.offline && plain.some(runsMost), poolRoom = !w.offline && wasOnPool && models.every(poolTakes) && !w.poolAdmin && resetPassed
+      const room = !unread() && plain.some(runsMost), poolRoom = !w.offline && wasOnPool && models.every(poolTakes) && !w.poolAdmin && resetPassed
       // Only a reply on a refused model shows that the pool works again, so only a job that uses one is asked.
       const standing = w.agents.filter((a) => a.refusedOn === 'pool' && a.refusals.at(-1) > w.changedAt).map((a) => a.model)
       const askable = w.agents.some((a) => (standing.includes(a.model) || w.agents.some((x) => x.poolDownAt > w.changedAt)) && w.tries(a) < 3)
@@ -289,32 +332,41 @@ async function simulate(seed, stats, counts) {
       // A probe that the network cut off shows nothing: the wait starts again.
       const probe = w.by('probe').at(-1)
       if (!room && w.agents.some((a) => a.id === probe?.id && a.failedAt >= probe.at)) pausedWithRoom = Math.min(pausedWithRoom, (w.t - probe.at) / MIN)
-      if (pausedWithRoom > (room ? PAUSE_SLACK : POOL_SLACK)) fail(`paused for ${pausedWithRoom} minutes with room: ${JSON.stringify(w.sampler.reading())} on ${w.active}`)
+      held = Math.min(pausedWithRoom, w.apiAway && w.agents.some((a) => a.env === 'pool' && a.failedAt) ? held + 1 : held)
+      if (pausedWithRoom > (room ? PAUSE_SLACK : POOL_SLACK + Math.min(held, HOLD_SLACK))) fail(`paused for ${pausedWithRoom} minutes with room: ${JSON.stringify(w.sampler.reading())} on ${w.active}`)
       wasPaused = paused
       const works = wasOnPool && models.some(poolTakes) // left only for an account with more room
       const open = plain.filter((id) => (!works || leavesPool(counted(id, w.windows(id)))) && runsMost(id))
       // On an account that can't run them, as the jobs there have found out, while no other one can and the pool takes them.
       const usedUp = (id) => (id === w.active ? Object.values(w.windows(id)).some((x) => x.used >= 99.5) : !canRun(w.windows(id)))
       const nobodyRuns = w.active !== 'pool' && ids.every((id) => usedUp(id) || most(models.filter((m) => !runs(id, m) && sawOut(id, m, w.t))))
-      stayed = !w.offline && ((w.active === 'pool' && wasOnPool && open.length) || (nobodyRuns && models.every(poolTakes) && w.t - w.poolStopAt > 6 * H && w.t - w.poolAdminAt > H)) ? stayed + 1 : 0
+      stayed = !unread() && ((w.active === 'pool' && wasOnPool && open.length) || (nobodyRuns && models.every(poolTakes) && w.t - w.poolStopAt > 6 * H && w.t - w.poolAdminAt > H)) ? stayed + 1 : 0
       // For a model it moves once an hour, but at once when more than half of the jobs are stopped and there is room for them.
       const mostStopped = w.shortOfModel()
-      short = mostStopped && (stayed || (!w.offline && !wasOnPool && plain.some((id) => id !== w.active && runsMost(id)))) ? short + 1 : 0
+      short = mostStopped && (stayed || (!unread() && !wasOnPool && plain.some((id) => id !== w.active && runsMost(id)))) ? short + 1 : 0
       if (short > MOVE_SLACK) fail(`more than half of the jobs stopped on a model limit on ${w.active} for ${short} minutes, with room for them elsewhere: ${JSON.stringify(ids.map((id) => [id, w.windows(id), models.filter((m) => runs(id, m))]))}`)
       if (stayed > (nobodyRuns || (works && open.some((id) => !models.every((m) => runs(id, m)))) ? HOP_SLACK : 0) + MOVE_SLACK) fail(`${stayed} minutes on ${w.active}, but ${open.length ? open : 'the pool'} can run them: ${JSON.stringify(ids.map((id) => [id, w.windows(id), models.filter((m) => runs(id, m))]))}`)
       for (const a of w.agents) {
         const stop = a.poolDownAt || a.limitStopAt || (a.offline ? 0 : a.failedAt) || (a.tempStop?.retryAt <= w.t ? a.tempStop.at : 0)
-        const here = !w.offline && (wasOnPool ? poolServes(a) && (a.poolDownAt || !(a.refusedOn === 'pool' && a.refusedReset > w.t)) : plain.includes(w.active) && runs(w.active, a.model))
+        const here = !(wasOnPool ? w.offline : unread()) && (wasOnPool ? poolServes(a) && (a.poolDownAt || !(a.refusedOn === 'pool' && a.refusedReset > w.t)) : plain.includes(w.active) && runs(w.active, a.model))
+        const lost = wasted.get(a.id)
+        if (lost && a.replyAt > lost.at) wasted.delete(a.id)
+        else if (lost) {
+          lost.back = here && !unread() && !(a.offline > 0) && !paused && (a.env === 'pool') === wasOnPool && w.tries(a) < 3 ? lost.back + 1 : 0
+          if (lost.back > STOP_SLACK) fail(`${a.id}, told at the end of a pause while the network was away, hasn't worked since, and the network has been back for ${lost.back} minutes`)
+        }
         // The fleet moves, from the pool to any of these, and off an account for a model to one that has it.
-        const elsewhere = !w.offline && (wasOnPool ? open.length > 0 && open.every((id) => runs(id, a.model)) : plain.some((id) => models.every((m) => runs(id, m))))
+        const elsewhere = !unread() && (wasOnPool ? open.length > 0 && open.every((id) => runs(id, a.model)) : plain.some((id) => models.every((m) => runs(id, m))))
         if (!(stop && !a.waiting && !paused && w.t - stop < MAX_AGE_MS && w.tries(a) < 3 && (here || elsewhere))) { stoppedWithRoom.delete(a.id); continue }
         if (a.respawnFails > 0 && (a.env === 'pool') !== wasOnPool) continue // it can't get onto this login now, whatever is tried
         // Two waits: for the "continue" since its own login has room, and before that for the move to one that has.
-        const n = stoppedWithRoom.get(a.id) || { here: 0, away: 0, short: 0 }
-        if (here) n.here++; else { n.here = 0; n.away++ }
+        const n = stoppedWithRoom.get(a.id) || { here: 0, held: 0, away: 0, short: 0 }
+        if (here) n.here++; else { n.here = n.held = 0; n.away++ }
+        // Nobody's reply shows that the network works: one job is asked 2 hours after the newest cut-off, and again if that one was cut off too.
+        if (here && w.apiAway && a.failedAt && !w.agents.some(atWork)) { n.here = Math.min(n.here, (w.t - Math.max(...w.agents.map((x) => x.failedAt))) / MIN); n.held = Math.min(n.held + 1, n.here) }
         n.short = !here && mostStopped ? n.short + 1 : 0
         stoppedWithRoom.set(a.id, n)
-        if (n.here > STOP_SLACK || n.short > STOP_SLACK || n.away > ((a.refusedModel && a.refusedOn !== 'pool') || (wasOnPool && open.some((id) => !models.every((m) => runs(id, m)))) ? HOP_SLACK : STOP_SLACK)) fail(`${a.id} (${a.model}) stopped${a.failedAt ? ' by the network' : ''} for ${n.here} minutes with room on its own login (${w.active}), ${n.away} with room on another: ${JSON.stringify({ stop: a.limitText, temp: a.tempStop, on: a.refusedOn, reset: a.refusedReset && (a.refusedReset - NOW) / H })}`)
+        if (n.here > STOP_SLACK + Math.min(n.held, HOLD_SLACK) || n.short > STOP_SLACK || n.away > ((a.refusedModel && a.refusedOn !== 'pool') || (wasOnPool && open.some((id) => !models.every((m) => runs(id, m)))) ? HOP_SLACK : STOP_SLACK)) fail(`${a.id} (${a.model}) stopped${a.failedAt ? ' by the network' : ''} for ${n.here} minutes with room on its own login (${w.active}), ${n.away} with room on another: ${JSON.stringify({ stop: a.limitText, temp: a.tempStop, on: a.refusedOn, reset: a.refusedReset && (a.refusedReset - NOW) / H })}`)
       }
     }
   } finally { count(w.sent, counts); w.done() }
@@ -322,10 +374,10 @@ async function simulate(seed, stats, counts) {
 
 test(`${SEEDS} simulated runs of ${DAYS} days: no false move, one "continue" per stop, no pause with room`, async (t) => {
   t.mock.method(console, 'warn', () => {}) // one line per outage
-  const total = { pauses: 0, continues: 0, switches: 0, probes: 0, down: 0, toPool: 0, toSeat: 0, toLow: 0, toOther: 0, nobodyLeft: 0, unknowable: 0, oneTry: 0, hops: 0, cutOff: 0, unlogged: 0, brief: 0, some: 0, all: 0, spread: 0, again: 0, adminNotices: 0 }, most = {}, failed = []
+  const total = { pauses: 0, continues: 0, switches: 0, probes: 0, down: 0, toPool: 0, toSeat: 0, toLow: 0, toOther: 0, nobodyLeft: 0, unknowable: 0, oneTry: 0, hops: 0, cutOff: 0, apiAway: 0, late: 0, wasted: 0, unlogged: 0, brief: 0, some: 0, all: 0, spread: 0, again: 0, adminNotices: 0, cutNotices: 0 }, most = {}, failed = []
   for (let seed = FIRST; seed < FIRST + SEEDS; seed++) await simulate(seed, total, most).catch((e) => { if (e.code !== 'ERR_ASSERTION') throw e; failed.push(e.message) })
   if (process.env.PAUSE_SIM_SEEDS) t.diagnostic(`most to one job in any 5 h / 8 h: ${Object.entries(most).map(([by, n]) => `${by} ${n[5]}/${n[8]}`).join(', ')} (${JSON.stringify(total)})`)
   assert.deepEqual(failed, [])
   // The runs must have exercised what they check (one seed on its own may not).
-  if (SEEDS > 1) assert.ok(total.pauses >= SEEDS && total.continues >= SEEDS && total.switches >= SEEDS && total.probes > 0 && total.down > 0 && total.cutOff >= SEEDS && total.unlogged > 0, JSON.stringify(total))
+  if (SEEDS > 1) assert.ok(total.pauses >= SEEDS && total.continues >= SEEDS && total.switches >= SEEDS && total.probes > 0 && total.down > 0 && total.cutOff >= SEEDS && total.unlogged > 0 && total.apiAway > 0 && total.cutNotices > 0, JSON.stringify(total))
 })

@@ -12,7 +12,7 @@ import { createAccount } from '../server/account.mjs'
 import { createSampler, limitModel, roomNow } from '../server/autoswitch.mjs'
 import { netError } from '../server/claude-code.mjs'
 import { createUsagePause, RESUME_TEXT } from '../server/usage-pause.mjs'
-import { createLimitResume } from '../server/limit-resume.mjs'
+import { createLimitResume, stoppedAgents } from '../server/limit-resume.mjs'
 
 export const NOW = 1_800_000_000_000
 export const MIN = 60e3, H = 3600e3, DAY = 24 * H
@@ -81,8 +81,12 @@ export function createWorld({ accounts, active = 'A', pool = 'none', poolBackIn 
     login: active === 'pool' ? Object.keys(accounts)[0] : active, accounts: {}, burn, dataDir,
     /** The network is away, for one job only with `a.offline`: requests fail with the text `cutOffText`. */
     offline: false, cutOffText: AWAY[0],
+    /** Only Anthropic's host is away (a VPN or its DNS blocks it): nothing can be read and jobs on an account are cut off, but the pool's own host works. */
+    apiAway: false,
     /** What happened: every message ({ id, text, by, at, ok, stopAt, cutOff, offline, replyAt, on, tries, early, unknowable, oneTry }), switch, restart and notice ({ type }: 'limit', 'terminal', 'agents'). */
     sent: [], switches: [], restarts: [], notices: [],
+    /** The notice each agent shows: id -> its last one, until it is taken back. */
+    shown: new Map(),
     /** When the login moved to or from the pool. */
     moves: [],
     /** When the last new login was in place (S), and when the pool last refused a job: for its quota, and because it can't sign in. */
@@ -127,6 +131,8 @@ export function createWorld({ accounts, active = 'A', pool = 'none', poolBackIn 
   }
 
   // ---- accounts ----
+  /** Can't requests on login `on` get out? `on` is an account unless it is 'pool'. */
+  const away = (on) => w.offline || (w.apiAway && on !== 'pool')
   const win = (used, resetsAt) => (resetsAt <= t ? { used: 0, resetsAt: null } : { used: Math.min(100, used), resetsAt })
   w.windows = (id) => { const a = w.accounts[id]; return { fiveHour: win(a.five, a.fiveAt), weekly: win(a.week, a.weekAt) } }
   /** When the limit account `id` has for `model` alone resets, 0 while it isn't hit. */
@@ -141,9 +147,9 @@ export function createWorld({ accounts, active = 'A', pool = 'none', poolBackIn 
   const reading = (id, live = false) => {
     const a = w.accounts[id]
     const none = { fiveHour: null, weekly: null }
-    if (!live && !w.offline && !a.dead) a.tokenAt = Math.max(a.tokenAt, t + H) // accounts.mjs renews an idle login that is about to expire
+    if (!live && !away(id) && !a.dead) a.tokenAt = Math.max(a.tokenAt, t + H) // accounts.mjs renews an idle login that is about to expire
     if (live && a.tokenAt <= t) return { ...none, error: 'Token expired', tokenExpiresAt: a.tokenAt, ...(a.dead && { loginExpired: true }) }
-    if (w.offline || a.erroring) return { ...none, error: "Couldn't reach Anthropic", unreachable: true } // `erroring`: a 5xx for this account only
+    if (away(id) || a.erroring) return { ...none, error: "Couldn't reach Anthropic", unreachable: true } // `erroring`: a 5xx for this account only
     if (blockedNow(a)) return { ...none, error: 'Login expired' } // a 403, not a dead login
     if (a.dead) return { ...none, error: 'Login expired', loginExpired: true }
     const u = w.windows(id)
@@ -201,7 +207,7 @@ export function createWorld({ accounts, active = 'A', pool = 'none', poolBackIn 
   /** Agent `a`'s request on login `on` ends now, using `used` % of the 5-hour window, or `cut` off with that text. -> whether it went through. */
   const finish = (a, on, used, cut = '') => {
     a.lastActivityAt = t
-    const no = w.offline || a.offline ? { error: cut || w.cutOffText } : refusal(a, on, used) || (cut ? { error: cut, some: /response above/.test(cut) } : null)
+    const no = away(on) || a.offline ? { error: cut || w.cutOffText } : refusal(a, on, used) || (cut ? { error: cut, some: /response above/.test(cut) } : null)
     if (no?.admin) { w.poolAdminAt = t; answered(a, 'admin') }
     if (on === 'pool' && (!no || no.some)) answered(a, 'reply')
     if (no?.some) Object.assign(a, REPLIED, { replyAt: t - 500, replyModel: a.model, clearedAt: t - 500 }) // what came of the answer is a reply
@@ -300,7 +306,7 @@ export function createWorld({ accounts, active = 'A', pool = 'none', poolBackIn 
       usage: ask(() => ({ accounts: Object.keys(w.accounts).map((id) => ({ id, ...reading(id, id === w.active) })) })),
       cachedUsage: () => new Map(Object.keys(w.accounts).map((id) => [id, reading(id, id === w.active)])),
       readingFor: ask((id) => reading(id, id === w.active)),
-      reachable: ask(() => !w.offline),
+      reachable: ask(() => !away()),
       // Claude's stored login: blank on the pool, else the account's name.
       readLive: ask(() => (onPool() ? null : w.login)), identify: ask((x) => x), syncSlot: ask(() => false), readOauthAccount: ask(() => null),
       activate: ask((id) => { w.before = { login: w.login, at: t }; w.login = id; w.accounts[id].tokenAt = Math.max(w.accounts[id].tokenAt, t + TOKEN_MS); if (cutIn === 'login') { if (!onPool()) changed(t); w.stop() } }), // renewed before the switch
@@ -339,7 +345,7 @@ export function createWorld({ accounts, active = 'A', pool = 'none', poolBackIn 
     })
     const account = w.account = { ...real,
       async switchTo(body, agents_, meta) {
-        switching = { from: w.active, to: body.to, at: t, why: meta?.why?.reason, model: meta?.why?.model, poolOut: w.poolOut(), poolStopAt: w.poolStopAt, poolAdminAt: w.poolAdminAt, short: w.shortOfModel(), offline: w.offline, unread: w.active !== 'pool' && Boolean(reading(w.active, true).error), usage: Object.fromEntries(Object.keys(w.accounts).map((id) => [id, w.windows(id)])),
+        switching = { from: w.active, to: body.to, at: t, why: meta?.why?.reason, model: meta?.why?.model, poolOut: w.poolOut(), poolStopAt: w.poolStopAt, poolAdminAt: w.poolAdminAt, short: w.shortOfModel(), offline: away(), unread: w.active !== 'pool' && Boolean(reading(w.active, true).error), usage: Object.fromEntries(Object.keys(w.accounts).map((id) => [id, w.windows(id)])),
           modelOut: Object.fromEntries(Object.keys(w.accounts).map((id) => [id, Object.keys(MODEL_TEXT).filter((m) => w.modelReset(id, m))])) }
         try { return await real.switchTo(body, agents_, meta) } finally { switching = null }
       } }
@@ -349,7 +355,7 @@ export function createWorld({ accounts, active = 'A', pool = 'none', poolBackIn 
     // ---- what decides, wired as serve.mjs does ----
     const now = () => t
     const deliver = ask(async (id, body, by) => {
-      const a = w.agents.find((x) => x.id === id), m = { id, text: body, by, at: t, ok: !a.unreachable, stopAt: a.limitStopAt || a.poolDownAt || a.failedAt, cutOff: a.failedAt > 0, offline: w.offline, replyAt: a.replyAt, on: loginOf(a) }
+      const a = w.agents.find((x) => x.id === id), m = { id, text: body, by, at: t, ok: !a.unreachable, stopAt: a.limitStopAt || a.poolDownAt || a.failedAt, cutOff: a.failedAt > 0, offline: away(loginOf(a)), replyAt: a.replyAt, on: loginOf(a) }
       if (body === RESUME_TEXT) Object.assign(m, { tries: w.tries(a), early: !a.poolDownAt && a.refusedReset > t && a.refusedOn === loginOf(a) && a.refusals.at(-1) > w.changedAt && !lifted(a) })
       if (m.early) Object.assign(m, { unknowable: lostTrack(a), oneTry: maybeLate(a) })
       w.sent.push(m)
@@ -361,7 +367,8 @@ export function createWorld({ accounts, active = 'A', pool = 'none', poolBackIn 
     const gate = async (ids) => (w.lr.gate ? w.lr.gate(ids) : ids)
     w.sampler = createSampler({ dataDir, account, network: null, agents: agentsNow, now, sleep,
       freeReset: freeReset && { spend: ask(async (id) => { const r = await freeReset(w, id); if (r.outcome === 'used' && id === w.login) for (const a of w.agents) a.clearedAt = t; return r }) },
-      holding: () => w.pause.holding(), notice: ask((ids, input) => { w.notices.push({ type: 'agents', ids: [...ids], ...input, at: t }); return ids }),
+      holding: () => w.pause.holding(), notice: ask((ids, input) => { w.notices.push({ type: 'agents', ids: [...ids], ...input, at: t }); for (const id of ids) w.shown.set(id, input); return ids }),
+      unnotice: ask((ids, message) => ids.filter((id) => w.shown.get(id)?.message === message && w.shown.delete(id)).length), waits: (list) => stoppedAgents(list, { told: w.lr.info().told }),
       nudge: async (ids, { restarted = [] } = {}) => {
         if (w.pause.holding()) return []
         const still = (await agentsNow()).filter((a) => a.limitStopAt || a.authStopAt || a.tempStop || a.poolDownAt || a.netStopAt || restarted.includes(a.id)).map((a) => a.id), told = []
@@ -373,8 +380,8 @@ export function createWorld({ accounts, active = 'A', pool = 'none', poolBackIn 
     const blocked = async () => (await w.sampler.info()).blocked
     w.pause = createUsagePause({ dataDir, agents: agentsNow, blocked, canRequest, now, sleep, toldAt: (id) => w.lr.info().told[id] || 0, early: (a) => w.sampler.early(a),
       deliverTo: (id, body) => (body === RESUME_TEXT ? go('resume')(id) : deliver(id, body, 'pause')) })
-    w.lr = createLimitResume({ dataDir, agents: agentsNow, blocked, canRequest, now, sleep, readingAt: () => w.sampler.reading()?.at || 0, changedAt: () => account.lastChangeAt(), online: ask(() => !w.offline),
-      holding: () => w.pause.holding() || account.isBusy(), over: (a, told) => w.sampler.over(a, told), early: (a) => w.sampler.early(a), onLimit: (id, info) => { if (alive()) w.notices.push({ type: 'limit', id, ...info, at: t }) },
+    w.lr = createLimitResume({ dataDir, agents: agentsNow, blocked, canRequest, now, sleep, readingAt: () => w.sampler.reading()?.at || 0, changedAt: () => account.lastChangeAt(), online: ask(() => !away()), auto: ask(async () => (await w.sampler.info()).enabled), pool: ask(async () => (await account.profile()) === 'pool'),
+      holding: () => w.pause.holding() || account.isBusy(), over: (a, told) => w.sampler.over(a, told), early: (a) => w.sampler.early(a), onLimit: (id, info) => { if (alive()) { w.notices.push({ type: 'limit', id, ...info, at: t }); w.shown.set(id, { title: 'No answer' }) } },
       deliverTo: async (id, body) => !w.pause.holding() && (await agentsNow()).some((a) => a.id === id && (a.limitStopAt || a.tempStop || a.poolDownAt || a.netStopAt)) && deliver(id, body, 'limit-resume') })
   }
   w.start()
