@@ -57,9 +57,9 @@ import { agyDir as agyDirOf, defaultHome as agyHome } from './gemini/scan.mjs'
 import { createSampler, roomNow } from './autoswitch.mjs'
 import { onLoginFrom } from './login-evidence.mjs'
 import { createSubLimitNudger } from './sub-limit.mjs'
-import { createUsagePause, isStopped, mayWait, RESUME_TEXT } from './usage-pause.mjs'
+import { createUsagePause, mayWait, RESUME_TEXT } from './usage-pause.mjs'
 import { createLimitResume, stoppedAgents } from './limit-resume.mjs'
-import { LEFT_TITLE, leftMessage, leftTarget, ownMessage } from './left-notice.mjs'
+import { createLeftNotice } from './left-notice.mjs'
 import { loadActedStops } from './acted-stops.mjs'
 import { loadPoolPressure } from './pool-pressure.mjs'
 import { createSwitchCompact } from './switch-compact.mjs'
@@ -721,34 +721,14 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
       if (ok) await logFleet({ at: Date.now(), action: 'resume-subagents', source: 'sub-limit', results: [{ id, status: 'sent' }] })
       return ok
     } })
-  let leftNotice = { id: '', at: 0, names: new Map() } // the notice with the names that was shown last: on which agent, when, whom it names
-  /**
-   * These agents (`[{ id, name, since | stopAt }]`) waited for usage and won't be told to continue (left-notice.mjs): a notice on
-   * each, and one with their names on an agent that runs. While that one hasn't been opened, the next one names its agents too,
-   * except those at work again. Jobs that a crash of the computer ended are left to "Restore after crash" until the user has
-   * dismissed it. `nobody`: they all wait still, but none of them can be asked whether usage is back. -> the ids that are dealt with.
-   */
-  async function tellLeft(left, { nobody = false } = {}) {
-    if (sendingBlocked() || dryRun()) return []
-    const agents = (await snapshot()).agents.map(withPrivate), byId = new Map(agents.map((a) => [a.id, a]))
-    const crash = nobody ? null : await restore.examine({ live: (id) => Boolean(byId.get(id)?.live) }).catch(() => null)
-    const lost = new Set(crash?.crashBoot && !crash.dismissed ? crash.jobs.filter((j) => j.verdict === 'lost').map((j) => j.id) : [])
-    const covered = (a) => lost.has(a.id) && (a.stopAt || a.since || 0) < crash.boot // ended by the crash, not since
-    const mine = left.filter((a) => !covered(a))
-    if (!mine.length) return left.map((a) => a.id)
-    const shown = !nobody && (await notifications.load())[leftNotice.id]?.at === leftNotice.at // before the notices below: one may go on that agent
-    const to = leftTarget(agents), about = (id, name) => ({ name: byId.get(id)?.name || name, live: byId.get(id)?.live })
-    const heard = new Set(left.filter(covered).map((a) => a.id))
-    for (const a of mine) if (a.id !== to) for (const id of await raiseNotice([a.id], { title: LEFT_TITLE, message: ownMessage({ ...about(a.id, a.name), nobody }) })) heard.add(id)
-    if (!to) return [...heard]
-    const names = new Map(shown ? [...leftNotice.names].filter(([id]) => { const a = byId.get(id); return a && (!a.live || isStopped(a)) }) : [])
-    for (const a of mine) names.set(a.id, a.name)
-    const up = await raiseNotice([to], { title: LEFT_TITLE, message: leftMessage([...names].map(([id, name]) => about(id, name)), { nobody }) })
-    for (const id of up) if (mine.some((a) => a.id === id)) heard.add(id)
-    if (shown && leftNotice.id !== to && !mine.some((a) => a.id === leftNotice.id)) await notifications.clear(leftNotice.id)
-    if (up.length) leftNotice = { id: to, at: (await notifications.load())[to]?.at || 0, names }
-    return [...heard]
-  }
+  // These agents waited for usage and won't be told to continue: a notice on each, and one with their names on an agent that runs.
+  const tellLeft = createLeftNotice({ raise: raiseNotice, clear: (id) => notifications.clear(id), quiet: () => Boolean(sendingBlocked()) || dryRun(),
+    agents: async () => (await snapshot()).agents.map(withPrivate),
+    shownAt: async (id) => (await notifications.load())[id]?.at || 0,
+    crash: async (agents) => {
+      const live = new Set(agents.filter((a) => a.live).map((a) => a.id)), x = await restore.examine({ live: (id) => live.has(id) })
+      return x.crashBoot && !x.dismissed ? { boot: x.boot, lost: new Set(x.jobs.filter((j) => j.verdict === 'lost').map((j) => j.id)) } : null
+    } })
   // Every account out (auto-switch blocked): tell the top-level agents once to checkpoint and wait, hold every
   // automated nudger, and tell them once to continue when an account has room again (usage-pause.mjs).
   // Only agents the handoff flow left with no target are paused (§3.6: handoff.covers). The resume side sees every
@@ -781,7 +761,7 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
     holding: () => usagePause.holding() || Boolean(sendingBlocked()) || dryRun() || account.isBusy(),
     over: (a, told) => sampler.over(a, told), early: (a) => sampler.early(a), online: () => account.accounts.reachable(), pool: async () => (await account.profile()) === 'pool', auto: async () => (await sampler.info()).enabled,
     onLimit: (id, { tries, retryAt }) => raiseNotice([id], { title: 'No answer', message: `Told to continue ${tries} times without an answer. It is not asked again before ${new Date(retryAt).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })}; a message from you starts it sooner.` }),
-    onLeft: (left) => tellLeft(left), waits: (id) => usagePause.has(id),
+    onLeft: tellLeft, waits: (id) => usagePause.has(id),
     // A handoff in flight, done, or undone after the stop owns the agent: only the hand-back resumes it.
     owner: (id, since) => (handoffs?.inFlight(id) ? 'pending' : handoffs?.resumeOwner ? handoffs.resumeOwner(id, since) : 'pause'),
     deliverTo: async (id, text) => {
