@@ -16,6 +16,9 @@ for (const night of ['0', '1']) {
     await clearStorage(page)
     await page.goto(`/?night=${night}`)
     await expect(page.locator('#cv')).toHaveAttribute('data-art', 'ready')
+    await expect(page.locator('#cv')).toHaveAttribute('data-zoom', '0.5')
+    await page.locator('#cv').focus()
+    await page.keyboard.press('+') // the name tags begin at 1
     await expect(page.locator('#labels .tag.st').first()).toBeVisible()
     await expect(page.locator('#labels .sign', { hasText: 'demo-app' })).toBeVisible()
     await page.waitForTimeout(400)
@@ -130,7 +133,7 @@ test('big home in the isometric view: depth and land hold at every zoom', async 
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, reducedMotion: 'reduce' })
   await startDocked(page)
   try {
-    await page.goto(`${s.url}/?night=0&debug`)
+    await page.goto(`${s.url}/?night=0&debug&engine=1`)
     await expect(page.locator('#cv')).toHaveAttribute('data-art', 'ready')
     await page.waitForTimeout(400)
     for (let i = 0; i < 3; i++) {
@@ -145,6 +148,8 @@ test('missing sprite sheets fall back to the procedural village', async ({ page 
   await page.route('**/assets/ninja-adventure/**', (r) => r.abort())
   await page.goto('/')
   await expect(page.locator('#cv')).toHaveAttribute('data-art', 'failed')
+  await page.locator('#cv').focus()
+  await page.keyboard.press('+') // the name tags begin at 1
   await expect(page.locator('#labels .tag.st').first()).toBeVisible()
   await row(page, claudeId('leadCi')).click()
   await expect(page.locator('#labels .tag.sel')).toHaveText('CI Lead')

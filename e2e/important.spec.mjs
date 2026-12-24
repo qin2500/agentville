@@ -6,6 +6,8 @@
 import fs from 'node:fs'
 import { test, expect } from './fixtures.mjs'
 
+test.use({ openTeams: false }) // the app's own folded start
+
 const SHOT_DIR = process.env.IMPORTANT_SHOTS || '/tmp/vshots'
 fs.mkdirSync(SHOT_DIR, { recursive: true })
 const shot = (page, ti, name) => page.screenshot({ path: `${SHOT_DIR}/important-${name}-${ti.project.name}.png` })

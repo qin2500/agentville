@@ -291,7 +291,7 @@ test('Shift+Enter types a new line (ESC CR, as Claude Code expects); Enter still
     ws.onMessage((m) => { if (typeof m === 'string') { try { const j = JSON.parse(m); if (j.type === 'input') sent.push(j.data) } catch {} } server.send(m) })
     server.onMessage((m) => ws.send(m))
   })
-  await inspect(page, ID)
+  await openMenu(page, ID)
   await enter(page)
   sent.length = 0
   await page.keyboard.type('one')

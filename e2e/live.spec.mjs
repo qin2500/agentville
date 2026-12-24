@@ -208,8 +208,15 @@ test('150+ agents: renders, scrolls, and idles cheaply', async ({ page }, testIn
   await page.screenshot({ path: `${SHOTS}/desktop-big-full.png` })
   await page.locator('body').press('Escape')
   const cdp = await page.context().newCDPSession(page)
-  await cdp.send('Performance.enable')
+  await cdp.send('Performance.enable', { timeDomain: 'threadTicks' }) // the page's own work, whatever else the machine does
   const metric = async () => Object.fromEntries((await cdp.send('Performance.getMetrics')).metrics.map((m) => [m.name, m.value]))
+  // At first the village draws its houses and people, a second or two of work.
+  await expect.poll(async () => {
+    const from = await metric()
+    await page.waitForTimeout(1000)
+    const to = await metric()
+    return (to.TaskDuration - from.TaskDuration) / (to.Timestamp - from.Timestamp)
+  }, { timeout: 15_000 }).toBeLessThan(0.3)
   // Idle: 10 s of wall clock, nothing touched.
   const a = await metric()
   await page.waitForTimeout(10_000)

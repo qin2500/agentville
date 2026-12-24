@@ -150,15 +150,16 @@ test('keyboard triage: J/K jump stalled rows, arrows move, Enter opens the agent
   await expect(page.locator('#list .row.b-stalled').nth(1)).toBeFocused()
   await page.keyboard.press('k')
   await expect(first).toBeFocused()
+  const nextId = await first.evaluate((el) => { const rs = [...document.querySelectorAll('#list .row')].filter((r) => r.offsetParent); return rs[rs.indexOf(el) + 1].dataset.id })
   await page.keyboard.press('ArrowDown')
-  await expect(page.locator('#list .row.b-stalled').nth(1)).toBeFocused()
+  await expect(row(page, nextId)).toBeFocused()
   await page.keyboard.press('Enter') // select
   await page.keyboard.press('Enter') // open its menu
   await expect(page.locator('#ctxmenu')).toBeVisible()
   await expect(page.locator('#ctxmenu .cm-item').first()).toBeFocused()
   await page.keyboard.press('Escape')
   await expect(page.locator('#ctxmenu')).toBeHidden()
-  await expect(page.locator('#list .row.b-stalled').nth(1)).toBeFocused()
+  await expect(row(page, nextId)).toBeFocused()
 })
 
 test('the agent menu shows its header and copies the attach command', async ({ page, context }, testInfo) => {
@@ -197,6 +198,9 @@ test('village to list: clicking a stalled villager selects its row', async ({ pa
   test.skip(isMobile(testInfo), 'village is behind the panel on mobile')
   await page.goto('/?debug')
   const tag = page.locator('#labels .tag.st', { hasText: 'DB Lead' })
+  await expect(page.locator('#cv')).toHaveAttribute('data-zoom', '0.5')
+  await page.locator('#cv').focus()
+  await page.keyboard.press('+') // the name tags begin at 1
   await expect(tag).toBeVisible()
   const p = await villagerPoint(page, claudeId('leadBlocked'))
   await page.mouse.click(p.x, p.y)

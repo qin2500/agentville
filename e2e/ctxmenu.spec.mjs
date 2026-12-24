@@ -42,7 +42,7 @@ test('right-click a Status row: the header, then the actions in order', async ({
   const menu = await openMenu(page, API)
   await expect(menu.locator('.cm-name')).toHaveText('API Lead')
   await expect(menu.locator('.cm-status .pill')).toContainText('Building')
-  await expect(menu.locator('.cm-meta')).toContainText('demo-app · Lead · Claude Code · active')
+  await expect(menu.locator('.cm-meta')).toHaveText([/^demo-app · Lead · Claude Code · active/, 'Mode: default'])
   // PRs: chips that open externally, like the PR links elsewhere.
   const pr = menu.locator('.cm-prs a.chip')
   await expect(pr).toHaveCount(1)
@@ -53,7 +53,7 @@ test('right-click a Status row: the header, then the actions in order', async ({
   // No conversation text.
   await expect(menu).not.toContainText('Build the API')
   const acts = await menu.locator('.cm-item').evaluateAll((els) => els.map((e) => e.dataset.cm))
-  expect(acts).toEqual(['term', 'showvillage', 'copy', 'fork', 'stop', 'important', 'edit', 'hide'])
+  expect(acts).toEqual(['term', 'showvillage', 'copy', 'fork', 'bypass', 'stop', 'important', 'edit', 'hide'])
   await expect(menuItem(page, 'copy')).toHaveText('Copy attach command')
   await expect(menuItem(page, 'stop')).toHaveText('Stop job…')
   await expect(menuItem(page, 'important')).toHaveText('Mark important')
@@ -77,7 +77,7 @@ test('a subagent: only what applies, and Open in terminal says why it is off', a
   await expect(menuItem(page, 'term')).toContainText('Open its lead instead')
   for (const a of ['fork', 'stop', 'important']) await expect(menuItem(page, a)).toHaveCount(0)
   // A disabled item does nothing.
-  await menuItem(page, 'term').click()
+  await menuItem(page, 'term').click({ force: true }) // Playwright would wait until it is on
   await expect(page.locator('#stage')).toBeHidden()
 })
 
