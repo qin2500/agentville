@@ -169,7 +169,7 @@ export function createAccount(app, { open: openAgent, termName }) {
     const resetPill = reset ? `<span class="acct-pill reset${reset.urgent ? ' urgent' : ''}" title="${esc(reset.tip)}">${esc(reset.pill)}</span>` : '';
     const pills = `${plan ? `<span class="acct-pill">${esc(plan)}</span>` : ''}${company ? `<span class="acct-pill work" title="${esc(PILL_WORK)}">work</span>` : ''}${lowPriority ? `<span class="acct-pill lp" title="${esc(LOW_PRIORITY_TIP)}">Low priority</span>` : ''}${weeklyReserve > 0 ? `<span class="acct-pill rsv" title="${esc(RESERVE_TIP)}">Keeps ${weeklyReserve}%</span>` : ''}${quarantine ? `<span class="acct-pill q" title="${PILL_Q}">Quarantine</span>` : ''}`;
     const more = menu ? `<button class="acct-more" type="button" data-more="${esc(id)}" data-key="more:${esc(id)}" aria-haspopup="menu" aria-label="Actions for ${esc(name)}" title="Rename, quarantine, low priority, remove (or right-click)">⋯</button>` : '';
-    const l2 = usage ? `<div class="acct-l2" data-usage="${esc(id)}">${usageHTML(id)}${company ? lastResortHTML(id) : ''}</div>` : sub || actions ? `<div class="acct-l2">${sub ? `<span class="acct-note">${esc(sub)}</span>` : ''}${actions || ''}</div>` : '';
+    const l2 = usage ? `<div class="acct-l2" data-usage="${esc(id)}">${usageHTML(id)}${company ? lastResortHTML(id) : ''}${sub ? `<span class="acct-note">${esc(sub)}</span>` : ''}</div>` : sub || actions ? `<div class="acct-l2">${sub ? `<span class="acct-note">${esc(sub)}</span>` : ''}${actions || ''}</div>` : '';
     const u = usage ? A.usage.get(id) : null;
     const watched = WATCH_TEXT[A.list?.resetWatch?.[id]?.state];
     const watchLine = watched ? `<div class="acct-l2"><span class="acct-note" role="status">${esc(watched)}</span></div>` : '';

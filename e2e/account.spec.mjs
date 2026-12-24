@@ -10,12 +10,26 @@ import { fakeAnthropic, TOKEN_MARK } from '../test/fixtures/fake-anthropic.mjs'
 
 test.skip(process.platform === 'win32', 'account switching is not supported on Windows')
 
-async function serve(fake = {}) {
+/** `login`: a credential text already in Claude's store (without one, on the pool, the menu has no login to switch to). */
+async function serve(fake = {}, { login } = {}) {
   const root = tmpDir('account')
   const home = makeAccountHome(root)
+  if (login) fs.writeFileSync(path.join(home.home, '.credentials.json'), login, { mode: 0o600 })
   const s = await startServer({ ...home.env, AGENTVILLE_DATA_DIR: path.join(root, 'data'), ...fake }, nextPort())
   return { ...s, home, respawns: () => (fs.existsSync(home.log) ? fs.readFileSync(home.log, 'utf8') : '').split('\n').filter((l) => l.includes('"respawn"')) }
 }
+/** serve() on the pool, with a personal login in Claude's store that isn't a saved account. */
+async function servePersonal(fake) {
+  const api = await fakeAnthropic({ A: { email: 'someone@example.com', five: 12, week: 40 } })
+  const s = await serve({ ...api.env, ...fake }, { login: api.cred('A') })
+  return { ...s, stop: async () => { await s.stop(); await api.close() } }
+}
+/** Job `short`'s turn ends: a busy job waits for that before a switch restarts it. */
+function endTurn(s, short) {
+  const f = s.home.files[short]
+  fs.writeFileSync(f, JSON.stringify({ ...JSON.parse(fs.readFileSync(f, 'utf8')), state: 'blocked', tempo: 'blocked' }))
+}
+const POLL = { AGENTVILLE_ACCOUNT_POLL_MS: '200' } // how often the server looks for that
 const sheet = (page) => page.locator('#acct')
 const menu = (page) => page.locator('#pop-account')
 /** Choose an item from a saved account row's right-click menu. */
@@ -23,14 +37,20 @@ async function rowMenu(page, row, item) {
   await row.click({ button: 'right' })
   await page.locator('#acctctx').getByRole('menuitem', { name: item, exact: true }).click()
 }
+/** Click a row's Switch button, which shows once the pointer is over the row. */
+async function switchFrom(page, name) {
+  const btn = menu(page).getByRole('button', { name, exact: true })
+  await menu(page).locator('.acct-row').filter({ has: page.getByRole('button', { name, exact: true }) }).hover()
+  await btn.click()
+}
 /** The pre-accounts path: the menu's "Claude login" row switches the pool to the stored login. */
 async function openPersonal(page) {
   await page.locator('#btn-account').click()
-  await menu(page).getByRole('button', { name: 'Switch to your personal account' }).click()
+  await switchFrom(page, 'Switch to your personal account')
 }
 
 test('switch to personal: the plan, per-job results, the top bar, then Undo', async ({ page }, testInfo) => {
-  const s = await serve({ FAKE_REPLY: 'ok' })
+  const s = await servePersonal({ ...POLL, FAKE_REPLY: 'ok' })
   try {
     await page.goto(s.url)
     const btn = page.locator('#btn-account')
@@ -38,7 +58,7 @@ test('switch to personal: the plan, per-job results, the top bar, then Undo', as
     await btn.click()
     await expect(btn).toHaveAttribute('aria-expanded', 'true')
     await expect(menu(page).locator('.acct-row.on')).toContainText('Pool')
-    await menu(page).getByRole('button', { name: 'Switch to your personal account' }).click()
+    await switchFrom(page, 'Switch to your personal account')
     await expect(menu(page)).toBeHidden()
     await expect(sheet(page).locator('h2')).toHaveText('Switch to your personal account')
     await expect(sheet(page).locator('h2')).toBeFocused()
@@ -52,13 +72,18 @@ test('switch to personal: the plan, per-job results, the top bar, then Undo', as
 
     await sheet(page).getByRole('button', { name: 'Switch to Personal' }).click()
     await expect(sheet(page).locator('h2')).toHaveText('Now on your personal account', { timeout: 20000 })
-    await expect(sheet(page).locator('.acct-results li.st-respawned')).toHaveCount(2)
-    await expect(sheet(page)).toContainText('verified: reply seen')
+    // The idle job restarts at once, the busy one when its turn ends.
+    await expect(sheet(page).locator('.acct-results li')).toHaveCount(2)
+    await expect(sheet(page).locator('.acct-results li.st-respawned')).toContainText('Restarted')
+    await expect(sheet(page).locator('.acct-results li.st-waiting')).toContainText('Will restart when idle')
+    await expect(sheet(page)).not.toContainText("Couldn't verify the new login")
     await expect(btn).toHaveText(/Personal/)
-    expect(s.respawns()).toHaveLength(2)
+    expect(s.respawns()).toEqual(['["respawn","aaaa0002"]'])
+    endTurn(s, 'aaaa0001')
+    await expect.poll(s.respawns).toEqual(['["respawn","aaaa0002"]', '["respawn","aaaa0001"]'])
     // Never a token, gateway URL or env value.
     const html = await page.content()
-    for (const secret of [s.home.TOKEN, 'gateway.example', 'ANTHROPIC_']) expect(html).not.toContain(secret)
+    for (const secret of [s.home.TOKEN, TOKEN_MARK, 'gateway.example', 'ANTHROPIC_']) expect(html).not.toContain(secret)
     await page.screenshot({ path: `${SHOTS}/${testInfo.project.name}-account-results.png` })
 
     await sheet(page).getByRole('button', { name: 'Undo' }).click()
@@ -72,23 +97,39 @@ test('switch to personal: the plan, per-job results, the top bar, then Undo', as
   } finally { await s.stop() }
 })
 
-test('a failed first respawn rolls everything back and says so', async ({ page }) => {
-  const s = await serve({ FAKE_RESPAWN_FAIL: '1' })
+test('a failed respawn is reported; the switch stands and the other job still restarts', async ({ page }) => {
+  const s = await servePersonal({ ...POLL, FAKE_RESPAWN_FAIL: '1' })
   try {
     await page.goto(s.url)
     await openPersonal(page)
     await sheet(page).getByRole('button', { name: 'Switch to Personal' }).click()
-    await expect(sheet(page).locator('h2')).toHaveText('Nothing changed: the switch was rolled back', { timeout: 20000 })
+    await expect(sheet(page).locator('h2')).toHaveText('Now on your personal account', { timeout: 20000 })
     await expect(sheet(page).locator('li.st-failed')).toContainText('Respawn failed (exit 7)')
-    await expect(sheet(page).locator('li.st-skipped')).toContainText('Not attempted after the first respawn failed')
+    await expect(sheet(page).locator('li.st-waiting')).toHaveCount(1)
+    await expect(sheet(page).getByRole('button', { name: 'Undo' })).toBeVisible()
+    await expect(page.locator('#btn-account')).toHaveText(/Personal/)
+    endTurn(s, 'aaaa0001')
+    await expect.poll(s.respawns).toHaveLength(2)
+  } finally { await s.stop() }
+})
+
+test('a switch the server rolled back says so', async ({ page }) => {
+  const s = await servePersonal()
+  try {
+    await page.goto(s.url)
+    await openPersonal(page)
+    await page.route('**/api/account/switch', (r) => r.fulfill({ json: { to: 'personal', restored: true, reason: "The new login couldn't be confirmed (another account); everything was put back", results: [], sessions: [], verified: false } }), { times: 1 })
+    await sheet(page).getByRole('button', { name: 'Switch to Personal' }).click()
+    await expect(sheet(page).locator('h2')).toHaveText('Nothing changed: the switch was rolled back', { timeout: 20000 })
+    await expect(sheet(page)).toContainText('everything was put back')
     await expect(sheet(page).getByRole('button', { name: 'Undo' })).toHaveCount(0) // nothing to undo
     await expect(page.locator('#btn-account')).toHaveText(/Pool/)
-    expect(s.respawns()).toHaveLength(1)
+    expect(s.respawns()).toHaveLength(0)
   } finally { await s.stop() }
 })
 
 test('a personal login the server cannot see is a tip with Copy; the switch still runs', async ({ page, context }) => {
-  const s = await serve({ FAKE_AUTH: 'gateway' })
+  const s = await servePersonal({ FAKE_AUTH: 'gateway' })
   try {
     await context.grantPermissions(['clipboard-read', 'clipboard-write']).catch(() => {})
     await page.goto(s.url)
@@ -123,7 +164,7 @@ test('Add account without saving first: the login it saves straight away shows i
 
 test('saved accounts: save the login, add another, usage bars, switch account to account', async ({ page }, testInfo) => {
   const api = await fakeAnthropic({ A: { email: 'work@example.com', five: 12, week: 40 }, B: { email: 'side@example.com', five: 75, week: 93 } })
-  const s = await serve({ ...api.env, FAKE_REPLY: 'ok' })
+  const s = await serve({ ...api.env, ...POLL, FAKE_REPLY: 'ok' })
   const credFile = path.join(s.home.home, '.credentials.json')
   const a = api.cred('A'), b = api.cred('B')
   fs.writeFileSync(credFile, a, { mode: 0o600 })
@@ -147,7 +188,8 @@ test('saved accounts: save the login, add another, usage bars, switch account to
     await menu(page).locator('#acct-add-label').fill('Side')
     await menu(page).getByRole('button', { name: "I've logged in" }).click()
     const side = menu(page).locator('.acct-row', { hasText: 'Side' })
-    await expect(side).toContainText('side@example.com · Max')
+    await expect(side.locator('.acct-nm')).toHaveAttribute('title', 'Side (side@example.com)')
+    await expect(side.locator('.acct-pill').first()).toHaveText('Max')
     await expect(side.locator('.ubar.hi')).toHaveCount(1) // 93% weekly reads as nearly used up
     expect(fs.readFileSync(credFile, 'utf8')).toBe(a) // adding never changes Claude's login
     await page.screenshot({ path: `${SHOTS}/${testInfo.project.name}-account-menu.png` })
@@ -159,14 +201,15 @@ test('saved accounts: save the login, add another, usage bars, switch account to
     await expect(menu(page).locator('.acct-row', { hasText: 'Side job' })).toBeVisible()
 
     // Switch to it: the confirm sheet names it, then the top bar does.
-    await menu(page).getByRole('button', { name: 'Switch to Side job' }).click()
+    await switchFrom(page, 'Switch to Side job')
     await expect(sheet(page).locator('h2')).toHaveText('Switch to Side job')
     await expect(sheet(page)).toContainText("Claude Code's login becomes Side job")
     await sheet(page).getByRole('button', { name: 'Switch to Side job' }).click()
     await expect(sheet(page).locator('h2')).toHaveText('Now on Side job', { timeout: 20000 })
     await expect(btn).toHaveText(/Side job/)
     expect(fs.readFileSync(credFile, 'utf8')).toBe(b)
-    expect(s.respawns()).toHaveLength(2)
+    endTurn(s, 'aaaa0001') // the busy job restarts when its turn ends
+    await expect.poll(s.respawns).toHaveLength(2)
     await sheet(page).getByRole('button', { name: 'Done' }).click()
 
     await btn.click()
@@ -198,17 +241,17 @@ test('quarantine accounts: mark one, mark the work Wi-Fi, and it can no longer b
     await expect(menu(page).locator('.acct-net')).toContainText('Not the work Wi-Fi · quarantine accounts come first')
 
     await rowMenu(page, side, 'Quarantine')
-    await expect(side.locator('.acct-badge.q')).toHaveText('Quarantine')
+    await expect(side.locator('.acct-pill.q')).toHaveText('Quarantine')
     await expect(side.getByRole('button', { name: 'Switch to Side' })).toBeVisible() // fine off the work Wi-Fi
 
     await menu(page).getByRole('button', { name: 'This is the work Wi-Fi' }).click()
     await expect(menu(page).locator('.acct-net')).toContainText('Work Wi-Fi · quarantine accounts are off limits here')
-    await expect(side).toContainText('Not on the work Wi-Fi')
+    await expect(side).toContainText('Not on the work Wi-Fi') // why it has no Switch
     await expect(side.getByRole('button', { name: 'Switch to Side' })).toHaveCount(0)
     await page.screenshot({ path: `${SHOTS}/${testInfo.project.name}-account-quarantine.png` })
 
     await rowMenu(page, side, 'Make regular')
-    await expect(side.locator('.acct-badge.q')).toHaveCount(0)
+    await expect(side.locator('.acct-pill.q')).toHaveCount(0)
     await expect(side.getByRole('button', { name: 'Switch to Side' })).toBeVisible()
     await menu(page).getByRole('button', { name: 'Not the work Wi-Fi' }).click()
     await expect(menu(page).getByRole('button', { name: 'This is the work Wi-Fi' })).toBeVisible()
@@ -251,12 +294,12 @@ test('account rows: hover highlight, right-click menu, Low priority sends the PA
 
     await row.click({ button: 'right' })
     const ctx = page.locator('#acctctx')
-    await expect(ctx.getByRole('menuitem')).toHaveText(['Rename', 'Quarantine', 'Low priority', 'Remove'])
+    await expect(ctx.getByRole('menuitem')).toHaveText(['Rename', 'Quarantine', 'Low priority', 'Reserve weekly usage…', 'Sign in again…', 'Remove'])
     await expect(ctx).toBeVisible()
     await expect(ctx.getByRole('menuitem', { name: 'Rename' })).toBeFocused()
     await page.screenshot({ path: `${dir}/menu-open.png` })
     await ctx.getByRole('menuitem', { name: 'Low priority' }).click()
-    await expect(row.locator('.acct-badge.lp')).toHaveText('Low priority')
+    await expect(row.locator('.acct-pill.lp')).toHaveText('Low priority')
     expect(patches).toEqual([{ method: 'PATCH', body: { lowPriority: true } }])
     await expect(menu(page)).toBeVisible() // the Account menu stays open
 
@@ -270,7 +313,7 @@ test('account rows: hover highlight, right-click menu, Low priority sends the PA
     await expect(row).toBeFocused()
 
     // The signed-in account has no Remove.
-    await menu(page).locator('.acct-row', { hasText: 'Work' }).click({ button: 'right' })
+    await menu(page).locator('.acct-row[data-row="A"]').click({ button: 'right' })
     await expect(ctx.getByRole('menuitem', { name: 'Remove' })).toHaveCount(0)
   } finally { await s.stop() }
 })
