@@ -311,6 +311,7 @@ app.clearNotice = id => {  // eslint: ui.js clearNotice(id) is the POST
   S.heldNotice.set(id, n);
   S.noticeGone.set(id, n.at);
   a.notice = null;
+  a.noticeOpen = true; // until it isn't the open one any more (ingest)
   clearNotice(id);
 };
 
@@ -372,6 +373,7 @@ function ingest(data) {
   for (const a of data.agents || []) { // a notice cleared here stays hidden until the server stops sending that one (a newer `at` shows)
     if (!a.notice) S.noticeGone.delete(a.id);
     else if (S.noticeGone.get(a.id) === a.notice.at) a.notice = null;
+    a.noticeOpen = S.selected === a.id && S.heldNotice.has(a.id);
   }
   S.agents = (data.agents || []).filter(a => S.filters.showHidden || !a.hidden);
   S.byId = new Map(S.agents.map(a => [a.id, a]));
