@@ -1410,7 +1410,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
 
   /** Accounts a free reset is never spent on: company seats (their own last-resort rules), quarantine ones on the work Wi-Fi. */
   const resetSkip = (company, base) => new Set([...company, ...(base.onWork && base.quarantine ? base.quarantine : [])])
-  const resetTried = new Map() // account id -> when an automatic attempt there used nothing (free-reset.mjs RESET_RETRY_MS)
+  const resetTried = new Map() // account id -> when an automatic attempt there used nothing, or lifted a model's limit (free-reset.mjs RESET_RETRY_MS)
 
   /**
    * Every account is out: spend a free reset (free-reset.mjs pickReset: the grant ending soonest, on an account it
@@ -1422,6 +1422,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
   async function resetFirst({ at, from, info, all, why, skip, models }) {
     if (!freeReset || provider !== 'claude') return null
     const labels = new Map((await account.accounts.load()).map((a) => [a.id, a.label]))
+    if (state.lastReset?.models) resetTried.set(state.lastReset.id, state.lastReset.at)
     for (let n = 0; n < 2; n++) {
       const pick = pickReset({ accounts: (all?.accounts || []).map((x) => (allOut(x.id, x, models, at) ? { ...x, modelsOut: models } : x)), skip, tried: resetTried, now: at })
       if (!pick) return null
@@ -1430,9 +1431,11 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
       const label = labels.get(pick.id) || ''
       state.lastReset = { at, id: pick.id, label, grant: pick.grant.label, outcome: r.outcome, message: r.message, auto: true }
       if (r.outcome !== 'used') { resetTried.set(pick.id, at); await save(); continue }
-      if (pick.models) { // its models' limits too: no reading may show that
+      if (pick.models) { // its models' limits too: no reading may show that, so the next one waits like after one that did nothing
+        const done = now() // it took a while: what was refused meanwhile is over too
         delete state.modelOut[pick.id]
-        if (pick.id === from) state.resetSeen = { ...(state.resetSeen?.id === from && state.resetSeen), id: from, early: at }
+        Object.assign(state.lastReset, { at: done, models: pick.models })
+        if (pick.id === from) state.resetSeen = { ...(state.resetSeen?.id === from && state.resetSeen), id: from, early: done }
       }
       if (pick.id === from) { // the active account itself was refilled: stay
         state.last = { at, from, to: from, fromLabel: label, toLabel: label, why: 'free_reset', note: `free reset used on ${label || 'this account'}` }

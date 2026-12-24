@@ -65,6 +65,10 @@ test('pickReset: where every model in use is out, only a grant that names their 
   assert.equal(pick(acct('a', 10, 99, g('five_hour', 'seven_day'), opus)), undefined, 'the week alone lets nobody work')
   assert.equal(pick(acct('a', 10, 40, g('seven_day_opus'), { modelsOut: ['opus', 'sonnet'] })), undefined)
   assert.equal(pick(acct('a', 10, 40, g('seven_day_overage_included'), { modelsOut: ['fable'] })), 'a')
+  // As the real ones read: one full reset and one for a model.
+  const full = g('seven_day', 'seven_day_overage_included', 'seven_day_oauth_apps', 'seven_day_cowork')
+  assert.deepEqual([['fable'], ['opus'], ['sonnet'], ['fable', 'opus']].map((modelsOut) => pick(acct('a', 10, 40, full, { modelsOut }))), ['a', undefined, undefined, undefined])
+  assert.deepEqual([pick(acct('a', 10, 99, full)), pick(acct('a', 100, 40, full)), pick(acct('a', 10, 99, g('seven_day_overage_included')))], ['a', undefined, undefined])
 })
 
 test('pickReset: same deadline, the account furthest from freeing up by itself goes first', () => {

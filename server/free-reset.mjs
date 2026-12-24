@@ -41,8 +41,9 @@ const lifts = (g, models) => models.every((m) => g.clears?.includes(MODEL_WINDOW
 /**
  * The account and grant to spend a reset on, or null. `accounts`: the usage list (`[{ id, fiveHour, weekly, resets,
  * error?, modelsOut? }]`, `modelsOut`: the models the agents use, when each of them is out there); `skip`: ids never to use
- * (company seats, quarantine on the work Wi-Fi, ...); `tried`: Map id -> time of the last attempt that used nothing (skipped
- * for RESET_RETRY_MS). An account that is not out is not a candidate: the switch logic would simply move to it.
+ * (company seats, quarantine on the work Wi-Fi, ...); `tried`: Map id -> time of the last attempt that used nothing, or
+ * was for a model (skipped for RESET_RETRY_MS). An account that is not out is not a candidate: the switch logic would simply
+ * move to it.
  */
 export function pickReset({ accounts = [], skip = new Set(), tried = new Map(), now = Date.now() } = {}) {
   const out = []

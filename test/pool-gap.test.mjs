@@ -605,6 +605,25 @@ test('every agent on opus and opus out everywhere: a free reset is spent only if
   }
 })
 
+test('a free reset for a model takes a minute: what is refused meanwhile is over too, and no second one is spent there soon', async () => {
+  const spent = [], j1 = opusOut('j1', NOW - MIN), grants = [{ id: 'g', left: 2, usableNow: true, clears: ['five_hour', 'seven_day', 'seven_day_opus'] }]
+  let r
+  const spend = async (id) => { spent.push(id); r.env.at += 50e3; if (spent.length === 1) j1.refusals = [...j1.refusals, r.env.at - 5e3]; return { outcome: 'used' } }
+  r = opusOutEverywhere([j1], { poolAvailable: false, sampler: { freeReset: { spend } } })
+  r.env.usage.set('A', { ...ROOMY, resets: { grants } })
+  try {
+    await r.tick()
+    await r.tick(MIN)
+    assert.equal(await r.sampler.over(j1), NOW + 50e3, 'refused while it was spent')
+    Object.assign(j1, opusOut('j1', NOW + 5 * MIN)) // it lifted nothing after all
+    for (let i = 0; i < 28; i++) await r.tick(MIN)
+    assert.deepEqual(spent, ['A'])
+    assert.equal(JSON.parse(fs.readFileSync(path.join(r.dataDir, 'autoswitch.json'), 'utf8')).lastReset.at, NOW + 50e3, 'a restart knows it')
+    await r.tick(2 * MIN)
+    assert.deepEqual(spent, ['A', 'A'])
+  } finally { r.done() }
+})
+
 test('a refusal that may be the login before\'s does not lead into the pool: the agent has its one try first', async () => {
   const S = NOW - 3 * MIN, late = (extra = {}) => opusOut('j1', S + MIN, { replyAt: S - MIN, ...extra })
   const at = (agent, state = {}) => {
