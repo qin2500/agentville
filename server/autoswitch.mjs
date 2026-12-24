@@ -264,6 +264,7 @@ export const reservesOf = (list) => new Map(list.filter((a) => Number.isInteger(
 export const companyOf = (list, provider = 'claude') => new Set(provider !== 'claude' ? [] : list.filter((a) => (a.provider || 'claude') === 'claude' && a.orgKind !== 'personal').map((a) => a.id))
 export const LAST_RESORT_NOTE = 'company account: last resort, no personal account has room'
 export const OFF_COMPANY_NOTE = 'off the company account: a personal account has room'
+export const OFF_COMPANY_MODEL_NOTE = 'off the company account: a personal account has room, but not for the models most agents use'
 export const PARK_NOTE = 'off the company account: parked on the personal account that frees up soonest'
 
 // A company seat is usable only on a fresh reading that says extra usage is off, with margin (see companyBlock).
@@ -1257,7 +1258,10 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
       const all = await account.accounts.usage({ fresh: true })
       const usage = usageMap(all.accounts, company, at)
       let d = decideT({ ...base, usage: targets(all.accounts), busy: account.isBusy() })
-      if (d.action !== 'switch' || d.park) d = decideT({ ...base, usage, busy: account.isBusy() }) // rather an account without the models than a seat that may bill
+      if (d.action !== 'switch' || d.park) { // rather an account without the models than a seat that may bill
+        d = decideT({ ...base, usage, busy: account.isBusy() })
+        if (d.action === 'switch' && !d.park) d = { ...d, note: OFF_COMPANY_MODEL_NOTE }
+      }
       return companyLeave(d, { at, info, all, base, usage, noBlock: seat.unsaved && !company.size })
     }
     if (!u.saved) return { action: 'none', why: 'not a saved account' }

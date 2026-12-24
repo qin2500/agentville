@@ -11,7 +11,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { decide, createSampler, OUT_AT, SWITCH_AT, NO_TARGET_WHY, LAST_RESORT_NOTE, AUTO_POOL, POOL_NOTE, OFF_POOL_NOTE, POOL_RETRY_MS, POOL_DOUBT_MS, POOL_STOP_MS, PROBE_EVERY_MS, PROBE_GAP_MS, COMPANY_OUT_AT, limitModel } from '../server/autoswitch.mjs'
+import { decide, createSampler, OUT_AT, SWITCH_AT, NO_TARGET_WHY, LAST_RESORT_NOTE, OFF_COMPANY_NOTE, OFF_COMPANY_MODEL_NOTE, PARK_NOTE, AUTO_POOL, POOL_NOTE, OFF_POOL_NOTE, POOL_RETRY_MS, POOL_DOUBT_MS, POOL_STOP_MS, PROBE_EVERY_MS, PROBE_GAP_MS, COMPANY_OUT_AT, limitModel } from '../server/autoswitch.mjs'
 import { shouldPause } from '../server/usage-pause.mjs'
 
 const NOW = 1_800_000_000_000
@@ -901,12 +901,17 @@ test('an account where a model the agents use is out comes after one the user\'s
   assert.equal(to([['B', { ...FALLBACK, lacks: true }], ['D', u(w(50, 3 * H), w(96, 5 * DAY))]]), 'B', 'more room')
 })
 
-test('off a company seat: not for an account where every model in use is out, unless the seat may not be used', async () => {
+test('off a company seat: not for an account where every model in use is out, unless the seat may not be used, and then the note says so', async () => {
   const full = cu(w(95, 3 * H), w(95, 3 * DAY))
-  for (const [name, seat, agents, to, poolAvailable = false] of [['only opus', CO_ROOMY, [job('j1')], ''], ['sonnet too', CO_ROOMY, [job('j1'), sonnet('s1')], 'B'], ['the seat is out', full, [job('j1')], 'B'], ['the pool works', full, [job('j1')], 'pool', true]]) {
-    const r = onAccount(agents, [['A', OUT], ['B', ROOMY], ['L', LOW_OUT], ['C', seat]], { active: 'C', reading: seat, list: LIST_CO, poolAvailable })
-    fs.writeFileSync(path.join(r.dataDir, 'autoswitch.json'), JSON.stringify({ enabled: true, modelOut: { B: known({ opus: NOW + DAY }) } }))
-    try { assert.equal(await r.tick(), to, name) } finally { r.done() }
+  for (const [name, seat, agents, to, note, { poolAvailable = false, usage = [] } = {}] of [
+    ['only opus', CO_ROOMY, [job('j1')], ''], ['sonnet too', CO_ROOMY, [job('j1'), sonnet('s1')], 'B', OFF_COMPANY_NOTE],
+    ['the seat is out', full, [job('j1')], 'B', OFF_COMPANY_MODEL_NOTE], ['the seat is out, and half of them can go on', full, [job('j1'), sonnet('s1')], 'B', OFF_COMPANY_NOTE],
+    ['the seat is out, only a low-priority account has room', full, [job('j1')], 'L', OFF_COMPANY_MODEL_NOTE, { usage: [['B', OUT], ['L', ROOMY]] }],
+    ['the seat is out, and no account has room', full, [job('j1')], 'B', PARK_NOTE, { usage: [['B', u(w(100, H), w(50, 5 * DAY))]] }],
+    ['the pool works', full, [job('j1')], 'pool', POOL_NOTE, { poolAvailable: true }]]) {
+    const r = onAccount(agents, [['A', OUT], ['B', ROOMY], ['L', LOW_OUT], ['C', seat], ...usage], { active: 'C', reading: seat, list: LIST_CO, poolAvailable })
+    fs.writeFileSync(path.join(r.dataDir, 'autoswitch.json'), JSON.stringify({ enabled: true, modelOut: { B: known({ opus: NOW + DAY }), L: known({ opus: NOW + DAY }) } }))
+    try { assert.equal(await r.tick(), to, name); assert.equal(r.calls[0]?.meta.why.note, note, name) } finally { r.done() }
   }
 })
 
