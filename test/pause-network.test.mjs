@@ -15,7 +15,7 @@ const scene = (name, options, body) => test(name, async (t) => {
   const w = createWorld({ agents: JOBS, accounts: ROOM, pool: 'up', stopped: [], burn: 0.02, jitter: (a) => JOBS.indexOf(a.name) * 10_000 + 5000, ...options })
   try {
     await w.run(10 * MIN)
-    assert.deepEqual([w.sent, w.switches, working(w)], [[], [], 4], 'before')
+    assert.deepEqual([w.sent, w.switches, working(w)], [[], [], w.agents.length], 'before')
     await body(w)
   } finally { w.done() }
 })
@@ -366,4 +366,45 @@ scene('Anthropic\'s host is away for a night with the fleet on an account: nobod
   await quiet(w)
   assert.equal(shown(w), 0)
   assert.deepEqual([w.switches, w.active], [[], 'A'])
+})
+
+// ---- a long outage, and many jobs: a stop by the network counts for 24 h ----
+
+const MANY = Array.from({ length: 20 }, (_, i) => `j${i + 1}`)
+const many = { agents: MANY, jitter: (a) => MANY.indexOf(a.name) * 2000 + 1000 }
+for (const hours of [11, 13]) {
+  scene(`20 jobs on the pool, both hosts are away for ${hours} h and Anthropic's stays away: every job goes on, told once after the pool is back`, { ...many, active: 'pool', accounts: { A: acct({ week: 100 }), B: acct({ week: 100 }) } }, async (w) => {
+    w.offline = w.apiAway = true
+    await w.run(hours * H)
+    assert.ok(w.sent.length < 7, `${w.sent.length} questions`)
+    w.offline = false
+    const at = w.t
+    await until(w, HOLD + 15 * MIN, () => working(w) === 20, 'all 20 at work again')
+    assert.deepEqual(told(w, at), MANY.map(() => 1))
+    await quiet(w)
+    assert.deepEqual([w.switches, w.active], [[], 'pool'])
+  })
+}
+
+scene('20 jobs on an account, the network is away for 13 h: every job goes on, told once', many, async (w) => {
+  await away(w, 13 * H)
+  await until(w, 15 * MIN, () => working(w) === 20, 'all 20 at work again')
+  assert.deepEqual(told(w), MANY.map(() => 1))
+  await quiet(w)
+  assert.deepEqual([w.switches, w.active], [[], 'A'])
+})
+
+scene('the same on the pool, but a person closed two of them meanwhile and answered a third one once it was back: none of these is told', { ...many, active: 'pool', accounts: { A: acct({ week: 100 }), B: acct({ week: 100 }) } }, async (w) => {
+  const [, , , , , , , , , , , , , , , , , closed, escaped, answered] = w.agents // the last ones: no question got to them
+  w.offline = w.apiAway = true
+  await w.run(5 * H)
+  closed.bucket = 'resting' // `claude stop`, its process still there
+  Object.assign(escaped, { failedAt: 0, netStopAt: 0 }) // Esc is the last word there now
+  await w.run(8 * H)
+  w.offline = false
+  const at = w.t
+  w.message(answered)
+  await until(w, 15 * MIN, () => working(w) >= 18, 'the others at work again') // its answer shows that the pool works
+  await quiet(w)
+  assert.deepEqual(told(w, at), MANY.map((_, i) => (i < 17 ? 1 : 0)))
 })

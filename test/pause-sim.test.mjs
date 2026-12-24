@@ -5,8 +5,10 @@
 // than half of the jobs use a model that is out there:
 //   1. no switch, and no way into the pool, without a real reason: never while the network is down, never for a login
 //      called dead (none is), into the pool only when no account, company seat included, can run the fleet, and no two
-//      moves for a model within an hour, unless more than half of the jobs are stopped on such a limit;
-//   2. at most one "continue" per stop, none before a limit's own reset while the job is on the same login, and none to a
+//      moves for a model within an hour, unless more than half of the jobs use a model that was refused where they
+//      are; the first move after the server stopped in the middle of one may come sooner, as it doesn't know of that one;
+//   2. at most one "continue" per stop, none before a limit's own reset while the job is on the same login (but for one probe
+//      per outage of a pool that can't sign in either), and none to a
 //      job that the network cut off while it is still away (for a minute nobody may know), but for one on the pool that has
 //      waited 2 hours for it: a probe, or the first job of a fleet that the network cut off. The end of a pause doesn't
 //      ask for the network: a job told by it then is told again, and works, once the network is back;
@@ -30,7 +32,6 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { companyBlock, CUT_NOTICE, FALLBACK_MIN_ROOM, FALLBACK_MIN_FIVE_ROOM, MODEL_HOP_MS, OUT_AT, POOL_LEAVE_MIN_ROOM, withReserve } from '../server/autoswitch.mjs'
 import { RESUME_TEXT } from '../server/usage-pause.mjs'
-import { MAX_AGE_MS } from '../server/limit-resume.mjs'
 import { acct, AWAY, createWorld, HALFWAY, NOW, SLEPT, MIN, H, DAY } from './pause-world.mjs'
 
 const SEEDS = Number(process.env.PAUSE_SIM_SEEDS) || 2, DAYS = Number(process.env.PAUSE_SIM_DAYS) || 4, FIRST = Number(process.env.PAUSE_SIM_FIRST) || 1
@@ -38,7 +39,8 @@ const PAUSE_SLACK = 5 // minutes a pause may outlast an account having room
 const POOL_SLACK = 45 + 5 // and the pool working again: a probe's wait, and its answer
 const HOLD_SLACK = 2 * 60 // and what a question may wait for Anthropic's host after the network cut a job off on the pool, which may work without it
 const STALL_SLACK = 10 // minutes every job may be stopped, with nothing that can run, before the fleet is paused
-const STOP_SLACK = 40 // minutes a job may stay stopped with room (limit-resume repeats at most every 30, and leaves stops over MAX_AGE_MS)
+const STOP_SLACK = 40 // minutes a job may stay stopped with room (limit-resume repeats at most every 30)
+const AGE = 12 * H, NET_AGE = 24 * H // a job that has stood still for longer is left alone, NET_AGE when the network cut it off
 const HOP_SLACK = 60 + 10 // and one stopped on a model limit, with room on another account only (the fleet moves for that once an hour, as long as no more than half of the jobs are)
 const LIFT_SLACK = 3 // minutes from a reply that shows room to the pause that lifts on it
 const MOVE_SLACK = 15 // minutes to leave the pool, or an account that can run nobody (a refusal just after a switch isn't trusted for 10)
@@ -112,7 +114,7 @@ async function simulate(seed, stats, counts) {
   const known = new Map()
   /** Those the server saw on the login of then: { at, until, weekAt }, for the week it was in and until a reply shows otherwise. */
   const seen = new Map(), sawOut = (id, m, at) => { const e = seen.get(`${id} ${m}`); return e?.until > at && e.weekAt === w.accounts[id].weekAt }
-  let lastHop = 0, mislogged = 0, netUntil = 0, awaySince = 0, apiUntil = 0, apiSince = 0, poolSince = 0, adminPlan = [], planned = false, noticeAt = -Infinity, unheard = 0, cutNoticeAt = -Infinity, overdue = 0, toldAt = -Infinity, seenAnswers = 0, seenSent = 0, seenSwitches = 0, seenNotices = 0, lastProbe = 0
+  let lastHop = 0, hopCut = false, earlyIn = 0, mislogged = 0, netUntil = 0, awaySince = 0, apiUntil = 0, apiSince = 0, calm = 0, nights = 0, long = false, poolSince = 0, adminPlan = [], planned = false, noticeAt = -Infinity, unheard = 0, cutNoticeAt = -Infinity, overdue = 0, toldAt = -Infinity, seenAnswers = 0, seenSent = 0, seenSwitches = 0, seenNotices = 0, lastProbe = 0
   let pausedWithRoom = 0, held = 0, stayed = 0, short = 0, wasPaused = false, wasOut = false, wasUp = true, nobodyLeft = false, idle = 0, sinceRoom = 0
   /** No account can be read, and no job on one gets out. */
   const unread = () => w.offline || w.apiAway
@@ -120,25 +122,33 @@ async function simulate(seed, stats, counts) {
   try {
     while (w.t < NOW + DAYS * DAY) {
       if (w.offline && w.t >= netUntil) w.offline = false
-      else if (!w.offline && once(400)) {
+      else if (!w.offline && once(400) && w.t >= calm) {
         w.offline = true
         awaySince = w.t
         w.cutOffText = pick(AWAY)
-        netUntil = w.t + between(1, 240) * MIN
+        // Once in every run for most of a day, if it can be on an account: nobody is asked there, so every stop is as old as that.
+        const all = !long && (w.active !== 'pool' || w.t > NOW + 2 * DAY)
+        netUntil = w.t + (all ? between(600, 960) : between(1, 240)) * MIN
+        if (all) { long = true; stats.long++ }
         if (random() < 0.5) for (const a of w.agents.filter(atWork)) w.cutOff(a, pick(HALFWAY)) // the answers under way
       }
       if (w.apiAway && w.t >= apiUntil) w.apiAway = false
-      else if (!w.apiAway && once(w.active === 'pool' ? 600 : 2500)) { // for minutes, or for a whole night
+      else if (!w.apiAway && once(w.active !== 'pool' ? 2500 : nights < 2 ? 200 : 600)) { // for minutes, or for a whole night
+        // Two nights in every run are too rare by chance: a whole fleet is cut off on a pool that works all the time, and one job on a pool that is out for the first hours.
+        const night = nights < 2 && w.active === 'pool' && w.pool === 'up' && !w.poolRefuses && !adminPlan.length && !w.offline ? ++nights : 0
+        if (night) calm = w.t + 6 * H
         w.apiAway = true
         apiSince = w.t
-        apiUntil = w.t + (random() < 0.5 ? between(1, 60) : between(60, 600)) * MIN
+        apiUntil = w.t + (night ? between(360, 600) : random() < 0.5 ? between(1, 60) : between(60, 600)) * MIN
         if (w.active === 'pool') stats.apiAway++
         const under = w.agents.filter(atWork) // what blocks that host, a VPN say, cuts the answers under way: all or one, on the pool too
-        if (under.length && random() < 0.7) for (const a of random() < 0.5 ? under : [pick(under)]) w.cutOff(a, pick(HALFWAY))
+        if (under.length && (night || random() < 0.7)) for (const a of night === 1 || (!night && random() < 0.5) ? under : [pick(under)]) w.cutOff(a, pick(HALFWAY))
+        if (night === 2) Object.assign(w, { pool: 'out', poolBackAt: w.t + between(30, 120) * MIN, poolSays: null })
+        if (night) stats.nights++
       }
       if (!w.offline && once(200)) for (const a of random() < 0.3 ? w.agents : [pick(w.agents)]) if (atWork(a)) w.cutOff(a, pick(HALFWAY))
       for (const a of w.agents) if (a.offline > 0) a.offline--; else if (once(6000)) a.offline = Math.ceil(between(1, 90)) // only this one can't get through
-      if (hasPool && w.pool === 'up' && !w.poolRefuses ? once(300) : hasPool && !w.poolBackAt && once(100)) {
+      if (hasPool && w.pool === 'up' && !w.poolRefuses ? once(300) && w.t >= calm : hasPool && !w.poolBackAt && once(100)) {
         // Out for every model or for one. Most refusals name the reset, a few one that isn't kept, or none.
         if (w.pool === 'out' || w.poolRefuses) Object.assign(w, { pool: 'up', poolRefuses: '' })
         else {
@@ -149,7 +159,7 @@ async function simulate(seed, stats, counts) {
         }
       }
       // Mostly one job for some minutes. Else for hours: some jobs or all, some and then all, or connected again and soon broken again.
-      if (hasPool && !adminPlan.length && once(w.active === 'pool' ? 300 : 3000)) {
+      if (hasPool && !adminPlan.length && once(w.active === 'pool' ? 300 : 3000) && w.t >= calm) {
         let from = w.t
         const some = names.filter(() => random() < 0.5), stage = (who, lo, hi, kind) => { adminPlan.push({ at: from, who, kind }); from += between(lo, hi) * MIN }
         // The first time on the pool every run has one of the two that are hard to tell the user of: worse, or broken again.
@@ -212,9 +222,12 @@ async function simulate(seed, stats, counts) {
         // For a model: off an account where it is out, or off a pool that works to one known to lack it.
         if (s.model || (s.from === 'pool' && !s.poolOut && lacks.length)) {
           stats.hops++
-          if (s.at - lastHop < MODEL_HOP_MS && !s.short) fail(`${line}, ${((s.at - lastHop) / MIN).toFixed(0)} min after another move for a model`)
+          const needed = s.from === 'pool' ? s.short : most(s.refused.filter((m) => s.modelOut[s.from].includes(m))), again = s.at - lastHop < MODEL_HOP_MS && !needed
+          if (again && hopCut) stats.earlyMoves++
+          else if (again) fail(`${line}, ${((s.at - lastHop) / MIN).toFixed(0)} min after another move for a model`)
           lastHop = s.at
-        }
+          hopCut = !s.done
+        } else hopCut = false
         // Nobody could know that this model is out there too: the hour to the next move for it starts again.
         for (const a of w.agents) if (s.to !== 'pool' && w.modelReset(s.to, a.model) && !(known.get(`${s.to} ${a.model}`) > s.at)) stoppedWithRoom.delete(a.id)
         lastProbe = poolSince = 0
@@ -230,6 +243,8 @@ async function simulate(seed, stats, counts) {
         stats.continues++
         if (m.unknowable) stats.unknowable++
         if (m.oneTry) stats.oneTry++
+        // A question to a pool that can't sign in is due without a reset. Once in an outage it may go to a job whose own quota was used up just before.
+        if (m.early && !m.unknowable && !m.oneTry && m.by === 'probe' && m.loginLast && earlyIn !== poolSince) { earlyIn = poolSince; m.early = false; stats.earlyProbes++ }
         if (m.stopAt && told.has(`${m.id} ${m.stopAt}`)) fail(`a second "continue" to ${m.id} for one stop (${m.by})`)
         told.add(`${m.id} ${m.stopAt}`)
         if (m.cutOff) stats.cutOff++
@@ -317,7 +332,7 @@ async function simulate(seed, stats, counts) {
       const answers = w.active !== 'pool' && Object.values(w.windows(w.active)).every((x) => x.used < (tried ? w.accounts[w.active].limitAt : OUT_AT))
       sinceRoom = forSome || untried || answers ? 0 : sinceRoom + 1
       if (wasPaused && !paused && sinceRoom > LIFT_SLACK) fail('the pause lifts, but nothing can run')
-      const stopped = w.agents.every((a) => a.limitStopAt && !a.poolDownAt && !a.answering && w.t - a.limitStopAt < MAX_AGE_MS && (!a.refusedModel || a.refusedOn === 'pool'))
+      const stopped = w.agents.every((a) => a.limitStopAt && !a.poolDownAt && !a.answering && w.t - a.limitStopAt < AGE && (!a.refusedModel || a.refusedOn === 'pool'))
       idle = stopped && !forSome && !(w.active === 'pool' ? w.offline : unread()) && !paused ? idle + 1 : 0
       if (idle > STALL_SLACK) fail(`every job stopped for ${idle} minutes on ${w.active}, nothing can run, and no pause`)
       const wasOnPool = w.active === 'pool'
@@ -357,7 +372,7 @@ async function simulate(seed, stats, counts) {
         }
         // The fleet moves, from the pool to any of these, and off an account for a model to one that has it.
         const elsewhere = !unread() && (wasOnPool ? open.length > 0 && open.every((id) => runs(id, a.model)) : plain.some((id) => models.every((m) => runs(id, m))))
-        if (!(stop && !a.waiting && !paused && w.t - stop < MAX_AGE_MS && w.tries(a) < 3 && (here || elsewhere))) { stoppedWithRoom.delete(a.id); continue }
+        if (!(stop && !a.waiting && !paused && w.t - stop < (stop === a.failedAt ? NET_AGE : AGE) && w.tries(a) < 3 && (here || elsewhere))) { stoppedWithRoom.delete(a.id); continue }
         if (a.respawnFails > 0 && (a.env === 'pool') !== wasOnPool) continue // it can't get onto this login now, whatever is tried
         // Two waits: for the "continue" since its own login has room, and before that for the move to one that has.
         const n = stoppedWithRoom.get(a.id) || { here: 0, held: 0, away: 0, short: 0 }
@@ -374,10 +389,14 @@ async function simulate(seed, stats, counts) {
 
 test(`${SEEDS} simulated runs of ${DAYS} days: no false move, one "continue" per stop, no pause with room`, async (t) => {
   t.mock.method(console, 'warn', () => {}) // one line per outage
-  const total = { pauses: 0, continues: 0, switches: 0, probes: 0, down: 0, toPool: 0, toSeat: 0, toLow: 0, toOther: 0, nobodyLeft: 0, unknowable: 0, oneTry: 0, hops: 0, cutOff: 0, apiAway: 0, late: 0, wasted: 0, unlogged: 0, brief: 0, some: 0, all: 0, spread: 0, again: 0, adminNotices: 0, cutNotices: 0 }, most = {}, failed = []
-  for (let seed = FIRST; seed < FIRST + SEEDS; seed++) await simulate(seed, total, most).catch((e) => { if (e.code !== 'ERR_ASSERTION') throw e; failed.push(e.message) })
+  const total = { pauses: 0, continues: 0, switches: 0, probes: 0, down: 0, toPool: 0, toSeat: 0, toLow: 0, toOther: 0, nobodyLeft: 0, unknowable: 0, oneTry: 0, earlyProbes: 0, hops: 0, earlyMoves: 0, cutOff: 0, apiAway: 0, long: 0, nights: 0, late: 0, wasted: 0, unlogged: 0, brief: 0, some: 0, all: 0, spread: 0, again: 0, adminNotices: 0, cutNotices: 0 }, most = {}, failed = []
+  for (let seed = FIRST; seed < FIRST + SEEDS; seed++) {
+    const { earlyMoves, earlyProbes } = total
+    await simulate(seed, total, most).catch((e) => { if (e.code !== 'ERR_ASSERTION') throw e; failed.push(e.message) })
+    if (total.earlyMoves + total.earlyProbes > earlyMoves + earlyProbes) t.diagnostic(`early seed=${seed} moves=${total.earlyMoves - earlyMoves} probes=${total.earlyProbes - earlyProbes}`)
+  }
   if (process.env.PAUSE_SIM_SEEDS) t.diagnostic(`most to one job in any 5 h / 8 h: ${Object.entries(most).map(([by, n]) => `${by} ${n[5]}/${n[8]}`).join(', ')} (${JSON.stringify(total)})`)
   assert.deepEqual(failed, [])
   // The runs must have exercised what they check (one seed on its own may not).
-  if (SEEDS > 1) assert.ok(total.pauses >= SEEDS && total.continues >= SEEDS && total.switches >= SEEDS && total.probes > 0 && total.down > 0 && total.cutOff >= SEEDS && total.unlogged > 0 && total.apiAway > 0 && total.cutNotices > 0, JSON.stringify(total))
+  if (SEEDS > 1) assert.ok(total.pauses >= SEEDS && total.continues >= SEEDS && total.switches >= SEEDS && total.probes > 0 && total.down > 0 && total.cutOff >= SEEDS && total.unlogged > 0 && total.long > 0 && total.nights > 0 && total.cutNotices > 0, JSON.stringify(total))
 })

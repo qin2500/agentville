@@ -345,9 +345,9 @@ export function createWorld({ accounts, active = 'A', pool = 'none', poolBackIn 
     })
     const account = w.account = { ...real,
       async switchTo(body, agents_, meta) {
-        switching = { from: w.active, to: body.to, at: t, why: meta?.why?.reason, model: meta?.why?.model, poolOut: w.poolOut(), poolStopAt: w.poolStopAt, poolAdminAt: w.poolAdminAt, short: w.shortOfModel(), offline: away(), unread: w.active !== 'pool' && Boolean(reading(w.active, true).error), usage: Object.fromEntries(Object.keys(w.accounts).map((id) => [id, w.windows(id)])),
+        const mine = switching = { from: w.active, to: body.to, at: t, why: meta?.why?.reason, model: meta?.why?.model, poolOut: w.poolOut(), poolStopAt: w.poolStopAt, poolAdminAt: w.poolAdminAt, short: w.shortOfModel(), refused: [...new Set(w.agents.filter((a) => a.refusedModel && a.refusedOn === w.active).map((a) => a.refusedModel))], offline: away(), unread: w.active !== 'pool' && Boolean(reading(w.active, true).error), usage: Object.fromEntries(Object.keys(w.accounts).map((id) => [id, w.windows(id)])),
           modelOut: Object.fromEntries(Object.keys(w.accounts).map((id) => [id, Object.keys(MODEL_TEXT).filter((m) => w.modelReset(id, m))])) }
-        try { return await real.switchTo(body, agents_, meta) } finally { switching = null }
+        try { const r = await real.switchTo(body, agents_, meta); mine.done = true; return r } finally { switching = null } // not `done`: the server stopped in it
       } }
     /** A switch by hand, as the menu makes it: the preview, then its confirmation. */
     w.switchTo = async (to) => { const { confirm } = await account.status(await scan()); return account.switchTo({ to, confirm }, await scan()) }
@@ -357,7 +357,7 @@ export function createWorld({ accounts, active = 'A', pool = 'none', poolBackIn 
     const deliver = ask(async (id, body, by) => {
       const a = w.agents.find((x) => x.id === id), m = { id, text: body, by, at: t, ok: !a.unreachable, stopAt: a.limitStopAt || a.poolDownAt || a.failedAt, cutOff: a.failedAt > 0, offline: away(loginOf(a)), replyAt: a.replyAt, on: loginOf(a) }
       if (body === RESUME_TEXT) Object.assign(m, { tries: w.tries(a), early: !a.poolDownAt && a.refusedReset > t && a.refusedOn === loginOf(a) && a.refusals.at(-1) > w.changedAt && !lifted(a) })
-      if (m.early) Object.assign(m, { unknowable: lostTrack(a), oneTry: maybeLate(a) })
+      if (m.early) Object.assign(m, { unknowable: lostTrack(a), oneTry: maybeLate(a), loginLast: m.on === 'pool' && w.poolAdminAt > Math.max(w.poolStopAt, w.changedAt) }) // `loginLast`: the pool's last refusal was that it can't sign in
       w.sent.push(m)
       if (m.ok && !a.deaf) w.message(a, body !== RESUME_TEXT) // `deaf`: in a long tool step, it reads its messages after that
       return m.ok
