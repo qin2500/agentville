@@ -8,7 +8,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { createSampler, roomNow, STUCK_NOTICE, STUCK_NOTICE_AGAIN_MS } from '../server/autoswitch.mjs'
+import { createSampler, roomNow, STUCK_NOTICE, STUCK_NOTICE_AGAIN_MS, stuckNotice } from '../server/autoswitch.mjs'
 import { createLimitResume, stoppedAgents } from '../server/limit-resume.mjs'
 import { createLeftNotice, LEFT_TITLE } from '../server/left-notice.mjs'
 import { createUsagePause, RESUME_TEXT } from '../server/usage-pause.mjs'
@@ -23,12 +23,12 @@ const RESET = NOW + 4 * H
 const five = (used) => (t) => ({ fiveHour: t < RESET ? win(used, RESET) : win(0, t + 5 * H), weekly: win(40, NOW + 5 * DAY) })
 const full = (t) => ({ fiveHour: win(10, t + 3 * H), weekly: win(100, NOW + 5 * DAY) })
 const unread = () => ({ fiveHour: null, weekly: null, error: 'Token expired', tokenExpiresAt: NOW - MIN })
-const SESSION = "You've hit your session limit · resets 3pm", OPUS = "You've hit your Opus limit · resets 7pm"
+const SESSION = "You've hit your session limit · resets 3pm", WEEKLY = "You've hit your weekly limit · resets Oct 28 at 7am", OPUS = "You've hit your Opus limit · resets 7pm"
 
 /** A job at work since long ago; `stop(reset, model)`: what the scan says once the account refused its request at NOW. */
 const job = (id, x = {}) => ({ id: `claude-code:${id}`, jobId: id, name: id, harness: 'claude-code', provider: 'claude', kind: 'job', role: 'lead', live: true, ended: false, bucket: 'building', liveSince: NOW - DAY, lastActivityAt: NOW, lifecycle: 'idle',
   limitStopAt: 0, limitText: '', authStopAt: 0, tempStop: null, poolDownAt: 0, netStopAt: 0, replyAt: NOW - MIN, replyModel: 'opus', refusals: [], refusedModel: '', refusedReset: null, ...x })
-const stop = (reset, model = '') => ({ bucket: 'stalled', limitStopAt: NOW, limitText: model ? OPUS : SESSION, refusals: [NOW], refusedModel: model, refusedReset: reset })
+const stop = (reset, model = '', at = NOW, text = SESSION) => ({ bucket: 'stalled', limitStopAt: at, limitText: model ? OPUS : text, refusals: [at], refusedModel: model, refusedReset: reset })
 
 /**
  * On account A since a day ago, no pool. `read`: account -> its reading at a time (A's own, while it is active: `active`, if that differs).
@@ -36,7 +36,7 @@ const stop = (reset, model = '') => ({ bucket: 'stalled', limitStopAt: NOW, limi
  * job, a notice on one ("j1: title").
  */
 function world(agents, { read, active = read.A }) {
-  const dataDir = fs.mkdtempSync(path.join(root, 'w-')), w = { t: NOW, on: 'A', since: NOW - DAY, agents, log: [] }
+  const dataDir = fs.mkdtempSync(path.join(root, 'w-')), w = { t: NOW, on: 'A', since: NOW - DAY, agents, log: [], notices: [] }
   const say = (what) => w.log.push([(w.t - NOW) / MIN, what]), now = () => w.t, scan = async () => w.agents.map((a) => ({ ...a })), shown = new Map()
   fs.writeFileSync(path.join(dataDir, 'account-log.jsonl'), JSON.stringify({ at: w.since, action: 'switch', auto: true, to: 'A', restored: false, restart: { jobs: [] } }) + '\n')
   const all = () => new Map(Object.entries(read).map(([id, f]) => [id, f(w.t)]))
@@ -48,7 +48,7 @@ function world(agents, { read, active = read.A }) {
       load: async () => Object.keys(read).map((id) => ({ id, label: id, orgKind: 'personal' })), list: async () => ({ active: w.on }), usage: async () => ({ accounts: [...all()].map(([id, x]) => ({ id, ...x })) }),
     },
   }
-  const raise = async (ids, input) => { for (const id of ids) { shown.set(id, w.t); say(`${id.slice(12)}: ${input.title}`) } return ids }
+  const raise = async (ids, input) => { w.notices.push({ at: w.t, ids, ...input }); for (const id of ids) { shown.set(id, w.t); say(`${id.slice(12)}: ${input.title}`) } return ids }
   const tellLeft = createLeftNotice({ agents: scan, shownAt: async (id) => shown.get(id) || 0, clear: async (id) => { shown.delete(id) }, raise })
   const tell = async (id, text, by = 'told to go on') => {
     const a = w.agents.find((x) => x.id === id)
@@ -160,4 +160,19 @@ test('usage may be back, but nobody can try it; then the account can be read aga
   const [tried, ...more] = said(LEFT_TITLE).filter((m) => m >= 60), again = said(STUCK_NOTICE.title).filter((m) => m >= 60)
   assert.ok(tried >= 240 && tried <= 246 && !more.length, JSON.stringify(w.log))
   assert.deepEqual([w.pause.holding(), again.length, again[0] - tried, again[1] - again[0]], [true, 2, STUCK_NOTICE_AGAIN_MS / MIN, STUCK_NOTICE_AGAIN_MS / MIN], JSON.stringify(w.log))
+})
+
+// ---- the week is used up ----
+const WEEK_A = NOW + 2 * DAY, WEEK_B = NOW + 4 * DAY
+const week = (used, resetsAt) => (at) => ({ fiveHour: win(10, at + 3 * H), weekly: win(used, resetsAt) })
+const shown = (at) => stuckNotice(at).message.match(/ on (.*?[AP]M)/)[1]
+
+test('"Agents stopped" names the reset that the refusals name also once their jobs have ended, not the later one of another account', async (t) => {
+  t.mock.method(console, 'warn', () => {})
+  const w = world(['j1', 'j2'].map((id) => job(id, stop(WEEK_A, '', NOW, WEEKLY))), { read: { A: week(97, WEEK_A), B: week(100, WEEK_B) } })
+  await w.until(H)
+  w.end('j1', 'j2')
+  await w.until(30 * H)
+  const said = w.notices.filter((n) => n.title === STUCK_NOTICE.title)
+  assert.deepEqual([said.length, said.map((n) => [shown(WEEK_A), shown(WEEK_B)].map((x) => n.message.includes(x)))], [3, Array(3).fill([true, false])], JSON.stringify(said))
 })

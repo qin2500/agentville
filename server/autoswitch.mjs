@@ -1070,7 +1070,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     const known = was && was.why === stuck?.why && !again && at - was.at < STUCK_NOTICE_AGAIN_MS && !(at - was.until > STUCK_JOIN_MS) && stops.every((a) => was.ids.includes(a.id) && !(state.halted && a.replyAt > was.to))
     if (stuck && !known && !(latest?.pool && state.poolDown) && !(at - state.nobody?.told < STUCK_NOTICE_AGAIN_MS) && at - (was?.at || 0) >= STUCK_NOTICE_EVERY_MS) {
       // With every account out also the resets that the refusals on this login name: no reading may say so yet.
-      const since = (await account.lastChangeAt()) || 0, named = state.stuck ? stops.filter((a) => a.limitStopAt > since && !a.refusedModel).map(stopReset) : []
+      const since = (await account.lastChangeAt()) || 0, named = state.stuck ? [...stops, ...lostOf(await scanned())].filter((a) => a.limitStopAt > since && !refusedFor(a)).map(stopReset) : []
       const until = Math.min(...[stuck.until, latest?.pool && state.poolOut?.until, ...named].filter((x) => x > at))
       const ids = await raiseNotice(stuckNotice(until, { live: live.length, dead: lostOf(await scanned()).length }), [], await scanned())
       if (ids.length) { // only one that reached somebody counts
