@@ -166,7 +166,7 @@
 import fsp from 'node:fs/promises'
 import path from 'node:path'
 import { writeAtomic } from './accounts.mjs'
-import { pickReset } from './free-reset.mjs'
+import { pickReset, refills } from './free-reset.mjs'
 import { CRED_CACHE_MS, lastAnswerOn, lastReplyOn, onLoginFrom, refusalsOf, refusedAt, stateOn } from './login-evidence.mjs'
 import { REST_MS, stopReset } from './classify.mjs'
 import { ANSWER_MS, isStopped, problem } from './usage-pause.mjs'
@@ -1070,7 +1070,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     const known = was && was.why === stuck?.why && !again && at - was.at < STUCK_NOTICE_AGAIN_MS && !(at - was.until > STUCK_JOIN_MS) && stops.every((a) => was.ids.includes(a.id) && !(state.halted && a.replyAt > was.to))
     if (stuck && !known && !(latest?.pool && state.poolDown) && !(at - state.nobody?.told < STUCK_NOTICE_AGAIN_MS) && at - (was?.at || 0) >= STUCK_NOTICE_EVERY_MS) {
       // With every account out also the resets that the refusals on this login name: no reading may say so yet.
-      const since = (await account.lastChangeAt()) || 0, named = state.stuck ? stops.filter((a) => a.limitStopAt > since && !a.refusedModel).map(stopReset) : []
+      const since = (await account.lastChangeAt()) || 0, named = state.stuck ? [...stops, ...lostOf(await scanned())].filter((a) => a.limitStopAt > since && !refusedFor(a)).map(stopReset) : []
       const until = Math.min(...[stuck.until, latest?.pool && state.poolOut?.until, ...named].filter((x) => x > at))
       const ids = await raiseNotice(stuckNotice(until, { live: live.length, dead: lostOf(await scanned()).length }), [], await scanned())
       if (ids.length) { // only one that reached somebody counts
@@ -1250,7 +1250,9 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
       if (!a.refusedReset && at - t >= REST_MS && !(u.weekly?.used >= T.SWITCH_AT)) return t + REST_MS
       if (a.refusedReset && refusedFor(a)) return seen.early >= t ? seen.early : 0
       if (good) return limitResetAt(a, good, seen, at)
-      const end = t + WINDOW_MS[limitWindow(a.limitText || '') || 'fiveHour'] // no reading and no word of a reset: its window at most
+      const named = limitWindow(a.limitText || ''), over = Math.min(...(named ? [named] : Object.keys(WINDOW_MS)).map((k) => seen[k] || 0))
+      if (over >= t) return over // the reset was seen, or used here: that needs no reading now
+      const end = t + WINDOW_MS[named || 'fiveHour'] // no reading and no word of a reset: its window at most
       return !a.refusedReset && end <= at ? end : 0
     }
     // Another agent got a reply since (from that model): the refusal came late, on a request from before the switch, or is over.
@@ -1576,6 +1578,10 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
         if (pick.id === from) state.resetSeen = { ...(state.resetSeen?.id === from && state.resetSeen), id: from, early: done }
       }
       if (pick.id === from) { // the active account itself was refilled: stay
+        // What was refused until now is over in the windows it clears. The readings may not show that: without one from before the reset none
+        // drops, and the week can keep its end.
+        const done = now(), cleared = Object.keys(WINDOW_MS).filter((k) => refills(pick.grant, [k]))
+        state.resetSeen = { ...(state.resetSeen?.id === from && state.resetSeen), id: from, ...Object.fromEntries(cleared.map((k) => [k, done])) }
         state.last = { at, from, to: from, fromLabel: label, toLabel: label, why: 'free_reset', note: `free reset used on ${label || 'this account'}` }
         await save()
         return { action: 'none', why: 'free reset used', result: state.last }
