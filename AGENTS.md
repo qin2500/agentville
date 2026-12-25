@@ -72,6 +72,8 @@ npm run icon                     # redraw the app icon
 
 ## Working rules
 
+Before you call a change done that a user could notice, use it yourself in a safe copy: [.claude/skills/try-agentville/SKILL.md](.claude/skills/try-agentville/SKILL.md) (tool, steps, list of every feature).
+
 ### Git
 
 - Every change goes through a branch and a pull request. Never push to `main`. Never force-push.
