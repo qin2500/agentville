@@ -117,7 +117,11 @@ test('keyboard only: find an agent, open it, rename and re-role it, save', async
   await expect(sh.locator('select[name="role"]')).toBeFocused()
   await page.keyboard.type('Lead') // type-ahead on a focused <select>
   await expect(sh.locator('select[name="role"]')).toHaveValue('lead')
-  await page.keyboard.press('Enter') // submits the form
+  // On to Save: Enter on the list itself saves in Chromium on macOS, but on Linux it opens the list.
+  const save = sh.getByRole('button', { name: 'Save' })
+  for (let i = 0; i < 5 && !(await save.evaluate((el) => el === document.activeElement)); i++) await page.keyboard.press('Tab')
+  await expect(save).toBeFocused()
+  await page.keyboard.press('Enter')
   await expect(sh).toBeHidden()
   await expect(row(page, id)).toContainText('Keyboard Hero')
   const { agents } = await (await request.get('/api/agents')).json()
