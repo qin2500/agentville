@@ -381,6 +381,20 @@ test('the same when a scan still saw the old process, which that restart ends 40
   }
 })
 
+test('a job that was started again after such a restart, and has ended since, is not started by the next switch or Undo', async (t) => {
+  for (const next of ['switch', 'undo']) {
+    const w = world(t)
+    w.respawnOf = (short) => (short === J1 ? 'lost' : 'ok')
+    await w.switchTo('personal')
+    w.respawnOf = () => 'ok'
+    assert.deepEqual(await w.minutes(60), [J1], 'the scene: it is started again')
+    Object.assign(w.jobs[J1], { live: false, liveSince: 0 })
+    if (next === 'undo') await w.account.undo()
+    else await w.switchTo('B')
+    assert.deepEqual(await w.minutes(60), [], next)
+  }
+})
+
 test('a job the user restarted by hand is not tried again', async (t) => {
   const w = world(t, { jobs: [J1] })
   w.respawnOf = () => 'fail'

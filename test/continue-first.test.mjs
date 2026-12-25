@@ -205,6 +205,22 @@ test('the next switch has a quarter of an hour of its own', async (t) => {
   assert.deepEqual(w.of('busy').map((m) => m.min), [3, 26], show(w))
 })
 
+test('a switch during which the message became needless does not count for the next one, which still holds the messages', async (t) => {
+  const w = await crew(t, { n: 0 }), helper = w.helper('busy')
+  w.switching = true
+  await w.play(3)
+  helper.limitStop = null // it goes on by itself
+  await w.play(1)
+  w.switching = false
+  await w.play(20)
+  helper.limitStop = { at: w.t - 5000, resetsAt: w.t - 1000, kind: 'limit' }
+  w.switching = true
+  await w.play(3)
+  w.switching = false
+  await w.play(5)
+  assert.deepEqual(w.of('busy').map((m) => m.min), [27], show(w))
+})
+
 test('a main agent that ends, is stopped or is put away while the message waits is not woken', async (t) => {
   const w = await crew(t, { n: 3, enabled: false })
   await w.play(2)
