@@ -108,6 +108,7 @@ test('Tree: right-click a node', async ({ page }) => {
 
 test('village: right-click a villager', async ({ page }, ti) => {
   test.skip(isMobile(ti), 'the docked panel covers the village on a phone')
+  await page.emulateMedia({ reducedMotion: 'reduce' }) // they stand still: else one with a crate may step in front before a click, and gets it
   await page.locator('#cv').focus()
   for (let i = 0; i < 3 && (await page.evaluate(() => window.villageDebug().zoom)) < 2; i++) await page.keyboard.press('+')
   await page.waitForTimeout(400)
