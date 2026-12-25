@@ -1612,16 +1612,17 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
    * only some of its accounts; and back on it after a while on an account, nobody has had an answer yet. But when the whole pool
    * is out (`state.poolOut`) nobody works, and no other notice is raised over this one (afterTick): the user must have heard of it
    * since the last reply there, and back on the pool within POOL_STOP_MS before (`state.poolDownNoticeAt`), or hears of it again.
-   * One of them that is between two turns has had no other answer either: it goes on to count, else its next refusal would be news.
+   * One of them that is between two turns or done is remembered, else its next refusal would be news. But it holds no notice back until it
+   * is at work again: nobody asks it, so it would hide the next outage from the user, who may hear of the same one twice instead.
    */
   async function poolDown(up, login, scan) {
     const at = now(), before = state.poolDownFor || {}, here = (a, t) => (t > onLoginFrom(a, login) ? t : 0), down = (a) => here(a, a.poolDownAt) > 0
     const answer = (a) => Math.max(lastReplyOn([a], login), down(a) ? 0 : here(a, refusedAt(a)))
     const stopped = up.some((a) => down(a) && a.poolDownAt > lastReplyOn(up, login))
-    const waits = (a) => at - before[a.id] < POOL_STOP_MS && answer(a) <= before[a.id], live = (scan || []).filter((a) => a?.live), same = live.some(waits)
+    const waits = (a) => at - before[a.id] < POOL_STOP_MS && answer(a) <= before[a.id], live = (scan || []).filter((a) => a?.live), same = up.some(waits)
     const told = lastReplyOn(up, login) > state.poolDownNoticeAt ? undefined : state.poolDownNoticeAt
     const news = stopped && (state.poolDown || same ? Boolean(state.poolOut) && !(login.since - told < POOL_STOP_MS) : true)
-    const next = stopped || same ? Object.fromEntries(live.filter((a) => down(a) || waits(a)).map((a) => [a.id, down(a) ? a.poolDownAt : before[a.id]])) : undefined
+    const next = stopped || live.some(waits) ? Object.fromEntries(live.filter((a) => down(a) || waits(a)).map((a) => [a.id, down(a) ? a.poolDownAt : before[a.id]])) : undefined
     if (!news && Boolean(state.poolDown) === stopped && state.poolDownNoticeAt === told && JSON.stringify(state.poolDownFor) === JSON.stringify(next)) return
     state.poolDown = stopped || undefined
     state.poolDownFor = next

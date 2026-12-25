@@ -197,23 +197,42 @@ scene('auto-switch off, one job is refused while the others get replies: it is t
 
 // ---- the notice about its administrator ----
 
-for (const pause of [0, 3]) scene(`one job is refused, the fleet leaves the pool and is back within the hour, that job ${pause ? 'between two turns' : 'at work'} just then: the user hears of the same outage once`, { accounts: { A: acct({ five: 100, fiveIn: 50 * MIN }) } }, async (w) => {
+const ONE = () => ({ accounts: { A: acct({ five: 100, fiveIn: 50 * MIN }) } })
+const notices = (w) => w.notices.filter((n) => n.title === POOL_DOWN_NOTICE.title).length
+/** The pool refuses `a` while the others are each in a long step, so nobody has had a reply there since. */
+const refuse = async (w, a) => {
+  w.poolAdmin = [a.name]
+  await until(w, 9 * MIN, () => a.poolDownAt, `${a.name} refused`)
+  for (const x of w.agents) if (x !== a) x.replyAt = Math.min(x.replyAt, a.poolDownAt - 1000)
+  w.burn = 0; await w.run(3 * MIN); w.burn = 0.1
+}
+/** From the pool to A once that has room, and 15 minutes of work there; then A is used up. */
+const visitA = async (w) => { await until(w, H, () => w.active === 'A', 'A has room again'); await w.run(15 * MIN); w.accounts.A.five = 100 }
+
+for (const pause of [0, 3]) scene(`one job is refused, the fleet leaves the pool and is back within the hour, that job ${pause ? 'between two turns' : 'at work'} just then: the user hears of the same outage once`, ONE(), async (w) => {
   const a = w.agents[2]
-  /** The pool refuses it while the others are each in a long step, so nobody has had a reply there since. */
-  const refuse = async () => {
-    await until(w, 9 * MIN, () => a.poolDownAt, 'j3 refused')
-    for (const x of w.agents) if (x !== a) x.replyAt = Math.min(x.replyAt, a.poolDownAt - 1000)
-    w.burn = 0; await w.run(3 * MIN); w.burn = 0.1
-  }
-  const notices = () => w.notices.filter((n) => n.title === POOL_DOWN_NOTICE.title).length
-  w.poolAdmin = ['j3']
-  await refuse()
-  assert.equal(notices(), 1)
-  await until(w, H, () => w.active === 'A', 'A has room again')
-  await w.run(15 * MIN)
-  w.accounts.A.five = 100
+  await refuse(w, a)
+  assert.equal(notices(w), 1)
+  await visitA(w)
   await until(w, 9 * MIN, () => { if (pause && w.active === 'A') w.finishTurn(a, pause * MIN); return w.active === 'pool' }, 'back on the pool')
-  await refuse()
+  await refuse(w, a)
   await w.run(5 * MIN)
-  assert.equal(notices(), 1, 'the same outage')
+  assert.equal(notices(w), 1, 'the same outage')
+})
+
+for (const [when, between] of [['', async () => {}], [', the server started again in between', async (w) => { w.start(); await w.run(5 * MIN) }], [' 3 hours later', (w) => w.run(3 * H)]]) scene(`the job that was refused is done with its work, the pool works again, and it refuses another one${when}: the user hears of the second outage too`, ONE(), async (w) => {
+  const [a, , done] = w.agents
+  await refuse(w, done)
+  assert.equal(notices(w), 1)
+  await until(w, H, () => w.active === 'A', 'A has room again')
+  await w.run(5 * MIN)
+  w.finishTurn(done, 12 * H)
+  w.poolAdmin = false
+  await visitA(w)
+  await until(w, 9 * MIN, () => w.active === 'pool', 'back on the pool')
+  await w.run(10 * MIN)
+  await between(w)
+  assert.deepEqual([w.active, notices(w), done.poolDownAt, w.agents.filter((x) => x !== done && x.env === 'pool' && x.replyAt > w.changedAt).length], ['pool', 1, 0, 3], 'the pool works for the others')
+  await refuse(w, a)
+  assert.equal(notices(w), 2, 'another outage')
 })
