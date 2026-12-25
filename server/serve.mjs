@@ -725,7 +725,7 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
       const done = loadActedStops({ dataDir, agents: lastAgents }).entries.filter((e) => e.action === 'respawn')
       return (a) => (a?.jobId ? done.filter((e) => e.jobId === a.jobId).map((e) => e.actedAt) : [])
     },
-    canRequest: subLimitRoom,
+    canRequest: async () => !sendingBlocked() && !dryRun() && await subLimitRoom(),
     deliverTo: async (id, text) => {
       if (usagePause.holding() || sendingBlocked() || dryRun()) return false
       const owned = await ownedDelivery(id, text, { source: 'sub-limit' })
@@ -2198,7 +2198,8 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
   if (sampleMs && !accountsBlocked()) {
     // tokens keep pace with readings, page open or not; stopped sub-agents are checked on the fresh reading
     // then the usage pause (enter, hold, or resume), then sub-limit (held while paused; after a resume it picks up the killed sub-agents)
-    // and limit-resume (any top-level agent still stopped on the limit once usage is back, paused or not)
+    // and limit-resume (any top-level agent still stopped on the limit once usage is back, paused or not). Neither waits for the other here:
+    // sub-limit leaves a main agent that was stopped itself until that one goes on
     const tick = () => {
       Promise.resolve(sampler.sample()).finally(() => Promise.resolve(usagePause.tick()).catch(() => {}).finally(() => {
         if (usagePause.holding()) return

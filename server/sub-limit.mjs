@@ -11,6 +11,10 @@
  * Requests work again when the account changed (any switch, manual or automatic) or the limit's reset time passed. A child that died
  * while a switch was under way died on the login before: `loginFrom(parent)` says from when the parent's own requests go out on the new one.
  *
+ * A main agent that was stopped itself hears of them only once it goes on: the message starts a turn, after which the agent no longer counts as stopped, and nobody would
+ * say "continue" to it any more (limit-resume.mjs, autoswitch.mjs). One that works, or waits for something else, hears of them right away. Maybe nobody says "continue"
+ * (switched off, told too often without an answer): after CONTINUE_FIRST_MS the message goes out all the same.
+ *
  * Rules: one message per child and stop (`told`: only those the message named count as told); re-checked at delivery (the children are
  * still dead, the active account has room); never a hidden parent, a sub-agent, Agentville's own session, Codex, or a parent that isn't
  * live. One log line per message, ids and counts only. State: `<dataDir>/sub-limit.json`.
@@ -25,6 +29,10 @@ export const MAX_AGE_MS = 12 * 3600e3
 export const RESTART_GRACE_MS = 2 * 60e3
 /** A run nobody works on, and that wrote nothing for this long, stands still (its script may start more agents). */
 export const STILL_MS = 3 * 60e3
+/** The message waits this long at most for the main agent's own "continue", counting only time in which requests work. */
+export const CONTINUE_FIRST_MS = 5 * 60e3
+/** Between two passes at most this much counts: in a longer gap the account was out, or Agentville wasn't running. */
+const PASS_MS = 60e3
 /** A restart cuts off what was at work: an "interrupted" is written as the process ends, a long command may be silent for a while before. */
 const INTERRUPT_MS = 90e3, SILENT_MS = 30 * 60e3, CLOCK_MS = 5e3
 const SUB_KINDS = new Set(['subagent', 'teammate', 'thread'])
@@ -115,6 +123,9 @@ export function pending(agents, { told = {}, covered = {}, changedAt = 0, loginF
 /** Whether anything at agent `a` broke off, so that the restarts matter. */
 const brokeOff = (a) => Boolean(a?.restartCut) || [...(a?.cutOff?.helpers || []), ...(a?.cutOff?.runs || [])].some((s) => s.kind === 'restart' || s.killedAt)
 
+/** When main agent `a` was stopped itself, by a limit, its login, the pool or the network, and hasn't gone on since; 0 if it wasn't. */
+export const ownStop = (a) => Math.max(0, ...[a?.limitStopAt, a?.authStopAt, a?.tempStop?.at, a?.poolDownAt, a?.netStopAt].map((at) => Number(at) || 0))
+
 /** Why `parent` must not get a message ('' = it may). */
 export function parentProblem(parent, selfId = null) {
   if (!parent) return 'gone'
@@ -128,7 +139,7 @@ export function parentProblem(parent, selfId = null) {
 
 /**
  * `agents({ fresh })`: the snapshot's agents (fresh: a new scan); `changedAt()`: when Claude's account
- * last changed (ms), or `loginFrom()`: resolves the function above (it decides then); `canRequest()`: true when the active account has room; `deliverTo(parentId, text)`:
+ * last changed (ms), or `loginFrom()`: resolves the function above (it decides then); `canRequest()`: true when the active account has room and messages may be sent; `deliverTo(parentId, text)`:
  * resolves true when delivered; `restarts()`: resolves a function (agent) => when Agentville restarted it (ms), asked only when something broke
  * off in mid-work; `selfId`: Agentville's own agent id (never messaged).
  */
@@ -141,12 +152,23 @@ export function createSubLimitNudger({ dataDir, agents, changedAt = () => 0, log
     if (state) return state
     try { state = JSON.parse(await fsp.readFile(file, 'utf8')) } catch { state = {} }
     if (typeof state.enabled !== 'boolean') state.enabled = true
-    for (const k of ['told', 'covered']) if (!state[k] || typeof state[k] !== 'object' || Array.isArray(state[k])) state[k] = {}
+    for (const k of ['told', 'covered', 'held']) if (!state[k] || typeof state[k] !== 'object' || Array.isArray(state[k])) state[k] = {}
     return state
   }
   async function save() {
     await fsp.mkdir(dataDir, { recursive: true })
     await writeAtomic(file, JSON.stringify(state) + '\n', 0o600)
+  }
+  /**
+   * Does the message to `parent` still wait for its own "continue"? `held`: parent -> its stop, how long it has waited for that one, and when it was last asked.
+   * Saved, so a restart doesn't start it anew.
+   */
+  function waits(parent) {
+    const stop = ownStop(parent), h = state.held[parent.id]
+    if (!stop) { delete state.held[parent.id]; return false }
+    const waited = h?.stop === stop ? (Number(h.waited) || 0) + Math.min(Math.max(now() - h.last, 0) || 0, PASS_MS) : 0
+    state.held[parent.id] = { stop, waited, last: now() }
+    return waited < CONTINUE_FIRST_MS
   }
   async function setEnabled(enabled) {
     if (typeof enabled !== 'boolean') throw Object.assign(new Error('enabled must be true or false'), { status: 400 })
@@ -171,18 +193,20 @@ export function createSubLimitNudger({ dataDir, agents, changedAt = () => 0, log
     const ready = pending(list, await opts(list))
     const sent = []
     for (const p of ready) {
-      if (parentProblem(byId.get(p.parentId), selfId)) continue
+      if (parentProblem(byId.get(p.parentId), selfId) || waits(byId.get(p.parentId))) continue
       let ok = false
       try { ok = Boolean(await deliverTo(p.parentId, nudgeText(p.stops))) } catch { ok = false }
       if (!ok) continue // not covered: the next tick tries again
       for (const s of p.stops) state.told[s.key] = s.at
+      delete state.held[p.parentId]
+      await save() // before the next one: a restart in between names nothing twice
       sent.push(p.parentId)
       const runs = p.stops.filter((s) => s.runId).length, subs = p.stops.length - runs
       const what = [subs && `${subs} stopped sub-agent${subs === 1 ? '' : 's'}`, runs && `${runs} workflow run${runs === 1 ? '' : 's'}`].filter(Boolean).join(' and ')
       log(`sub-limit nudge: ${p.parentId} told to resume ${what}`)
     }
     // Forget what is long past.
-    for (const m of [state.told, state.covered]) for (const [id, at] of Object.entries(m)) if (now() - at > 2 * MAX_AGE_MS) delete m[id]
+    for (const m of [state.told, state.covered, state.held]) for (const [id, x] of Object.entries(m)) if (now() - (m === state.held ? x?.last || 0 : x) > 2 * MAX_AGE_MS) delete m[id]
     if (sent.length || ready.length) await save()
     return sent
   }
