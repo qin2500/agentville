@@ -27,7 +27,7 @@ const never = () => new Promise(() => {})
  * `pool`: start on the pool; otherwise on account A. `flagged`: jobs with leftover pool settings (an account -> account
  * switch restarts only those). `respawnMs`: what one restart takes.
  * `w.jobs[short]`: `{ liveSince, live, busy }`. `w.respawnOf(short)`: what `claude respawn` answers: 'ok' (default),
- * 'fail', 'terminal', a promise of one of them, or it throws.
+ * 'fail', 'lost' (fails too, after it has ended the old process), 'terminal', a promise of one of them, or it throws.
  */
 function world(t, { pool = true, jobs = [J1, J2], flagged = [], respawnMs = 5000 } = {}) {
   t.mock.method(console, 'warn', () => {})
@@ -90,9 +90,11 @@ function world(t, { pool = true, jobs = [J1, J2], flagged = [], respawnMs = 5000
         w.respawns.push({ short, at: w.t, log: w.log() })
         const how = await w.respawnOf(short)
         w.t += respawnMs
+        if (how === 'lost') Object.assign(w.jobs[short], { live: false, liveSince: 0 })
+        if (how === 'lost') return { code: 1, timedOut: true, stdout: '', stderr: '' }
         if (how === 'fail') return { code: 3, stdout: '', stderr: 'Error: daemon not reachable' }
         if (how === 'terminal') return { code: 1, stdout: '', stderr: 'This session is running in another terminal' }
-        w.jobs[short].liveSince = w.t
+        Object.assign(w.jobs[short], { liveSince: w.t, live: true })
         return { code: 0, stdout: '', stderr: '' }
       },
       ...options,
@@ -313,6 +315,52 @@ test('a failed restart is tried again after about 2, 4, 8, then every 15 minutes
     assert.equal(w.respawns.length, tries.length + 2)
     await w.minutes(60)
     assert.equal(w.respawns.length, tries.length + 2, 'it started after the change: done')
+  }
+})
+
+test('a restart that is cut off after it ended the old process: the job is started again, once, although nothing of it runs', async (t) => {
+  for (const state of ['working', 'blocked', 'failed']) {
+    const w = world(t, { jobs: [J1, J2, J3] })
+    w.jobs[J3].live = false // it had no process before the switch either
+    w.respawnOf = (short) => (short === J1 ? 'lost' : 'ok')
+    const out = await w.switchTo('personal')
+    assert.deepEqual(out.results.map((r) => [r.id, r.status, r.detail]), [[J1, 'failed', 'Respawn timed out'], [J2, 'respawned', undefined]])
+    fs.writeFileSync(w.jobFile(J1), JSON.stringify({ ...w.job(J1), state }))
+    w.respawnOf = () => 'ok'
+    assert.deepEqual(await w.minutes(1), [], 'not at once: the restart that was cut off may still be about to end')
+    assert.deepEqual(await w.minutes(60), [J1], state)
+    assert.deepEqual(w.respawns.map((r) => r.short), [J1, J2, J1])
+    assert.deepEqual([w.jobs[J1].live, w.jobs[J3].live], [true, false])
+    w.jobs[J1].live = false // Claude Code ends it after an hour without work
+    assert.deepEqual(await w.minutes(60), [], 'from then on it is like any other')
+  }
+})
+
+test('a job left without a process is tried again until it starts, but not once it is done or was stopped', async (t) => {
+  const w = world(t, { jobs: [J1] })
+  w.respawnOf = () => 'lost'
+  await w.switchTo('personal')
+  await w.minutes(20)
+  assert.equal(w.respawns.length, 4, 'after about 2, 4 and 8 minutes')
+  for (const state of ['stopped', 'done']) {
+    fs.writeFileSync(w.jobFile(J1), JSON.stringify({ ...w.job(J1), state }))
+    await w.minutes(40)
+    assert.equal(w.respawns.length, 4, state)
+  }
+})
+
+test('another switch or an Undo in between: a job left without a process still starts again, not before two minutes are over', async (t) => {
+  for (const next of ['switch', 'undo']) {
+    const w = world(t)
+    w.respawnOf = (short) => (short === J1 ? 'lost' : 'ok')
+    await w.switchTo('personal')
+    w.respawnOf = () => 'ok'
+    if (next === 'undo') await w.account.undo()
+    else await w.switchTo('B')
+    const before = w.respawns.length
+    assert.deepEqual(await w.minutes(1), [], next)
+    assert.deepEqual(await w.minutes(30), [J1], next)
+    assert.deepEqual(w.respawns.slice(before).map((r) => r.short), [J1], next)
   }
 })
 

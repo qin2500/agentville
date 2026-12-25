@@ -48,6 +48,7 @@ import { serializeLike } from './account.mjs'
 import { problem } from './usage-pause.mjs'
 import { selfId as ownSessionId } from './broadcast.mjs'
 import { ownerOfAgent } from './owner-registry.mjs'
+import { untilEnd } from './run-limit.mjs'
 
 export const MIN_TOKENS = 150_000
 export const WARM_MS = 60 * 60e3
@@ -67,15 +68,12 @@ const SHORT = /^[0-9a-f]{8}$/
 const STOPPED_DETAIL = /^(?:You['’]ve hit your (?:[\w-]+ ){0,4}limit\b|API Error\b)/
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
-/** execFile that never rejects: `{ code, stdout, stderr, timedOut }`. */
-export function exec(bin, args, timeout) {
-  return new Promise((resolve) => {
-    try {
-      execFile(bin, args, { timeout, maxBuffer: 1024 * 1024, windowsHide: true }, (err, stdout, stderr) => {
-        resolve({ code: err ? (typeof err.code === 'number' ? err.code : 1) : 0, timedOut: Boolean(err?.killed), stdout: String(stdout || ''), stderr: String(stderr || '') })
-      })
-    } catch { resolve({ code: 1, timedOut: false, stdout: '', stderr: '' }) }
-  })
+/** execFile that never rejects and always ends (`limits`: run-limit.mjs): `{ code, stdout, stderr, timedOut }`. */
+export async function exec(bin, args, timeout, limits) {
+  try {
+    const { err, stdout, stderr } = await untilEnd((cb) => execFile(bin, args, { timeout, maxBuffer: 1024 * 1024, windowsHide: true }, cb), timeout, limits)
+    return { code: err ? (typeof err.code === 'number' ? err.code : 1) : 0, timedOut: Boolean(err?.killed), stdout: String(stdout || ''), stderr: String(stderr || '') }
+  } catch { return { code: 1, timedOut: false, stdout: '', stderr: '' } }
 }
 
 /** This machine's Rust target triple prefix, e.g. 'aarch64-apple-darwin'; null when recompact ships none for it. */

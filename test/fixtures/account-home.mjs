@@ -10,6 +10,7 @@
  *   FAKE_RESPAWN_FAIL N        the Nth `respawn` call exits 7
  *   FAKE_RESPAWN_MS   ms       each respawn takes this long
  *   FAKE_RESPAWN_HOLD path     the respawn of the job named in that file hangs until the file is gone
+ *   FAKE_RESPAWN_DEAF 1        such a one ignores SIGTERM, and ends without a restart
  *   FAKE_NO_LIVE      1        a respawned job never comes back (no registry entry)
  *   FAKE_RESPAWN_AT   ms       a respawned job started then, by the test's clock, and has its inbox again
  *   FAKE_CLOBBER      1        a respawned job's state.json gets `--model cc/…` written back
@@ -71,7 +72,10 @@ if (a[0] === 'respawn') {
   const n = fs.readFileSync(${JSON.stringify(log)}, 'utf8').split('\\n').filter((l) => l.includes('respawn')).length
   const wait = Number(process.env.FAKE_RESPAWN_MS || 0); const t = Date.now(); while (Date.now() - t < wait) {}
   const held = () => { try { return fs.readFileSync(process.env.FAKE_RESPAWN_HOLD, 'utf8') === a[1] } catch { return false } }
+  const deaf = process.env.FAKE_RESPAWN_DEAF === '1' && held()
+  if (deaf) process.on('SIGTERM', () => {})
   while (held()) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20)
+  if (deaf) process.exit(1)
   if (process.env.FAKE_RESPAWN_FAIL === String(n)) process.exit(7)
   // Like the real CLI for a job the user reopened with \`claude --resume\`.
   if (process.env.FAKE_RESPAWN_TERMINAL === a[1]) { process.stderr.write("Can't open — this session is running in another terminal\\n"); process.exit(1) }

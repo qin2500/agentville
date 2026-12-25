@@ -44,6 +44,7 @@ import * as autoswitchRules from './autoswitch.mjs'
 import { createSwitchCompact } from './switch-compact.mjs'
 import { holderLive, processStart } from './engine.mjs'
 import { MANAGED, ownerOfAgent, ownerOfTokens } from './owner-registry.mjs'
+import { untilEnd } from './run-limit.mjs'
 
 /**
  * Settings env keys that make up the pool profile. Use isPoolEnvKey(key, value) for a real env
@@ -73,7 +74,7 @@ const isPoolEnv = (env) => Boolean(env && Object.hasOwn(env, 'ANTHROPIC_BASE_URL
   !(env.ANTHROPIC_BASE_URL === PERSONAL_ROUTING_ENV.ANTHROPIC_BASE_URL &&
     !env.ANTHROPIC_AUTH_TOKEN && !env.ANTHROPIC_API_KEY))
 const TERMINAL = ['done', 'stopped', 'failed']
-const RESPAWN_MS = 120_000
+const respawnMs = () => Number(process.env.AGENTVILLE_ACCOUNT_RESPAWN_MS) || 120_000
 /** How long a busy job is waited for before it is left "restart pending", and how often it is polled. */
 const idleMaxMs = () => Number(process.env.AGENTVILLE_ACCOUNT_IDLE_MAX_MS) || 600_000
 const pollMs = () => Number(process.env.AGENTVILLE_ACCOUNT_POLL_MS) || 3_000
@@ -111,16 +112,14 @@ export const claudeBin = async () => process.env.AGENTVILLE_CLAUDE_BIN || findEx
 
 /**
  * Runs the CLI (through execTarget, hidden). Never rejects: a failed `claude respawn` on Windows,
- * a missing binary or an argv cmd.exe can't carry comes back as a non-zero `code`.
+ * a missing binary or an argv cmd.exe can't carry comes back as a non-zero `code`, and so does one that
+ * doesn't end when its time is up (`timedOut`; `limits`: run-limit.mjs).
  */
-export function run(bin, args, timeout, exec = execFile) {
-  return new Promise((resolve) => {
-    launch(bin, args, { timeout, maxBuffer: 256 * 1024, env: process.env }, (err, stdout, stderr) => {
-      // A session another app owns (owner-registry.mjs): nothing ran; `owned` and the reason say so.
-      if (err?.code === 'EOWNED') return resolve({ code: 1, timedOut: false, owned: true, stdout: '', stderr: String(err.message || MANAGED) })
-      resolve({ code: err ? (typeof err.code === 'number' ? err.code : 1) : 0, timedOut: Boolean(err?.killed), stdout: String(stdout || ''), stderr: String(stderr || '') })
-    }, exec)
-  })
+export async function run(bin, args, timeout, exec = execFile, limits) {
+  const { err, stdout, stderr } = await untilEnd((cb) => launch(bin, args, { timeout, maxBuffer: 256 * 1024, env: process.env }, cb, exec), timeout, limits)
+  // A session another app owns (owner-registry.mjs): nothing ran; `owned` and the reason say so.
+  if (err?.code === 'EOWNED') return { code: 1, timedOut: false, owned: true, stdout: '', stderr: String(err.message || MANAGED) }
+  return { code: err ? (typeof err.code === 'number' ? err.code : 1) : 0, timedOut: Boolean(err?.killed), stdout: String(stdout || ''), stderr: String(stderr || '') }
 }
 
 /** Rewrite JSON with the original's indentation and trailing newline, so an untouched round trip is byte-identical. */
@@ -880,6 +879,9 @@ export function createAccount({
   let respawning = 0
   // The job a pass is restarting right now: off the queue, and still on its old process in any scan.
   let restarting = null
+  // Jobs whose restart failed: it may have ended the old process and not started a new one. Such a job is started again although nothing of it runs,
+  // also after another switch or an Undo (resumeRestarts). Any other job without a process stays as it is. short -> not before then (clock ms).
+  const cutOff = new Map()
   // When a switch last restarted each job (short -> clock ms): the RESPAWN_GUARD_MS guard. Kept across switches.
   const lastRespawnAt = new Map()
   // When each restart in a background pass ran (result -> clock ms), for its audit entry.
@@ -890,6 +892,7 @@ export function createAccount({
     for (const [id, t] of lastRespawnAt) if (at - t >= RESPAWN_GUARD_MS) lastRespawnAt.delete(id)
     lastRespawnAt.set(short, at)
     change?.done.add(short)
+    cutOff.delete(short)
   }
 
   /** Job `short` left the queue without a restart: resumeRestarts waits longer after each such try. */
@@ -931,13 +934,14 @@ export function createAccount({
     if (await clearGatewayMark(short)) await audit({ action: 'gateway-mark-cleared', job: short }).catch(() => {})
     respawning++
     let r
-    try { r = await runCmd(bin, ['respawn', short], RESPAWN_MS) } finally { respawning-- }
+    try { r = await runCmd(bin, ['respawn', short], respawnMs()) } finally { respawning-- }
     if (r.code === 0) return { id: short, status: 'respawned' }
     if (r.owned) return { id: short, status: 'skipped', detail: r.stderr || MANAGED }
     if (/another terminal/i.test(`${r.stderr}\n${r.stdout}`)) return { id: short, status: 'skipped', detail: IN_TERMINAL }
     const line = stderrLine(r.stderr)
     const detail = r.timedOut ? 'Respawn timed out' : `Respawn failed (exit ${r.code})${line ? `: ${line}` : ''}`
     console.warn(`[account] respawn ${short} failed: ${detail}`)
+    cutOff.set(short, clock() + RETRY_MS[0])
     return { id: short, status: 'failed', detail }
   }
 
@@ -994,7 +998,7 @@ export function createAccount({
       }
       restartQueue.delete(q.short)
       if (q.reported) pendingRestarts = pendingRestarts.filter((p) => p.id !== q.short)
-      if (st === 'gone') { noteTry(q.short); out.push({ id: q.short, status: 'skipped', detail: 'No longer running: it picks the new settings up when it next starts' }); continue }
+      if (st === 'gone' && !cutOff.has(q.short)) { noteTry(q.short); out.push({ id: q.short, status: 'skipped', detail: 'No longer running: it picks the new settings up when it next starts' }); continue }
       restarting = q.short
       let r
       try { r = await respawn(bin, q.short) } finally {
@@ -1054,7 +1058,8 @@ export function createAccount({
 
   /**
    * Finish the last change's restarts: put back on the queue each job its switch line names that still runs on a process
-   * from before it. That is a restart cut short by a crash of Agentville, or one that failed (tried again after RETRY_MS).
+   * from before it. That is a restart cut short by a crash of Agentville, or one that failed (tried again after RETRY_MS). And start
+   * the jobs that a failed restart left without a process (`cutOff`), unless they are done or were stopped since.
    * `agents`: the current scan's agents; the sampler calls this on every tick. Never after an Undo, and never from a line
    * without `restart`: those were written after the restarts, so every job on them looks too old. -> `{ queued: [short] }`.
    */
@@ -1062,20 +1067,25 @@ export function createAccount({
     const off = () => busy || permBusy() || Boolean(isBlocked())
     if (off()) return { queued: [] }
     const c = await lastChange()
-    if (!c.restart) return { queued: [] }
+    if (!c.restart && !cutOff.size) return { queued: [] }
     // Queued counts only while the queue is worked on: a switch that threw leaves its entries behind.
     const due = (short) => short !== restarting && !c.done.has(short) && !(draining && restartQueue.has(short)) && !(c.tries.get(short)?.next > clock())
-    const old = new Set((agents || []).filter((a) => a?.live && c.restart.jobs.includes(a.jobId) && due(a.jobId) && !ownedAgentOf(a) && startedBefore(a, c.at)).map((a) => a.jobId))
+    const needs = (a) => {
+      if (!a.live) return clock() >= cutOff.get(a.jobId)
+      cutOff.delete(a.jobId)
+      return Boolean(c.restart?.jobs.includes(a.jobId)) && startedBefore(a, c.at)
+    }
+    const old = new Set((agents || []).filter((a) => a?.jobId && due(a.jobId) && !ownedAgentOf(a) && needs(a)).map((a) => a.jobId))
     if (!old.size) return { queued: [] }
     const bin = await findBin()
     if (!bin) return { queued: [] }
-    const jobs = await activeJobs(old)
+    const jobs = (await activeJobs(old)).filter((j) => !(cutOff.has(j.short) && ['done', 'stopped'].includes(j.state.state)))
     // A switch or Undo may have started, or the job been restarted, while the files were read.
     if (off() || change !== c) return { queued: [] }
     const queued = jobs.map((j) => j.short).filter((short) => old.has(short) && due(short))
     if (!queued.length) return { queued }
     pendingRestarts = pendingRestarts.filter((p) => !queued.includes(p.id))
-    const { profile, defer } = c.restart
+    const { profile, defer } = c.restart || {}
     for (const short of queued) restartQueue.set(short, { short, deadline: clock() + idleMs(), ...(profile && { profile: true }), ...(defer && { defer: true }) })
     const logged = audit({ action: 'resume-restarts', queued, switchAt: c.at }).catch(() => {})
     drain(bin)

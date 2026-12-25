@@ -222,7 +222,7 @@ async function realServer(t, { changedAgo = 400 * MIN, files = () => ({}), onPoo
   const LIMIT = "You've hit your 5-hour limit", refused = { isApiErrorMessage: true, error: 'rate_limit', timestamp: iso(now - 30 * MIN), quotaLimits: { status: 'rejected', rateLimitType: 'five_hour', resetsAt: Math.round((now + (onPool ? 180 * MIN : -MIN)) / 1000) }, message: { role: 'assistant', model: '<synthetic>', stop_reason: 'stop_sequence', content: [{ type: 'text', text: LIMIT }] } }
   for (const f of ['sessions', 'jobs', 'projects']) fs.rmSync(path.join(fake.home, f), { recursive: true }) // its own agents
   for (const d of [sockRoot, dataDir, path.join(fake.home, 'sessions'), project]) fs.mkdirSync(d, { recursive: true })
-  for (const k of ['FAKE_AUTH', 'FAKE_REPLY', 'FAKE_RESPAWN_FAIL', 'FAKE_RESPAWN_MS', 'FAKE_CLOBBER', 'FAKE_NO_LIVE', 'FAKE_RESPAWN_TERMINAL', 'AGENTVILLE_FLEET_DRY_RUN']) delete process.env[k]
+  for (const k of ['FAKE_AUTH', 'FAKE_REPLY', 'FAKE_RESPAWN_FAIL', 'FAKE_RESPAWN_MS', 'FAKE_CLOBBER', 'FAKE_NO_LIVE', 'FAKE_RESPAWN_TERMINAL', 'FAKE_RESPAWN_DEAF', 'AGENTVILLE_ACCOUNT_RESPAWN_MS', 'AGENTVILLE_FLEET_DRY_RUN']) delete process.env[k]
   Object.assign(process.env, fake.env, api.env, { AGENTVILLE_FLEET_SOCKET_ROOT: sockRoot, AGENTVILLE_SAMPLE_MS: '150', AGENTVILLE_ACCOUNT_POLL_MS: '30', FAKE_RESPAWN_HOLD: path.join(root, 'hold') })
   const hold = (short) => fs.writeFileSync(process.env.FAKE_RESPAWN_HOLD, short)
   let clock = now
@@ -325,4 +325,19 @@ posix('through the real server: a switch by hand takes ten minutes, as the last 
   for (let i = 0; i < 200 && JOBS.some((j) => got[j].length < 2); i++) { pass(5000); await moment(100) }
   await moment(1000) // several more ticks
   assert.deepEqual([meanwhile, kinds()], ['[[],[],[]]', JSON.stringify(JOBS.map(() => ['continue', 'helpers']))], `during the switch, and after it. ${sees()}`)
+})
+
+posix('through the real server: a restart that hangs and ignores SIGTERM. The switch ends without it, the others go on, and it is tried again', { timeout: 90_000 }, async (t) => {
+  const { got, kinds, sees, pass, hold, switchByHand, restarted } = await realServer(t, { onPool: true }), moment = (ms) => new Promise((r) => setTimeout(r, ms))
+  Object.assign(process.env, { FAKE_RESPAWN_DEAF: '1', AGENTVILLE_ACCOUNT_RESPAWN_MS: '4000' })
+  hold(JOBS[0])
+  const r = await Promise.race([switchByHand(), moment(40_000)])
+  assert.ok(r, 'the switch never ended')
+  assert.deepEqual(r.results.map((x) => [x.id, x.status, x.detail]), [[JOBS[0], 'failed', 'Respawn timed out'], [JOBS[1], 'respawned', undefined], [JOBS[2], 'respawned', undefined]])
+  const all = (n) => (j) => got[j].length >= n
+  for (let i = 0; i < 100 && !JOBS.slice(1).every(all(2)); i++) { pass(1000); await moment(100) }
+  assert.equal(kinds(), JSON.stringify([[], ['continue', 'helpers'], ['continue', 'helpers']]), sees())
+  hold('') // that process ends now, without a restart
+  for (let i = 0; i < 200 && !JOBS.every(all(2)); i++) { pass(5000); await moment(100) }
+  assert.deepEqual([restarted(), kinds()], [[...JOBS, JOBS[0]], JSON.stringify(JOBS.map(() => ['continue', 'helpers']))], sees())
 })
