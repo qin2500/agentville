@@ -8,12 +8,13 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import net from 'node:net'
 import path from 'node:path'
+import { PERSONAL_ROUTING_ENV } from '../server/account.mjs'
 import { createLimitResume } from '../server/limit-resume.mjs'
 import { createServer } from '../server/serve.mjs'
 import { CONTINUE_FIRST_MS, createSubLimitNudger, ownStop } from '../server/sub-limit.mjs'
 import { RESUME_TEXT } from '../server/usage-pause.mjs'
-import { makeAccountHome } from './fixtures/account-home.mjs'
-import { fakeAnthropic } from './fixtures/fake-anthropic.mjs'
+import { makeAccountHome, SETTINGS } from './fixtures/account-home.mjs'
+import { fakeAnthropic, UUID } from './fixtures/fake-anthropic.mjs'
 import { LIVE_PID, posixTest, shortTmp, sockPath } from './support/posix.mjs'
 
 const MIN = 60_000, T0 = 1_800_000_000_000
@@ -143,7 +144,11 @@ posixTest(test, 'unix-domain-socket inboxes have no Windows equivalent here')('t
   for (const d of [sockRoot, dataDir, path.join(fake.home, 'sessions'), project]) fs.mkdirSync(d, { recursive: true })
   for (const k of ['FAKE_AUTH', 'FAKE_REPLY', 'AGENTVILLE_FLEET_DRY_RUN']) delete process.env[k]
   Object.assign(process.env, fake.env, api.env, { AGENTVILLE_FLEET_SOCKET_ROOT: sockRoot, AGENTVILLE_SAMPLE_MS: '150' })
-  fs.writeFileSync(path.join(dataDir, 'autoswitch.json'), JSON.stringify({ enabled: false })) // else it asks one of them to go on first, and a usage pause may begin
+  // Signed in to an account with room, as its window has just been reset; auto-switch is off. On the pool all three refusals would mean that it is out, and nobody would say "continue".
+  fs.writeFileSync(path.join(dataDir, 'autoswitch.json'), JSON.stringify({ enabled: false }))
+  fs.writeFileSync(fake.files.settings, JSON.stringify({ ...SETTINGS, env: { KEEP_ME: 'yes', ...PERSONAL_ROUTING_ENV } }))
+  fs.writeFileSync(path.join(fake.home, '.credentials.json'), api.cred('A'))
+  fs.writeFileSync(path.join(dataDir, 'account-log.jsonl'), line({ at: now - 400 * MIN, action: 'switch', from: 'pool', to: 'personal', account: UUID.A, verified: true, restored: false, restart: { jobs: [], profile: true } }))
   const peers = []
   for (const short of JOBS) {
     const state = (st) => { fs.mkdirSync(path.join(fake.home, 'jobs', short), { recursive: true }); fs.writeFileSync(path.join(fake.home, 'jobs', short, 'state.json'), JSON.stringify({ sessionId: sid(short), name: short, cwd: root, respawnFlags: [], providerEnv: {}, ...st })) }
@@ -179,9 +184,12 @@ posixTest(test, 'unix-domain-socket inboxes have no Windows equivalent here')('t
     Object.assign(process.env, before)
     fs.rmSync(root, { recursive: true, force: true })
   })
+  const base = `http://127.0.0.1:${server.address().port}`
+  assert.equal((await fetch(`${base}/api/accounts/capture`, { method: 'POST', headers: { origin: base, 'content-type': 'application/json' }, body: '{}' })).status, 200)
   for (let i = 0; i < 200 && JOBS.some((j) => got[j].length < 2); i++) await new Promise((r) => setTimeout(r, 100))
   await new Promise((r) => setTimeout(r, 1500)) // several more ticks
   const kind = (m) => (m === RESUME_TEXT ? 'continue' : /^One of your sub-agents was stopped by the usage limit/.test(m) ? 'helpers' : m)
-  assert.deepEqual(Object.fromEntries(JOBS.map((j) => [j, got[j].map(kind)])), Object.fromEntries(JOBS.map((j) => [j, ['continue', 'helpers']])))
+  assert.deepEqual(Object.fromEntries(JOBS.map((j) => [j, got[j].map(kind)])), Object.fromEntries(JOBS.map((j) => [j, ['continue', 'helpers']])),
+    `what the server sees: ${JSON.stringify({ got: Object.fromEntries(JOBS.map((j) => [j, got[j].map(kind)])), reading: server.sampler.reading(), pause: server.usagePause.info().state, told: server.limitResume?.info().told })}`)
   for (const j of JOBS) assert.ok(got[j][1].includes(`h${j}`), got[j][1])
 })
