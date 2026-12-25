@@ -23,9 +23,9 @@ const iso = (at) => new Date(at).toISOString()
 /**
  * `n` main agents whose limit stopped them ten minutes ago with one helper each, and `busy`, which works while its helper was cut off. The limit was reset a minute ago.
  * `deliver(w)`: what each "continue" of limit-resume waits for. `changedAt`: when the account last changed. `enabled`: limit-resume is on. `restarts`: Agentville is started
- * again before each tick. `w.room`: requests work. `w.changed`: when the account last changed. `w.switching`: a switch runs.
+ * again before each tick. `heard(w, id)`: right after a message about helpers. `w.room`: requests work. `w.changed`: when the account last changed. `w.switching`: a switch runs.
  */
-async function crew(t, { n, deliver = () => {}, changedAt = 0, enabled = true, restarts = false }) {
+async function crew(t, { n, deliver = () => {}, heard = () => {}, changedAt = 0, enabled = true, restarts = false }) {
   const dir = shortTmp('cf-'), w = { t: T0, sent: [], room: true, changed: changedAt, switching: false }, sleepers = []
   t.after(() => { w.over = true; for (const s of sleepers.splice(0)) s.wake(); fs.rmSync(dir, { recursive: true, force: true }) })
   /** Takes `ms` on the fake clock. */
@@ -45,7 +45,7 @@ async function crew(t, { n, deliver = () => {}, changedAt = 0, enabled = true, r
     deliverTo: async (id, text) => { await deliver(w); return own(id).limitStopAt > 0 && go(id, text) } }) // serve.mjs asks again whether it is still stopped
   await resume.setEnabled(enabled)
   w.resume = resume
-  const start = () => createSubLimitNudger({ dataDir: dir, agents, changedAt: () => w.changed, switching: () => w.switching, canRequest: async () => w.room, now: () => w.t, log: () => {}, deliverTo: async (id, text) => got('helpers')(id, text) })
+  const start = () => createSubLimitNudger({ dataDir: dir, agents, changedAt: () => w.changed, switching: () => w.switching, canRequest: async () => w.room, now: () => w.t, log: () => {}, deliverTo: async (id, text) => { const ok = got('helpers')(id, text); heard(w, id); return ok } })
   let subs = start()
   let open = 0
   const track = (p) => { open++; p.finally(() => { open-- }) }
@@ -179,6 +179,16 @@ test('a switch that never ends holds the messages back for a quarter of an hour,
   const limit = CONTINUE_FIRST_MAX_MS / MIN
   assert.deepEqual(w.sent.map((m) => [m.id, m.by, m.min]), [['busy', 'helpers', limit], ['m1', 'helpers', limit + CONTINUE_FIRST_MS / MIN]], show(w))
 })
+
+for (const [what, ends, at] of [['ends three minutes later', 8, 8], ['never ends', 99, 20]]) {
+  test(`a switch that begins while the messages go out holds back the rest of them; it ${what}`, async (t) => {
+    const w = await crew(t, { n: 2, enabled: false, heard: (w, id) => { if (id === 'm1') w.switching = true } })
+    await w.play(ends > 60 ? 60 : ends)
+    w.switching = false
+    await w.play(5)
+    assert.deepEqual([...w.of('m1'), ...w.of('m2')].map((m) => [m.id, m.min]), [['m1', 5], ['m2', at]], show(w))
+  })
+}
 
 test('the next switch has a quarter of an hour of its own', async (t) => {
   const w = await crew(t, { n: 0 })

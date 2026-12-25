@@ -185,11 +185,14 @@ export function createSubLimitNudger({ dataDir, agents, changedAt = () => 0, log
     return { enabled }
   }
 
-  let switchFrom = 0 // since when a switch has been running, as far as the ticks saw
+  let switchFrom = 0 // since when a switch has been running, as far as anybody asked here
+  const switchRuns = () => {
+    switchFrom = switching() ? switchFrom || now() : 0
+    return switchFrom > 0 && now() - switchFrom < CONTINUE_FIRST_MAX_MS
+  }
   async function tickOnce() {
     await load()
-    switchFrom = switching() ? switchFrom || now() : 0
-    if (switchFrom && now() - switchFrom < CONTINUE_FIRST_MAX_MS) return []
+    if (switchRuns()) return []
     if (!state.enabled) return []
     const opts = async (list) => ({ told: state.told, covered: state.covered, changedAt: Number(await changedAt()) || 0, ...(loginFrom && { loginFrom: await loginFrom() }),
       ...(list.some(brokeOff) && { restarts: await restarts() }), now: now() })
@@ -203,6 +206,7 @@ export function createSubLimitNudger({ dataDir, agents, changedAt = () => 0, log
     const o = await opts(list), ready = pending(list, o)
     const sent = []
     for (const p of ready) {
+      if (switchRuns()) break // it began while the messages go out: the rest wait for a later pass
       if (parentProblem(byId.get(p.parentId), selfId) || waits(byId.get(p.parentId), o.changedAt)) continue
       let ok = false
       try { ok = Boolean(await deliverTo(p.parentId, nudgeText(p.stops))) } catch { ok = false }
