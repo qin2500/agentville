@@ -194,3 +194,26 @@ scene('auto-switch off, one job is refused while the others get replies: it is t
   await stays(w, 'running', H)
   assert.deepEqual([told(w), pauses(w), w.switches, working(w)], [[0, 1, 0, 0], [], [], 4])
 })
+
+// ---- the notice about its administrator ----
+
+for (const pause of [0, 3]) scene(`one job is refused, the fleet leaves the pool and is back within the hour, that job ${pause ? 'between two turns' : 'at work'} just then: the user hears of the same outage once`, { accounts: { A: acct({ five: 100, fiveIn: 50 * MIN }) } }, async (w) => {
+  const a = w.agents[2]
+  /** The pool refuses it while the others are each in a long step, so nobody has had a reply there since. */
+  const refuse = async () => {
+    await until(w, 9 * MIN, () => a.poolDownAt, 'j3 refused')
+    for (const x of w.agents) if (x !== a) x.replyAt = Math.min(x.replyAt, a.poolDownAt - 1000)
+    w.burn = 0; await w.run(3 * MIN); w.burn = 0.1
+  }
+  const notices = () => w.notices.filter((n) => n.title === POOL_DOWN_NOTICE.title).length
+  w.poolAdmin = ['j3']
+  await refuse()
+  assert.equal(notices(), 1)
+  await until(w, H, () => w.active === 'A', 'A has room again')
+  await w.run(15 * MIN)
+  w.accounts.A.five = 100
+  await until(w, 9 * MIN, () => { if (pause && w.active === 'A') w.finishTurn(a, pause * MIN); return w.active === 'pool' }, 'back on the pool')
+  await refuse()
+  await w.run(5 * MIN)
+  assert.equal(notices(), 1, 'the same outage')
+})
