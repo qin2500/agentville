@@ -305,7 +305,7 @@ function accountRig(t, { compact = true } = {}) {
   }
   fs.writeFileSync(path.join(t.h, 'settings.json'), JSON.stringify({ env: { ANTHROPIC_BASE_URL: 'https://api.anthropic.com', ANTHROPIC_AUTH_TOKEN: '', ANTHROPIC_API_KEY: '' } }) + '\n')
   const clock = { t: NOW }
-  const run = async (bin, args) => (args[0] === 'respawn' ? { timedOut: false, ...(await t.respawn(args[1])), code: 0, stdout: '', stderr: '' } : { code: 0, stdout: '', stderr: '' })
+  const run = async (bin, args) => (args[0] === 'respawn' ? { timedOut: false, code: 0, stdout: '', stderr: '', ...(await t.respawn(args[1])) } : { code: 0, stdout: '', stderr: '' })
   const c = compact ? createSwitchCompact({ dataDir: t.dataDir, claudeHome: () => t.h, now: () => clock.t, sleep: async (ms) => { clock.t += ms }, selfId: null }) : null
   const account = createAccount({ dataDir: t.dataDir, claudeHome: () => t.h, accounts, run, bin: async () => '/fake/claude', blocked: () => '',
     activity: async () => 'idle', now: () => clock.t, sleep: async (ms) => { clock.t += ms; await new Promise(setImmediate) }, compactor: c })
@@ -358,6 +358,20 @@ test('account switch: a compaction failure never fails the switch; no compactor,
       assert.deepEqual(out3.compaction, [])
     } finally { t3.done() }
   } finally { t2.done() }
+})
+
+test('account switch: a compaction whose restart may still go through leaves the compacted copy, as the job may start on it; one that failed does not', async () => {
+  for (const [answer, files] of [[{ code: 1, timedOut: true }, 2], [{ code: 1, running: true, stderr: 'The restart before it still runs' }, 2], [{ code: 3 }, 1]]) {
+    const t = home({ jobs: [{ short: 'aaaa0001' }] })
+    try {
+      t.respawn = async () => answer
+      const out = await accountRig(t).account.switchTo({ to: 'B' }, t.agents, { auto: true })
+      assert.deepEqual(out.compaction.map((x) => x.status), ['failed'])
+      assert.equal(t.stateOf('aaaa0001').resumeSessionId, t.sids.aaaa0001, 'its session is put back either way')
+      assert.equal(t.projFiles().length, files, JSON.stringify(answer))
+      assert.equal(Boolean(t.log().at(-1).results[0].twin), files === 2, 'the log names the copy that is left')
+    } finally { t.done() }
+  }
 })
 
 test('one compaction per agent per switch, even when the scan lists a job twice', async () => {

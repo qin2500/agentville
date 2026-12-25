@@ -27,7 +27,7 @@ const never = () => new Promise(() => {})
  * `pool`: start on the pool; otherwise on account A. `flagged`: jobs with leftover pool settings (an account -> account
  * switch restarts only those). `respawnMs`: what one restart takes.
  * `w.jobs[short]`: `{ liveSince, live, busy }`. `w.respawnOf(short)`: what `claude respawn` answers: 'ok' (default),
- * 'fail', 'lost' (fails too, after it has ended the old process), 'terminal', a promise of one of them, or it throws.
+ * 'fail', 'hung' (its time is up, and it still runs), 'lost' (the same, after it has ended the old process), 'terminal', a promise of one of them, or it throws.
  */
 function world(t, { pool = true, jobs = [J1, J2], flagged = [], respawnMs = 5000 } = {}) {
   t.mock.method(console, 'warn', () => {})
@@ -91,7 +91,7 @@ function world(t, { pool = true, jobs = [J1, J2], flagged = [], respawnMs = 5000
         const how = await w.respawnOf(short)
         w.t += respawnMs
         if (how === 'lost') Object.assign(w.jobs[short], { live: false, liveSince: 0 })
-        if (how === 'lost') return { code: 1, timedOut: true, stdout: '', stderr: '' }
+        if (how === 'lost' || how === 'hung') return { code: 1, timedOut: true, stdout: '', stderr: '' }
         if (how === 'fail') return { code: 3, stdout: '', stderr: 'Error: daemon not reachable' }
         if (how === 'terminal') return { code: 1, stdout: '', stderr: 'This session is running in another terminal' }
         Object.assign(w.jobs[short], { liveSince: w.t, live: true })
@@ -364,6 +364,23 @@ test('another switch or an Undo in between: a job left without a process still s
   }
 })
 
+test('the same when a scan still saw the old process, which that restart ends 40 seconds after the switch or the Undo', async (t) => {
+  for (const next of ['switch', 'undo']) {
+    const w = world(t)
+    w.respawnOf = (short) => (short === J1 ? 'hung' : 'ok')
+    await w.switchTo('personal')
+    if (next === 'undo') await w.account.undo()
+    else await w.switchTo('B')
+    await w.account.resumeRestarts(w.scan())
+    await w.pass(40_000)
+    Object.assign(w.jobs[J1], { live: false, liveSince: 0 })
+    w.respawnOf = () => 'ok'
+    w.respawns.length = 0
+    assert.deepEqual([await w.minutes(1), await w.minutes(60)], [[], [J1]], next)
+    assert.deepEqual([w.restarted(), w.jobs[J1].live], [[J1], true], next)
+  }
+})
+
 test('a job the user restarted by hand is not tried again', async (t) => {
   const w = world(t, { jobs: [J1] })
   w.respawnOf = () => 'fail'
@@ -379,6 +396,8 @@ test('an Undo ends the tries of the switch before', async (t) => {
   await w.switchTo('personal')
   await w.account.undo()
   assert.deepEqual(await w.minutes(60), [])
+  for (const j of Object.values(w.jobs)) j.live = false // Claude Code ends them after an hour without work
+  assert.deepEqual(await w.minutes(60), [], 'the restarts that failed are long over')
 })
 
 test('a job that missed its restart off the pool is taken over by the next account switch, also when the server restarts in between', async (t) => {

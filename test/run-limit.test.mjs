@@ -44,6 +44,31 @@ test('a restart that is saving a renewed login when its time is up gets to finis
   assert.ok(c.has('saved'))
 })
 
+test('a command that ends with 0 at the SIGTERM may not have done its work: its time was up too', { timeout: 20_000 }, async (t) => {
+  for (const start of [RUN, exec]) {
+    const r = await start('/bin/sh', command(t, 'trap "exit 0" TERM; while :; do sleep 0.1; done').args, 1000)
+    assert.deepEqual([r.timedOut, r.code], [true, 1])
+  }
+})
+
+for (const [end, killMs] of [['has ended', 60_000], ['was killed', 1500]]) {
+  test(`a job is not restarted again before the restart that nobody waits for any more ${end}; another job is`, { timeout: 20_000 }, async (t) => {
+    const dir = shortTmp('rl-'), bin = path.join(dir, 'claude'), hang = path.join(dir, 'hang-aaaa0001')
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true })) // one that still hangs ends with it
+    fs.writeFileSync(bin, `#!/bin/sh\necho "$2" >> "${dir}/starts"\ntrap "" TERM\nwhile [ -e "${dir}/hang-$2" ]; do sleep 0.1; done\n`, { mode: 0o755 })
+    fs.writeFileSync(hang, '')
+    const restart = (job) => RUN(bin, ['respawn', job], 1000, { termWaitMs: 200, killMs }), starts = () => fs.readFileSync(path.join(dir, 'starts'), 'utf8').trim().split('\n')
+    assert.equal((await restart('aaaa0001')).timedOut, true)
+    const again = await restart('aaaa0001')
+    assert.deepEqual([again.code, again.timedOut, again.stderr, starts()], [1, false, 'The restart before it still runs', ['aaaa0001']])
+    assert.deepEqual([(await restart('aaaa0002')).code, (await restart('aaaa0002')).code], [0, 0])
+    if (end === 'has ended') fs.rmSync(hang)
+    let r
+    for (let i = 0; i < 100 && (r = await restart('aaaa0001')).running; i++) await moment(100)
+    assert.deepEqual([r.timedOut, starts()], [end === 'was killed', ['aaaa0001', 'aaaa0002', 'aaaa0002', 'aaaa0001']], 'started, and after the kill it hangs again')
+  })
+}
+
 test('a command that ends in time, or at the SIGTERM, answers as ever', { timeout: 20_000 }, async (t) => {
   for (const start of [RUN, exec]) {
     const ok = command(t, 'echo out; echo err >&2; exit 0'), bad = command(t, 'echo no >&2; exit 3'), slow = command(t, 'while :; do sleep 0.1; done')

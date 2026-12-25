@@ -12,15 +12,17 @@ export const KILL_MS = 60_000
 
 /**
  * `start(cb)` calls execFile with that `timeout` and callback, and returns the process (null: there is none, and `cb` is called all the same).
- * -> `{ err, stdout, stderr }`, with `err.killed` when its time was up. Never rejects. Only that process is ended, by its own handle.
+ * -> `{ err, stdout, stderr }`, with `err.killed` when its time was up, also if it then ended with 0: it may not have done its work.
+ * Never rejects. Only that process is ended, by its own handle.
  */
 export function untilEnd(start, timeout, { termWaitMs = TERM_WAIT_MS, killMs = KILL_MS } = {}) {
   return new Promise((resolve) => {
-    let over = false, wait, kill
+    let over = false, child, wait, kill
+    const late = () => Object.assign(new Error('It did not end in time'), { killed: true })
     const end = (r) => { over = true; clearTimeout(wait); resolve(r) }
-    const child = start((err, stdout, stderr) => { clearTimeout(kill); end({ err, stdout, stderr }) })
+    child = start((err, stdout, stderr) => { clearTimeout(kill); end({ err: err || (child?.killed ? late() : null), stdout, stderr }) })
     if (over || !child || !timeout) return
-    wait = setTimeout(() => end({ err: Object.assign(new Error('It did not end in time'), { killed: true }), stdout: '', stderr: '' }), timeout + termWaitMs)
+    wait = setTimeout(() => end({ err: late(), stdout: '', stderr: '' }), timeout + termWaitMs)
     kill = setTimeout(() => child.kill('SIGKILL'), timeout + killMs)
     kill.unref()
   })

@@ -28,9 +28,10 @@
  * `warmMs` (an older cache is gone anyway).
  *
  * Safety: every check runs again just before the restart (still idle, same session, transcript not grown since the
- * twin was made). Anything that fails before the restart leaves the job exactly as it was (the twin is removed). A
- * failure never fails the switch. One pass per switch, one compaction per agent per pass, and no restart starts
- * after `budgetMs`. Logs hold ids, token estimates and statuses only, never transcript text.
+ * twin was made). Anything that fails before the restart leaves the job exactly as it was (the twin is removed). So does a
+ * restart that fails; but one whose time is up may still go through, on the twin: then the twin stays. A failure never
+ * fails the switch. One pass per switch, one compaction per agent per pass, and no restart starts after `budgetMs`. Logs
+ * hold ids, token estimates and statuses only, never transcript text.
  *
  * The recompact binary: AGENTVILLE_RECOMPACT_BIN, else the newest `<claude home>/recompact/bin/recompact-<ver>-<target>`
  * for this machine that answers `version`. None found: nothing is compacted. On Windows only the override is used.
@@ -267,7 +268,7 @@ export function createSwitchCompact({
 
   /**
    * One pass for one switch. `jobs`: the switch's live background jobs `[{ short, state }]`; `agents`: the scan's
-   * agents; `activity(short)`: 'idle' | 'busy' | 'gone'; `respawn(short)`: the switch's restart (`{ status }`);
+   * agents; `activity(short)`: 'idle' | 'busy' | 'gone'; `respawn(short)`: the switch's restart (`{ status, mayStart? }`);
    * `stop()`: true once the switch is superseded. `switchAt`: for the log. Never throws.
    * -> `[{ id: short, agentId, status, detail?, before?, after?, twin? }]` for the jobs it tried, status
    * 'compacted' (on the twin now), 'skipped' or 'failed' (left as it was), 'unconfirmed' (restarted, but whether
@@ -320,7 +321,12 @@ export function createSwitchCompact({
           if (now2?.json?.resumeSessionId === t.id) await writeAtomic(now2.file, serializeLike(now2.text, { ...now2.json, resumeSessionId: c.sid }))
         }
         const res = await respawn(c.short)
-        if (res?.status !== 'respawned') { await back(); await dropTwin(); done('failed', res?.detail || 'restart failed'); continue }
+        if (res?.status !== 'respawned') {
+          await back()
+          if (!res?.mayStart) await dropTwin() // else that restart may still start the job on it
+          done('failed', res?.detail || 'restart failed', res?.mayStart ? { twin: t.id } : {})
+          continue
+        }
         // Seen running on the twin, or on the original (its own write beat ours: nothing changed but a restart).
         let seen = null
         for (const until = now() + liveMs; !seen && now() < until;) {

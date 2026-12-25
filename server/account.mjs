@@ -110,13 +110,22 @@ export function switchingBlocked() {
 /** The real `claude` executable (never a shell function), or the test fake. */
 export const claudeBin = async () => process.env.AGENTVILLE_CLAUDE_BIN || findExecutable('claude', cliDirs('claude'))
 
+/** Jobs whose `claude respawn` nobody waits for any more, but which still runs. */
+const stillRestarting = new Set()
+
 /**
  * Runs the CLI (through execTarget, hidden). Never rejects: a failed `claude respawn` on Windows,
  * a missing binary or an argv cmd.exe can't carry comes back as a non-zero `code`, and so does one that
- * doesn't end when its time is up (`timedOut`; `limits`: run-limit.mjs).
+ * doesn't end when its time is up (`timedOut`; `limits`: run-limit.mjs). Never two `respawn` for one job: while the one before
+ * still runs, nothing is started (`running`).
  */
 export async function run(bin, args, timeout, exec = execFile, limits) {
-  const { err, stdout, stderr } = await untilEnd((cb) => launch(bin, args, { timeout, maxBuffer: 256 * 1024, env: process.env }, cb, exec), timeout, limits)
+  const job = args[0] === 'respawn' ? args[1] : ''
+  if (job && stillRestarting.has(job)) return { code: 1, timedOut: false, running: true, stdout: '', stderr: 'The restart before it still runs' }
+  let ended = false
+  const { err, stdout, stderr } = await untilEnd((cb) => launch(bin, args, { timeout, maxBuffer: 256 * 1024, env: process.env },
+    (...answer) => { ended = true; stillRestarting.delete(job); cb(...answer) }, exec), timeout, limits)
+  if (job && !ended) stillRestarting.add(job)
   // A session another app owns (owner-registry.mjs): nothing ran; `owned` and the reason say so.
   if (err?.code === 'EOWNED') return { code: 1, timedOut: false, owned: true, stdout: '', stderr: String(err.message || MANAGED) }
   return { code: err ? (typeof err.code === 'number' ? err.code : 1) : 0, timedOut: Boolean(err?.killed), stdout: String(stdout || ''), stderr: String(stderr || '') }
@@ -942,7 +951,7 @@ export function createAccount({
     const detail = r.timedOut ? 'Respawn timed out' : `Respawn failed (exit ${r.code})${line ? `: ${line}` : ''}`
     console.warn(`[account] respawn ${short} failed: ${detail}`)
     cutOff.set(short, clock() + RETRY_MS[0])
-    return { id: short, status: 'failed', detail }
+    return { id: short, status: 'failed', detail, ...((r.timedOut || r.running) && { mayStart: true }) } // that command may still start the job
   }
 
   /**
@@ -1072,7 +1081,7 @@ export function createAccount({
     const due = (short) => short !== restarting && !c.done.has(short) && !(draining && restartQueue.has(short)) && !(c.tries.get(short)?.next > clock())
     const needs = (a) => {
       if (!a.live) return clock() >= cutOff.get(a.jobId)
-      cutOff.delete(a.jobId)
+      if (clock() >= cutOff.get(a.jobId)) cutOff.delete(a.jobId) // not sooner: it may be the old process, which that restart still ends
       return Boolean(c.restart?.jobs.includes(a.jobId)) && startedBefore(a, c.at)
     }
     const old = new Set((agents || []).filter((a) => a?.jobId && due(a.jobId) && !ownedAgentOf(a) && needs(a)).map((a) => a.jobId))
