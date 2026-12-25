@@ -453,6 +453,29 @@ test('a job being restarted, or just restarted, is not queued again by a scan fr
   assert.equal(w.respawns.length, 2)
 })
 
+test('a switch that begins while the one before still waits for its report runs until it is over itself', { timeout: 20_000 }, async (t) => {
+  const w = world(t, { jobs: [J1] }), moment = () => new Promise(setImmediate)
+  const reports = []
+  w.start({ onSwitched: () => new Promise((r) => { reports.push(r) }) })
+  const first = w.switchTo('personal')
+  while (!reports.length) await moment()
+  assert.equal(w.account.isBusy(), false, 'the first one only waits for its report')
+  let checked
+  w.check = () => new Promise((r) => { checked = r })
+  const second = w.switchTo('B')
+  while (!checked) await moment()
+  reports[0]([])
+  await first
+  assert.equal(w.account.isBusy(), true)
+  await assert.rejects(w.switchTo('A'), /already running/)
+  checked({ ok: true })
+  while (reports.length < 2) await moment()
+  assert.equal(w.account.isBusy(), false)
+  reports[1]([])
+  await second
+  assert.deepEqual([w.account.isBusy(), w.live], [false, 'B'])
+})
+
 test('nothing is put back while switching is blocked or a switch or a permission-mode switch runs', async (t) => {
   const w = world(t)
   w.write(NEW)

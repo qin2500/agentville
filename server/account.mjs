@@ -1236,6 +1236,7 @@ export function createAccount({
     while (switches.length && now - switches[0] > 60_000) switches.shift()
     if (switches.length >= 3) throw fail(429, 'Too many switches; wait a minute')
     busy = true
+    let mine = true // until its report: another switch may begin then
     generation++
     const meta = { auto: auto === true, ...(plainWhy(why) && { why: plainWhy(why) }) }
     const defer = ['rebalance', 'off_pool'].includes(reason ?? (auto ? 'out' : 'manual'))
@@ -1382,12 +1383,12 @@ export function createAccount({
       lastAgents = agents
       // A job restarted on its compacted copy is a new process on the new login: never a stale-login restart.
       lastSwitch = { at: clock(), changedAt, kind: profileChange ? 'profile' : 'account', target: expected, respawned: new Set(restartedHere), drift: null }
-      busy = false
+      busy = mine = false
       drain(bin)
       // Agentville Code's threads next to the terminal sessions (F6): what the fork did with each.
       const t3 = await switched({ profile: toProfile, reason: 'switch', seq: note?.seq })
       return { to: body.to, restored: false, results, sessions, t3, ...verified, compaction, ...(vpn && { vpn }) }
-    } finally { busy = false; logged() }
+    } finally { if (mine) busy = false; logged() }
   }
 
   /** Resolves when no restart is waiting any more, with that background pass's results ([] if none). */
