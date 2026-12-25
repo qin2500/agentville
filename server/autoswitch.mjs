@@ -139,6 +139,8 @@
  *     through `withReserve`, which counts the reserve as already used, so every rule here (out, fallback, draining,
  *     parking, blocked) stops at LOW_PRIORITY_STOP_AT % really used. That holds for a hand-picked account too. With
  *     nowhere else to go the fleet is blocked, so it pauses instead of using the reserve. Not for company seats.
+ *     While the account can't be read, an estimate says when the reserve is reached: the fleet then moves to another
+ *     personal account, but with none it goes on and uses the reserve, as no estimate pauses it (held-reading.mjs).
  *   - Weekly reserve: a saved account may carry `weeklyReserve` R (1..90), the share of its weekly limit the user keeps
  *     for themselves. Automatic switching never uses it: the weekly window counts as out once the real weekly use
  *     reaches 100 - R - 3 %, the same 3-point margin. It goes through the same `withReserve` (the larger of the two
@@ -195,7 +197,7 @@ import { ANSWER_MS, isStopped, problem } from './usage-pause.mjs'
 import { burnGrant, burnNotice, burnOver, onWebsite, ordinary, outcomeOf, planBurn, spent, triedNow } from './reset-burn.mjs'
 import { project, projectWeekly, weeklyPerFive, binding, RATIO_PRIOR } from './projection.mjs'
 import { atLeast, namesReset, noteLevel, ownRefusal, readAt, sameLevel, sameReset } from './account-levels.mjs'
-import { fullIn, GOOD_SAVE_MS, heldOver, holdOn, paceNow } from './held-reading.mjs'
+import { cantRead, fullIn, GOOD_SAVE_MS, heldOver, holdOn, paceNow, YOUNG_MS } from './held-reading.mjs'
 
 export const OUT_AT = 99 // % used: the account is really out (the only thing that moves us off a manual pick)
 export const SWITCH_AT = 95 // % used, either window: switch before the wall
@@ -1091,7 +1093,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
   function goodNow(key, u, at, since) {
     const past = samples.get(key) || [], here = past.filter((x) => !(x.at <= since))
     const week = here.filter((x) => x.week).map((x) => ({ at: x.at, used: x.week.used, resetsAt: x.week.resetsAt }))
-    return { id: u.id, since, at: readAt(u) ?? at, fiveHour: u.fiveHour, weekly: u.weekly, ...paceNow({ five: u.fiveHour?.none ? null : fiveOf(here, u, at, since), week, ratio: weeklyPerFive(past).ratio, now: at }) }
+    return { id: u.id, since, at: readAt(u) ?? at, fiveHour: u.fiveHour, weekly: u.weekly, ...paceNow({ five: u.fiveHour?.none ? null : fiveOf(here, u, at, since), week, ratio: weeklyPerFive(past).ratio, now: at, since }) }
   }
   /** A free reset refilled account `id`: what was known of it is from before that. */
   function forget(id) {
@@ -1324,14 +1326,16 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     if ((await account.profile()) === 'pool') { latest = null; return poolTick() }
     const said = await account.accounts.activeUsage()
     if (!said) { latest = null; return { action: 'none', why: 'no login' } }
-    const u = said.rateLimited ? heldOver(said, state.good, { since: await account.lastChangeAt(), now: now() }) : said // the reader forgets its last good reading in a restart
+    // Its usage checks are refused: `note`, the reading held over, says how much is used; for all else the account can't be read (held-reading.mjs).
+    const note = said.stale || said.rateLimited ? heldOver(said, state.good, { since: await account.lastChangeAt(), now: now() }) : null
+    const u = note ? cantRead(note) : said, shown = note || said
     const key = u.id || 'personal'
     const at = now()
     const list = await account.accounts.load(), saved = list.map((a) => a.id)
     const company = companyOf(list, provider)
     // `held`: a low-priority account down to its reserve: no room for anything automated (serve.mjs subLimitRoom).
-    latest = { ...u, at, held: Boolean(hardOut(reserveFor(u, u.id, lowOf(list), company, reservesOf(list)), false, tuning)) && (lowOf(list).has(u.id) && !company.has(u.id) || reservesOf(list).has(u.id)),
-      ...(state.enabled && state.burn?.stays === u.id && !u.resets?.atLimit && { toLimit: true }) }
+    latest = { ...shown, at, held: Boolean(hardOut(reserveFor(shown, u.id, lowOf(list), company, reservesOf(list)), false, tuning)) && (lowOf(list).has(u.id) && !company.has(u.id) || reservesOf(list).has(u.id)),
+      ...(state.enabled && state.burn?.stays === u.id && !shown.resets?.atLimit && { toLimit: true }) }
     if (!u.error && !u.stale) { // a held-over reading (while rate-limited) is not a new sample
       const past = samples.get(key) || []
       past.push({ at, five: u.fiveHour, week: u.weekly })
@@ -1357,7 +1361,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     // of the whole account: one model's limit on such a job moves and pauses nobody, as nobody runs who needs that model. Nor what the pool refused.
     // A refusal that names this account's own reset is this one's, however soon after the change it came: else the fleet would stand on
     // a full account for STALE_LOGIN_MS.
-    const mine = u.error ? state.levels?.[u.id] : fresh(u, at), before = change && !change.viaPool ? accountsBefore(change) : []
+    const mine = shown.error ? state.levels?.[u.id] : fresh(shown, at), before = change && !change.viaPool ? accountsBefore(change) : []
     const own = (a) => !refusedFor(a) && refusedAt(a) > since && onLoginFrom(a, login) !== Infinity && ownRefusal(a.refusedReset, mine, before)
     const refused = [...up, ...lostOf(scan).filter((a) => !refusedFor(a) && !a.poolDownAt)].filter((a) => stateOn(a, login) === 'stopped' || own(a))
     // Jobs stopped because the login was refused ("Failed to authenticate: this login reached its time limit") since
@@ -1381,7 +1385,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     const kept = u.error && !seat.company && u.id && state.outRead?.id === u.id && state.outRead.since === since ? state.outRead : null
     const waiting = Boolean(state.stuck) || isHolding()
     const cutOff = up.some((a) => a.netStopAt > 0)
-    const checkNet = u.error && (worked || kept || waiting || cutOff || await poolOk(at)) && typeof account.accounts.reachable === 'function'
+    const checkNet = u.error && (worked || kept || waiting || cutOff || (!note && await poolOk(at))) && typeof account.accounts.reachable === 'function'
     const online = !u.unreachable && (!checkNet || await account.accounts.reachable().catch(() => false))
     away = !online
     if (away || (lastTickAt && at - lastTickAt > NET_SETTLE_MS)) { state.netFailAt = at; await save() }
@@ -1407,7 +1411,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
       state.good = seat.company ? undefined : goodNow(key, sinceReset(u), at, since)
     }
     // How long its last good reading has been held over, and the pace it was used at then. Written now and then, for a restart.
-    const known = u.stale && u.asOf && !seat.company && state.good?.id === u.id && state.good.since === since ? holdOn(state.good, sinceReset(u), at) : null
+    const known = note && !seat.company && state.good?.id === u.id && state.good.since === since ? holdOn(state.good, sinceReset(note), at) : null
     if (known) state.good = known
     if (state.good && at - goodSavedAt >= GOOD_SAVE_MS) { goodSavedAt = at; await save().catch(() => {}) } // only a note: the tick goes on
     // An active account that can't be read (see the top of this file). `held`: what its last good reading says now.
@@ -1423,7 +1427,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
       if (a.refusedReset && a.refusedReset <= at) return a.refusedReset
       const t = refusedAt(a)
       // No word of a reset, so nobody knows it: a day at most, as long as its agent used to count. A week that reads as nearly used up stands by itself.
-      if (!a.refusedReset && at - t >= REST_MS && !(u.weekly?.used >= T.SWITCH_AT)) return t + REST_MS
+      if (!a.refusedReset && at - t >= REST_MS && !(shown.weekly?.used >= T.SWITCH_AT)) return t + REST_MS
       if (a.refusedReset && refusedFor(a)) return seen.early >= t ? seen.early : 0
       if (good) return limitResetAt(a, good, seen, at)
       const named = limitWindow(a.limitText || ''), over = Math.min(...(named ? [named] : Object.keys(WINDOW_MS)).map((k) => seen[k] || 0))
@@ -1446,7 +1450,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     // For serve.mjs, which names ended jobs without a reading then: nothing known keeps it out, with auto-switch off neither (`kept` isn't there then).
     latest.unread = Boolean(u.error) && !stillOut && !(lastGood?.id === u.id && lastGood.since === since && outNow(fresh(lastGood, at))) && !limited.some((a) => !refusedFor(a))
     const replied = open && lastReplyOn(up, login) > mark
-    await noteModels(u.id, { limited, up, login, u, at })
+    await noteModels(u.id, { limited, up, login, u: shown, at })
     const idle = (cutOff || up.some((a) => a.limitStopAt > 0)) && !up.some((a) => a.bucket === 'building')
     if (replied) latest.replied = true
     // Not one that uses a model known to be out here: its answer would say nothing about the login. Nor, when only the network
@@ -1466,20 +1470,20 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     const net = network ? (await network.status()).current : { id: null, work: false }
     // A reading older than STALE_MS (a held-over one while rate-limited) is moved on to now at the local pace. A guess, so by itself it never
     // says "out" (`ceiling`): that would pause the fleet, send it to the pool or spend a free reset. Just below that it still leaves early.
-    const ageMs = u.stale && u.asOf ? Math.max(0, at - u.asOf) : 0
-    const pace = known ? { ...known, fiveEtaMs: null } : paceOf(key, u, at, since)
+    const ageMs = shown.stale && shown.asOf ? Math.max(0, at - shown.asOf) : 0
+    const pace = known ? { ...known, fiveEtaMs: null } : paceOf(key, shown, at, since)
     const lift = reserveFor({ fiveHour: { used: 0 }, weekly: { used: 0 } }, u.id, lowOf(list), company, reservesOf(list))
-    const ceiling = Object.fromEntries(Object.keys(WINDOW_MS).map((k) => [k, (tuning.OUT_AT ?? OUT_AT) - 1 - lift[k].used]))
+    const ceiling = Object.fromEntries(Object.keys(WINDOW_MS).map((k) => [k, lift[k].used ? 100 : (tuning.OUT_AT ?? OUT_AT) - 1])) // a reserve: see `guess`
     // A window whose reset has passed counts as unused (a held-over reading can predate it): otherwise a stale 100 %
     // keeps "waiting for the 5-hour reset" alive past the reset and the stopped jobs get "continue" every tick.
     // Never on a company seat: its reading is taken as it is (companyBlock judges its age), or as none when unread.
-    const read = held && (stillOut || (online && !blind)) ? held : seat.company ? (seat.unread ? null : u) : fresh(extrapolate(u, { ageMs: known?.held.ms ?? ageMs, perHour: pace.perHour, ratio: pace.ratio, weekPerHour: pace.weekPerHour, most: ceiling, now: at }), at)
+    const read = held && (stillOut || (online && !blind && !known)) ? held : seat.company ? (seat.unread ? null : u) : note && (blind || !online) ? u : fresh(extrapolate(shown, { ageMs: known?.held.ms ?? ageMs, perHour: pace.perHour, ratio: pace.ratio, weekPerHour: pace.weekPerHour, most: ceiling, now: at }), at)
     const eff = sinceReset(read)
     const projectedMs = eff !== read ? null : known ? fullIn(eff?.fiveHour, pace.perHour, at) : pace.fiveEtaMs
     if (u.id) { // for when the fleet has left it (usageMap)
       // Soon after a change a refusal may be the login before's, when both accounts reset then.
       const sure = limited.filter((a) => !refusedFor(a) && (own(a) || change?.viaPool || refusedAt(a) - since > STALE_LOGIN_MS))
-      const was = state.levels?.[u.id], level = noteLevel(was, { usage: u.error ? null : eff, read: readAt(u) ?? at, now: at, refusals: sure.map((a) => ({ at: refusedAt(a), resetsAt: a.refusedReset, window: before.some((x) => namesReset(x, a.refusedReset)) ? null : limitWindow(a.limitText || '') })) })
+      const was = state.levels?.[u.id], level = noteLevel(was, { usage: u.error && (!note || eff?.error) ? null : eff, read: readAt(shown) ?? at, now: at, refusals: sure.map((a) => ({ at: refusedAt(a), resetsAt: a.refusedReset, window: before.some((x) => namesReset(x, a.refusedReset)) ? null : limitWindow(a.limitText || '') })) })
       state.levels = { ...Object.fromEntries(Object.entries(state.levels || {}).filter(([, l]) => at - l.at < WINDOW_MS.weekly)), [u.id]: level }
       if (!sameLevel(was, level)) await save()
     }
@@ -1505,14 +1509,15 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
       const heard = (a) => state.stale?.for === since && Math.max(a.limitStopAt || 0, a.authStopAt || 0) <= state.stale.nudged[a.id]
       limitAgents = full ? [...new Set([...limitAgents, ...stale])].filter((a) => refusedFor(a) || own(a) || !heard(a)) : limitAgents.filter((a) => refusedFor(a) || own(a))
     }
-    const byReading = blind || loginExpired || Boolean(hardOut(reserveFor(eff, u.id, lowOf(list), company, reservesOf(list), seat.company), false, tuning))
+    const byGuess = Boolean(note) && !outNow(fresh(sinceReset(note), at)) // the reading itself doesn't say that it is out
+    const byReading = blind || loginExpired || Boolean(!byGuess && hardOut(reserveFor(eff, u.id, lowOf(list), company, reservesOf(list), seat.company), false, tuning))
     if (!limitAgents.length) limitAgents = ended
     // A model-specific limit ("hit your Opus limit") is not the account running out: hop at most once an hour for it, unless most agents need it.
     const models = [...new Set(limitAgents.map(refusedFor))].sort()
     const model = models.length && models.every(Boolean) ? models.join(', ') : ''
     // `most`: more than half of the agents can't go on here, so this account is out (not on refusals that may be the login before's).
     const unsure = (a) => at - since <= STALE_LOGIN_MS && maybeBefore(a, login) && !(state.stale?.for === since && a.id in state.stale.nudged)
-    const most = Boolean(model) && !byReading && mostOut(u.id, u, need, at, models.filter((m) => limitAgents.filter((a) => refusedFor(a) === m).every(unsure)))
+    const most = Boolean(model) && !byReading && mostOut(u.id, shown, need, at, models.filter((m) => limitAgents.filter((a) => refusedFor(a) === m).every(unsure)))
     const forModel = Boolean(model) && !byReading && !most && !seat.company // only a model's limit, and most agents can go on here
     const forEnded = Boolean(model) && need !== up // no company seat and no free reset for these
     if (model && !most && hopped(at)) limitAgents = []
@@ -1549,7 +1554,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     // A free reset that ends within a day is used up first (reset-burn.mjs): that comes before every rule that leaves an account early.
     if (!blind && !loginExpired && !account.isBusy()) {
       const whole = limited.filter((a) => !refusedFor(a))
-      const d = await burnTick({ at, reading: u, list, company, up, jobs: withProcess(scan), waits: whole.length > 0 || isHolding(), refusedFrom: whole.length ? Math.min(...whole.map(refusedAt)) : 0, byHand: manual && since > state.burn?.at, out: byReading, ended: ended.length > 0, info })
+      const d = await burnTick({ at, reading: shown, list, company, up, jobs: withProcess(scan), waits: whole.length > 0 || isHolding(), refusedFrom: whole.length ? Math.min(...whole.map(refusedAt)) : 0, byHand: manual && since > state.burn?.at, out: byReading, ended: ended.length > 0, info })
       if (d) return d
     }
     const pre = decideT({ ...base, usage: new Map() })
@@ -1587,7 +1592,11 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     // Stopped on a model's limit with nowhere to go: no pause, as the others go on, and each of these at its model's reset.
     const halted = (x) => ({ ...x, halted: { why: `out of ${model}`, until: Math.min(...limitAgents.map(stopReset).filter((t) => t > at)) } })
     if (forModel && d.action !== 'switch') return d.why === NO_TARGET_WHY ? halted(d) : d
-    const nowhere = d.why === NO_TARGET_WHY && (loginExpired || hardOut(reserveFor(eff, u.id, base.lowPriority, company, base.reserves, seat.company), base.limitHit, tuning))
+    // Only a guess says that the reserve kept on this account is reached: enough for another personal account, not for a company seat or a
+    // pause, and for the pool only while the reading is young (held-reading.mjs).
+    const guess = byGuess && !base.limitHit && !loginExpired
+    if (guess && d.action === 'switch' && d.why !== 'quarantine' && (company.has(d.to) || (d.to === 'pool' && ageMs > YOUNG_MS))) return { action: 'none', why: NO_TARGET_WHY }
+    const nowhere = !guess && d.why === NO_TARGET_WHY && (loginExpired || hardOut(reserveFor(eff, u.id, base.lowPriority, company, base.reserves, seat.company), base.limitHit, tuning))
     // Every account is out: spend a free reset (on this account or another) before the shared pool.
     // Not while one agent is asked whether this one works again (askOne): it most likely does.
     if ((nowhere || (d.action === 'switch' && d.to === 'pool')) && !account.isBusy() && !blind && !forEnded) {
@@ -1603,6 +1612,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     const r = await switchOrNext(d, again, u.id, at, info, all)
     if (r.cooling) return { ...r, why: 'cooldown' } // every target's login failed its check, but something is left here
     // The pool couldn't be reached, or every target's login failed its check: nowhere to go, so say so (the usage pause starts).
+    if (guess && !switched(r)) return { ...r, action: 'none' }
     if (((d.to === 'pool' || r.to === 'pool') && !switched(r)) || (r.action === 'none' && r.why === NO_TARGET_WHY)) return forModel || most ? halted(r) : { ...r, blocked: { why: 'all accounts low', until: blockedUntil({ ...base, activeUsage: eff, usage }), account: u.id, accounts: saved.length } }
     return r
   }

@@ -7,7 +7,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { createAccounts, NO_LIMIT } from '../server/accounts.mjs'
 import { createSampler, extrapolate, OUT_AT } from '../server/autoswitch.mjs'
-import { fullIn, heldOver, HELD_GAP_MS, holdOn, paceNow } from '../server/held-reading.mjs'
+import { cantRead, fullIn, heldOver, HELD_GAP_MS, holdOn, paceNow } from '../server/held-reading.mjs'
 import { at, fleet, moves, play, refusals, sane, say, where } from './right-fleet.mjs'
 import { DAY, H, MIN, NOW } from './pause-world.mjs'
 
@@ -102,11 +102,11 @@ test('it stays unreadable for many hours more: the fleet goes to another account
 })
 
 test('a guess alone never says that the account is out: with nowhere to go the fleet stays, and no pool or pause comes of it', async (t) => {
-  for (const o of [{}, { accounts: { A: { ...at(50, 10), lowPriority: true }, B: at(0, 100), C: at(0, 100) } }]) {
-    const w = world(t, { pool: 'up', accounts: { A: at(50, 10), B: at(0, 100), C: at(0, 100) }, pace: { A: 2, B: 1, C: 1 }, price: 0, ...o })
+  for (const lowPriority of [false, true]) {
+    const w = world(t, { pool: 'up', accounts: { A: { ...at(50, 10), lowPriority }, B: at(0, 100), C: at(0, 100) }, pace: { A: lowPriority ? 0.7 : 2, B: 1, C: 1 }, price: 0 })
     await refused(w, 12)
     w.accounts.A.five = 0 // much less was used than it seems
-    await w.go(25)
+    await w.go(lowPriority ? 60 : 25)
     assert.deepEqual([where(w), w.notices.length, refusals(w).length, w.pause.holding()], [[], 0, 0, false], say(w))
   }
 })
@@ -206,6 +206,119 @@ test('the note is written every few minutes, with the pace of this stay alone', 
   assert.ok(Math.abs(fresh('A').perHour - 120) < 10, String(w.note().perHour))
 })
 
+// ---- starting again: there it counts as unreadable, as nobody knows whether the reset has come ----
+const back = (w) => w.agents.filter((a) => w.t - a.replyAt <= 3 * MIN).length
+const FULL = { price: 0, accounts: { A: at(70, 30, { fiveIn: 60 * MIN }), B: at(0, 100), C: at(0, 100) }, pace: { A: 2, B: 1, C: 1 } }
+for (const restart of [0, 40, 80]) test(`every account is full, and the usage of this one can't be read: the fleet still starts again after its reset (${restart ? `restart after ${restart} minutes` : 'no restart'})`, async (t) => {
+  const w = world(t, FULL)
+  await w.go(30)
+  assert.ok(w.pause.holding(), say(w))
+  w.unread('A')
+  await w.go(restart || 40)
+  if (restart > 30) await w.restart()
+  await w.go(100 - 30 - (restart || 40))
+  await w.go(20, () => back(w) === 8)
+  assert.equal(back(w), 8, say(w))
+  assert.deepEqual(where(w), [], say(w))
+})
+
+test('after such a reset it is still left before it is full again', async (t) => {
+  const w = world(t, { ...FULL, accounts: { ...FULL.accounts, B: at(100, 45, { fiveIn: 95 * MIN }) } })
+  await refused(w, 10) // before it is full, so its pace is known
+  await w.go(20)
+  assert.ok(w.pause.holding(), say(w))
+  await w.go(40)
+  assert.equal(back(w), 8, say(w))
+  const before = refusals(w).length
+  await w.go(45)
+  assert.deepEqual([where(w), refusals(w).length - before], [['B'], 0], say(w))
+})
+
+for (const restart of [false, true]) test(`the network cut off every agent, and then the usage can't be read: they go on (${restart ? 'restart' : 'no restart'})`, async (t) => {
+  const w = slow(t)
+  await w.go(20)
+  w.offline = true
+  await w.go(12)
+  w.offline = false
+  w.unread('A')
+  if (restart) await w.restart()
+  await w.go(20, () => back(w) === 8)
+  assert.equal(back(w), 8, say(w))
+  assert.deepEqual(where(w), [], say(w))
+})
+
+for (const [name, reserve, o] of [
+  ['low priority', { lowPriority: true }, { A: at(20, 45), pace: { A: 0.5, B: 0.01 } }],
+  ['a weekly reserve', { weeklyReserve: 40 }, { A: at(0, 20), pace: { A: 4, B: 0.01 }, noFive: ['A', 'B'] }],
+]) test(`picked by hand, and by that guess its reserve is reached (${name}): the fleet moves to a regular account, but without one it stays`, async (t) => {
+  const hand = async (B, minutes, pool = 'up') => {
+    const w = world(t, { price: 0, pool, noFive: o.noFive, saved: { A: reserve }, accounts: { A: { ...o.A, ...reserve }, B: at(0, B) }, pace: o.pace })
+    await w.switchTo('B')
+    await w.switchTo('A')
+    await refused(w, 20)
+    await w.go(minutes)
+    return w
+  }
+  const w = await hand(15, 150)
+  assert.deepEqual([where(w), refusals(w).length], [['B', 'A', 'B'], 0], say(w))
+  assert.ok(moves(w)[2].min > 60, say(w))
+  for (const pool of ['up', 'none']) {
+    const x = await hand(98, 120, pool)
+    assert.deepEqual([where(x), x.pause.holding(), refusals(x).length], [['B', 'A'], false, 0], say(x))
+  }
+})
+
+test('its reserve was reached when it could still be read: that is no guess, and the pause stays', async (t) => {
+  const w = world(t, { price: 0, accounts: { A: { ...at(70, 30, { fiveIn: 100 * MIN }), lowPriority: true }, B: at(0, 100) }, pace: { A: 2, B: 1 } })
+  await w.go(15)
+  assert.ok(w.pause.holding(), say(w))
+  w.unread('A')
+  await w.go(60)
+  assert.deepEqual([w.pause.holding(), (await w.sampler.info()).blocked?.why], [true, 'all accounts low'], say(w))
+  assert.ok(w.accounts.A.five < 92, String(w.accounts.A.five))
+})
+
+test('the move off a reserve on a guess fails: no pause comes of that either', async (t) => {
+  const w = world(t, { price: 0, accounts: { A: { ...at(50, 30), lowPriority: true }, B: at(0, 15) }, pace: { A: 1, B: 0.01 } })
+  await w.switchTo('B')
+  await w.switchTo('A') // by hand, so that nothing but its reserve moves the fleet
+  const tried = []
+  w.account.switchTo = async (body) => { tried.push(Math.round(w.accounts.A.five)); throw Object.assign(new Error('The login of that account was refused'), { code: 'login_expired' }) }
+  await refused(w, 12)
+  const blocked = []
+  for (let i = 0; i < 34; i++) { await w.go(1); if (w.pause.holding() || (await w.sampler.info()).blocked) blocked.push(i) }
+  assert.ok(tried[0] > 80, String(tried))
+  assert.deepEqual([where(w), blocked, refusals(w).length], [['B', 'A'], [], 0], say(w))
+})
+
+test('the pool still spares a reserve while the reading is young', async (t) => {
+  const w = world(t, { price: 0, pool: 'up', accounts: { A: { ...at(50, 10), lowPriority: true }, B: at(0, 100) }, pace: { A: 1.5, B: 1 } })
+  await refused(w, 12)
+  await w.go(20)
+  assert.deepEqual([where(w), refusals(w).length], [['pool'], 0], say(w))
+})
+
+test('a company seat is not taken because of a guess', async (t) => {
+  const w = world(t, { price: 0, accounts: { A: { ...at(50, 10), lowPriority: true }, B: at(0, 100), K: { ...at(0, 5), orgKind: 'company' } }, pace: { A: 1, B: 1, K: 0.01 } })
+  await refused(w, 12)
+  await w.go(34)
+  assert.deepEqual([where(w), w.pause.holding()], [[], false], say(w))
+  await w.go(10) // refused
+  assert.deepEqual(where(w), ['K'], say(w))
+})
+
+test('the first jump on a new account doesn\'t count for the pace', async (t) => {
+  const w = world(t, { price: 14, accounts: { A: at(80, 10), B: at(0, 5), C: at(0, 30) }, pace: { A: 2, B: 0.8, C: 0.1 } })
+  await w.go(30, () => w.switches.length > 0)
+  await w.go(14)
+  assert.ok(w.accounts.B.five > 15, String(w.accounts.B.five))
+  assert.ok(Math.abs(w.note().perHour - 48) < 8, String(w.note().perHour))
+  w.unread('B')
+  await w.go(110)
+  assert.deepEqual(where(w), ['B', 'C'], say(w))
+  assert.ok(moves(w)[1].left > 80 && moves(w)[1].left < 97, say(w))
+})
+
 // ---- the parts ----
 const good = { id: 'A', since: 5, at: NOW, fiveHour: { used: 40, resetsAt: NOW + H }, weekly: { used: 20, resetsAt: NOW + DAY } }
 const unread = { id: 'A', saved: true, orgKind: 'personal', fiveHour: null, weekly: null, error: LIMITED, rateLimited: true }
@@ -213,12 +326,15 @@ const unread = { id: 'A', saved: true, orgKind: 'personal', fiveHour: null, week
 test('heldOver: only for that stay on that account, a personal one, whose usage checks are refused; not from the future', () => {
   const said = heldOver(unread, good, { since: 5, now: NOW + H })
   assert.deepEqual(said, { id: 'A', saved: true, orgKind: 'personal', fiveHour: good.fiveHour, weekly: good.weekly, stale: true, asOf: NOW, checkedAt: NOW, receivedAt: NOW, note: LIMITED })
-  const same = (u, g = good, o = {}) => assert.equal(heldOver(u, g, { since: 5, now: NOW + H, ...o }), u)
-  same(unread, null)
-  same(unread, { ...good, id: 'B' })
-  same(unread, good, { since: 6 })
-  same(unread, good, { now: NOW - MIN }) // the clock was set back
-  for (const u of [{ ...unread, rateLimited: false }, { ...unread, orgKind: 'company' }, { ...unread, orgKind: null }, { ...unread, saved: false }, { ...unread, id: null }]) same(u, { ...good, id: u.id })
+  assert.deepEqual(cantRead(said), unread)
+  assert.equal(heldOver(said, null, { since: 6, now: NOW }), said, 'the reader knows it itself')
+  const none = (u, g = good, o = {}) => assert.equal(heldOver(u, g, { since: 5, now: NOW + H, ...o }), null)
+  none(unread, null)
+  none(unread, { ...good, id: 'B' })
+  none(unread, good, { since: 6 })
+  none(unread, good, { now: NOW - MIN }) // the clock was set back
+  for (const u of [{ rateLimited: false }, { orgKind: 'company' }, { orgKind: null }, { saved: false }, { id: null }]) none({ ...unread, ...u }, { ...good, id: 'id' in u ? null : 'A' })
+  for (const u of [{ orgKind: 'company' }, { saved: false }]) none({ ...said, ...u })
 })
 
 test('holdOn: the time between the ticks; a sleep or a jump of the clock counts as half an hour at most', () => {
@@ -255,6 +371,20 @@ test('paceNow, fullIn: the week has a pace of its own only without a 5-hour wind
   for (const [w, pace] of [[{ used: 80, resetsAt: NOW + H }, 10], [{ used: 80, resetsAt: null }, 0], [NO_LIMIT, 10], [null, 10]]) assert.equal(fullIn(w, pace, NOW), null)
 })
 
+test('paceNow: without the jump on arriving, and the higher of the recent pace and the average of the stay', () => {
+  // `steps`: [minutes, % a minute] one after the other, from the moment the fleet came
+  const pace = (...steps) => {
+    const five = [{ at: NOW, used: 2, resetsAt: NOW + 5 * H }]
+    for (const [minutes, perMin] of steps) for (let i = 0; i < minutes; i++) five.push({ ...five.at(-1), at: five.at(-1).at + MIN, used: five.at(-1).used + perMin })
+    return paceNow({ five, week: [], ratio: 0.2, now: five.at(-1).at, since: NOW }).perHour
+  }
+  const near = (a, b) => assert.ok(Math.abs(a - b) < 1, `${a} instead of ${b}`)
+  near(pace([3, 9], [17, 0.2]), 12)
+  near(pace([3, 0.2], [10, 2], [10, 0]), 60) // idle just now, but busy in this stay
+  const faster = pace([3, 0.2], [10, 0.1], [10, 2])
+  assert.ok(faster > 63 + 5, String(faster)) // 63 on average
+})
+
 // ---- the real accounts.mjs under the real sampler, with made-up logins and a made-up Anthropic ----
 test('the real reader: refused for hours with a restart in between, and still one move in time', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: NOW })
@@ -271,6 +401,7 @@ test('the real reader: refused for hours with a restart in between, and still on
   const reply = (code, body) => ({ status: code, ok: code < 400, headers: { get: () => null }, json: async () => body })
   const week = () => 35 + (Date.now() - NOW) / (2.5 * MIN) // 24 % an hour
   const fetch = async (url, { headers }) => {
+    if (!headers.authorization) return reply(401, {}) // whether Anthropic can be reached at all
     const k = headers.authorization.at(-1)
     if (String(url).endsWith('/profile')) return reply(200, { account: { uuid: uuid(k), email: '' }, organization: org(k) })
     return k === 'a' && status !== 200 ? reply(status, {}) : reply(200, { seven_day: { utilization: k === 'a' ? week() : 15, resets_at: new Date(NOW + 5 * DAY).toISOString() } })
