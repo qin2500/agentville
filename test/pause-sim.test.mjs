@@ -137,6 +137,8 @@ async function simulate(seed, stats, counts) {
   // the next one starts. How often: see GAPS.
   const blinks = randomFrom(seed + 32452843)
   let gaps = 0
+  // By chance three runs in four have no such scan, so the two that always run get one for sure, halfway: a job is missing in seed 1, listed without a process in seed 2.
+  const gapDue = seed <= 2 ? NOW + DAYS * DAY / 2 : Infinity
   const w = createWorld({ accounts, ends, refusedIn, freeReset: refill && useReset, pool: random() < 0.6 ? 'up' : 'none', agents: names, models: Object.fromEntries(names.map((n, i) => [n, i < [1, 3, 2, 4][seed % 4] ? 'opus' : 'sonnet'])), stopped: [], burn: between(0.1, 0.5),
     turn: () => (random() < 0.3 ? 0 : between(0, 12) * MIN), jitter: () => between(1, 59) * 1000, answer: () => between(1, random() < 0.2 ? 150 : 20) * 1000, vpnMs: between(0, 40) * 1000 })
   const hasPool = w.pool !== 'none', models = [...new Set(w.agents.map((a) => a.model))]
@@ -276,6 +278,7 @@ async function simulate(seed, stats, counts) {
       }
       const up = w.agents.filter((a) => a.live), lone = up.length === 1 && w.agents.length > 1
       if (up.length && gaps < GAPS.most && blinks() < (lone ? GAPS.lone : GAPS.scan * up.length)) { w.unseen(up[Math.floor(blinks() * up.length)], blinks() < 0.5 ? 'missing' : 'ended'); gaps++; stats.gaps++ }
+      else if (up.length && !gaps && w.t >= gapDue) { w.unseen(up.find(atWork) || up[0], seed === 1 ? 'missing' : 'ended'); gaps++; stats.gaps++ }
       for (const a of up) if (atWork(a) && !a.answering && !(a.nextAt > w.t) && blinks() < (lone ? GAPS.loneTurn : GAPS.turn)) { w.finishTurn(a, (1 + 4 * blinks()) * MIN); pauseOf.set(a.id, { from: w.t, until: a.nextAt }); stats.turnGaps++ }
       // What the jobs on the pool got there: since their process started, a refusal stands until a reply.
       const onPool = w.agents.filter((a) => a.live && a.env === 'pool'), at = w.t, since = (a) => Math.max(a.liveSince, w.changedAt)
