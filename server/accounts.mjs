@@ -313,7 +313,7 @@ export function usageReader(onReading, { fetchImpl, now: clock = Date.now } = {}
   const b = backoff.get(key)
   const fallback = (error) => {
     const g = lastGood.get(key)
-    if (!g) throw fixed(error) // rate-limited, and nothing to hold over
+    if (!g) throw Object.assign(fixed(error), { rateLimited: true }) // nothing to hold over (the sampler may still know: held-reading.mjs)
     return { fiveHour: g.fiveHour, weekly: g.weekly, windows: g.windows, ...(g.extraUsage && { extraUsage: g.extraUsage }), ...(g.resets && { resets: g.resets }), stale: true, asOf: g.at, checkedAt: g.at, receivedAt: g.at, note: error }
   }
   // An account backed off while inactive may have just become the active one: the cap applies now.
@@ -871,7 +871,7 @@ export function createAccounts({ dataDir, claudeHome, exclusive, poolState, onRe
       // Past its expiry the token is no longer sent: a confirmed dead login keeps its flag, and `tokenExpiresAt` lets
       // the sampler see a refresh Claude Code never managed (autoswitch.mjs TOKEN_DEAD_AFTER_MS).
       const dead = e.tokenExpired ? { tokenExpiresAt: o.expiresAt, ...(strikes.dead(id || 'live') && { loginExpired: true }) } : strikes.mark(id || 'live', e)
-      value = { id, fiveHour: null, weekly: null, error: e.fixed || "Couldn't check usage", ...(e.unreachable && { unreachable: true }), ...dead }
+      value = { id, fiveHour: null, weekly: null, error: e.fixed || "Couldn't check usage", ...(e.unreachable && { unreachable: true }), ...(e.rateLimited && { rateLimited: true }), ...dead }
     }
     if (saved) usageCache.set(id, { at: Date.now(), value })
     return { ...value, saved, orgKind }

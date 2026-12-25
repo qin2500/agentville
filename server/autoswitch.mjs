@@ -37,13 +37,17 @@
  * names that account's own reset counts at once. For STALE_LOGIN_MS after a change any other refusal is taken for one on the login
  * before, also when the account before resets at the same time or isn't known.
  *
+ * A refused usage check (held-reading.mjs). Anthropic can refuse to say what the active account has used, for hours. Its last good
+ * reading is then moved on at the pace of that time, also after a restart, and the fleet leaves early as on any other. A guess alone
+ * never counts as really out.
+ *
  * A dead login (2026-12-23: a saved account's login "reached its time limit and cannot be renewed", and auto-switch sat
  * on it for 7 hours because an unreadable reading meant "no action") counts as really out: why 'login_expired'. The
  * evidence is the active reading's `loginExpired` flag (accounts.mjs: two 401s or refused refreshes a minute apart; a
  * 403 never counts), the live token TOKEN_DEAD_AFTER_MS past its expiry while agents worked after it (Claude Code
  * could not refresh it), or, while the active reading isn't a fresh good one, running jobs whose record says the login was refused
  * (`authStopAt`, claude-code.mjs AUTH_FAILURE) after the last change plus CRED_CACHE_MS. Any other unreadable reading
- * (rate limit, network, 5xx) still means no action. The toggle off, the company rule and the work Wi-Fi rule come
+ * (a rate limit with no earlier reading, network, 5xx) still means no action. The toggle off, the company rule and the work Wi-Fi rule come
  * first, as always. An account whose reading says `loginExpired` is never a target, not even a park or a quarantine
  * exit. After the switch each job stopped by the refusal gets the one "continue" limit stops get, and the agent notice
  * says "Login for <account> expired; switched to <other>. Sign in again to use it."
@@ -191,6 +195,7 @@ import { ANSWER_MS, isStopped, problem } from './usage-pause.mjs'
 import { burnGrant, burnNotice, burnOver, onWebsite, ordinary, outcomeOf, planBurn, spent, triedNow } from './reset-burn.mjs'
 import { project, projectWeekly, weeklyPerFive, binding, RATIO_PRIOR } from './projection.mjs'
 import { atLeast, namesReset, noteLevel, ownRefusal, readAt, sameLevel, sameReset } from './account-levels.mjs'
+import { fullIn, GOOD_SAVE_MS, heldOver, holdOn, paceNow } from './held-reading.mjs'
 
 export const OUT_AT = 99 // % used: the account is really out (the only thing that moves us off a manual pick)
 export const SWITCH_AT = 95 // % used, either window: switch before the wall
@@ -527,13 +532,18 @@ export function roomNow({ profile, reading: r, changedAt }) {
 
 /**
  * A reading older than STALE_MS moved on to now at the local pace: `perHour` is the 5-hour pace (% of the
- * 5-hour window per hour), `ratio` the weekly % one 5-hour % costs. Never lowers a reading; caps at 100.
+ * 5-hour window per hour), `ratio` the weekly % one 5-hour % costs (`weekPerHour`: the week's own pace, without a 5-hour window).
+ * A window that was reset before `now` starts from nothing at that reset. Never lowers a reading; caps at 100, or at `most[window]`.
  */
-export function extrapolate(u, { ageMs = 0, perHour = 0, ratio = 0 } = {}) {
-  if (!u || u.error || !(ageMs > STALE_MS) || !(perHour > 0)) return u
-  const h = ageMs / 3600e3
-  const up = (x, by) => (x && !x.none ? { ...x, used: Math.min(100, x.used + by) } : x)
-  return { ...u, fiveHour: up(u.fiveHour, perHour * h), weekly: up(u.weekly, perHour * ratio * h) }
+export function extrapolate(u, { ageMs = 0, perHour = 0, ratio = 0, weekPerHour = 0, most = {}, now = -Infinity } = {}) {
+  if (!u || u.error || !(ageMs > STALE_MS) || !(perHour > 0 || weekPerHour > 0)) return u
+  const up = (k, rate) => {
+    const x = u[k], over = x?.resetsAt != null && x.resetsAt <= now
+    if (!x || x.none) return x
+    const from = over ? { ...x, used: 0, resetsAt: null } : x, ms = over ? Math.min(ageMs, (now - x.resetsAt) % WINDOW_MS[k]) : ageMs
+    return { ...from, used: Math.max(from.used, Math.min(most[k] ?? 100, from.used + (rate * ms) / 3600e3)) }
+  }
+  return { ...u, fiveHour: up('fiveHour', perHour), weekly: up('weekly', weekPerHour || perHour * ratio) }
 }
 
 /**
@@ -810,6 +820,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
   let away = false // this tick couldn't reach Anthropic, so it knows nothing new of the usage
   let view = null // the login the last tick looked at, and when what refused an agent on it was reset (over)
   let lastGood = null // the last good reading of the active account, as state.outRead
+  let goodSavedAt = -Infinity // when `state.good` (held-reading.mjs) was last written
   const isHolding = () => { try { return Boolean(holding()) } catch { return false } }
   /** The agents of a scan that wait for the end of a pause and have no process any more. */
   const lostOf = (scan) => (scan || []).filter((a) => { try { return a && !a.live && lost(a) } catch { return false } })
@@ -1076,6 +1087,18 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     return { fiveEtaMs: p.state === 'runsOut' ? Math.max(0, p.at - at) : p.state === 'out' ? 0 : null, perHour: p.perHour ?? p.perHourAvg ?? 0, ratio: weeklyPerFive(list).ratio }
   }
 
+  /** The good reading `u` and the pace of this stay (since `since`), for when the usage of the active account can't be read any more (held-reading.mjs). */
+  function goodNow(key, u, at, since) {
+    const past = samples.get(key) || [], here = past.filter((x) => !(x.at <= since))
+    const week = here.filter((x) => x.week).map((x) => ({ at: x.at, used: x.week.used, resetsAt: x.week.resetsAt }))
+    return { id: u.id, since, at: readAt(u) ?? at, fiveHour: u.fiveHour, weekly: u.weekly, ...paceNow({ five: u.fiveHour?.none ? null : fiveOf(here, u, at, since), week, ratio: weeklyPerFive(past).ratio, now: at }) }
+  }
+  /** A free reset refilled account `id`: what was known of it is from before that. */
+  function forget(id) {
+    delete state.levels?.[id]
+    if (state.good?.id === id) delete state.good
+  }
+
   /** Weekly % one 5-hour % costs, as measured on account `key`, else on the one sampled last; 0: on none yet. */
   const costOf = (key) => [samples.get(key) || [], ...[...samples.values()].sort((a, b) => (b.at(-1)?.at || 0) - (a.at(-1)?.at || 0))]
     .map(weeklyPerFive).find((r) => r.from === 'samples')?.ratio || 0
@@ -1299,8 +1322,9 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
   async function decideTick() {
     await load()
     if ((await account.profile()) === 'pool') { latest = null; return poolTick() }
-    const u = await account.accounts.activeUsage()
-    if (!u) { latest = null; return { action: 'none', why: 'no login' } }
+    const said = await account.accounts.activeUsage()
+    if (!said) { latest = null; return { action: 'none', why: 'no login' } }
+    const u = said.rateLimited ? heldOver(said, state.good, { since: await account.lastChangeAt(), now: now() }) : said // the reader forgets its last good reading in a restart
     const key = u.id || 'personal'
     const at = now()
     const list = await account.accounts.load(), saved = list.map((a) => a.id)
@@ -1380,7 +1404,12 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
       lastGood = sinceReset({ id: u.id, since, fiveHour: u.fiveHour, weekly: u.weekly })
       const next = state.stuck || stops.length || refused.length ? lastGood : undefined
       if (JSON.stringify(next) !== JSON.stringify(state.outRead)) { state.outRead = next; await save() }
+      state.good = seat.company ? undefined : goodNow(key, sinceReset(u), at, since)
     }
+    // How long its last good reading has been held over, and the pace it was used at then. Written now and then, for a restart.
+    const known = u.stale && u.asOf && !seat.company && state.good?.id === u.id && state.good.since === since ? holdOn(state.good, sinceReset(u), at) : null
+    if (known) state.good = known
+    if (state.good && at - goodSavedAt >= GOOD_SAVE_MS) { goodSavedAt = at; await save().catch(() => {}) } // only a note: the tick goes on
     // An active account that can't be read (see the top of this file). `held`: what its last good reading says now.
     const outNow = (x) => Boolean(hardOut(reserveFor(x, u.id, lowOf(list), company, reservesOf(list)), false, tuning))
     const held = kept && !loginExpired ? fresh(kept, at) : null
@@ -1435,15 +1464,18 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     await refreshHeadroom(at)
     if (state.tooBig && !seat.company) return { action: 'none', why: 'login entry too big' } // as before seats: ahead of the stale-login nudge
     const net = network ? (await network.status()).current : { id: null, work: false }
-    // A reading older than STALE_MS (a held-over one while rate-limited) is moved on to now at the local pace.
+    // A reading older than STALE_MS (a held-over one while rate-limited) is moved on to now at the local pace. A guess, so by itself it never
+    // says "out" (`ceiling`): that would pause the fleet, send it to the pool or spend a free reset. Just below that it still leaves early.
     const ageMs = u.stale && u.asOf ? Math.max(0, at - u.asOf) : 0
-    const pace = paceOf(key, u, at, since)
+    const pace = known ? { ...known, fiveEtaMs: null } : paceOf(key, u, at, since)
+    const lift = reserveFor({ fiveHour: { used: 0 }, weekly: { used: 0 } }, u.id, lowOf(list), company, reservesOf(list))
+    const ceiling = Object.fromEntries(Object.keys(WINDOW_MS).map((k) => [k, (tuning.OUT_AT ?? OUT_AT) - 1 - lift[k].used]))
     // A window whose reset has passed counts as unused (a held-over reading can predate it): otherwise a stale 100 %
     // keeps "waiting for the 5-hour reset" alive past the reset and the stopped jobs get "continue" every tick.
     // Never on a company seat: its reading is taken as it is (companyBlock judges its age), or as none when unread.
-    const read = held && (stillOut || (online && !blind)) ? held : seat.company ? (seat.unread ? null : u) : extrapolate(fresh(u, at), { ageMs, perHour: pace.perHour, ratio: pace.ratio })
+    const read = held && (stillOut || (online && !blind)) ? held : seat.company ? (seat.unread ? null : u) : fresh(extrapolate(u, { ageMs: known?.held.ms ?? ageMs, perHour: pace.perHour, ratio: pace.ratio, weekPerHour: pace.weekPerHour, most: ceiling, now: at }), at)
     const eff = sinceReset(read)
-    const projectedMs = eff === read ? pace.fiveEtaMs : null
+    const projectedMs = eff !== read ? null : known ? fullIn(eff?.fiveHour, pace.perHour, at) : pace.fiveEtaMs
     if (u.id) { // for when the fleet has left it (usageMap)
       // Soon after a change a refusal may be the login before's, when both accounts reset then.
       const sure = limited.filter((a) => !refusedFor(a) && (own(a) || change?.viaPool || refusedAt(a) - since > STALE_LOGIN_MS))
@@ -1799,7 +1831,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
       if (state.burn?.seen?.[pick.id] && (['used', 'unconfirmed'].includes(r.outcome) || all.accounts.find((x) => x.id === pick.id)?.resets?.atLimit)) state.burn.tried = { ...state.burn.tried, [pick.id]: triedNow(all.accounts.find((x) => x.id === pick.id), pick.grant, at, outcomeOf(r, all.accounts.find((x) => x.id === pick.id), pick.grant, at), (state.burn.tried?.[pick.id]?.tries || 0) + 1) }
       state.lastReset = { at, id: pick.id, label, grant: pick.grant.label, outcome: r.outcome, message: r.message, auto: true, ...(r.outcome === 'used' && { cleared }) }
       if (outcomeOf(r, all?.accounts?.find((x) => x.id === pick.id), pick.grant, at) === 'used') state.resetProven = true
-      if (r.outcome === 'used') delete state.levels?.[pick.id] // from before it was refilled
+      if (r.outcome === 'used') forget(pick.id)
       if (r.outcome !== 'used') {
         resetTried.set(pick.id, at)
         if (r.outcome === 'website') sayWebsite(at)
@@ -1898,7 +1930,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     if (outcome === 'website') sayWebsite(at)
     await note(outcome)
     if (outcome !== 'used') resetTried.set(id, at)
-    else { state.resetProven = true; delete state.levels?.[id] } // from before it was refilled
+    else { state.resetProven = true; forget(id) }
     state.lastReset = { at, id, label: u.label || '', grant: grant.label, outcome: { gone: 'unavailable', wrong: 'unconfirmed' }[outcome] || outcome, message: r.outcome === 'used' && outcome !== 'used' ? 'The usage does not show this reset as used yet' : r.message, auto: true, ...(outcome === 'used' && { cleared: Object.keys(WINDOW_MS).filter((k) => refills(grant, [k])) }) }
     await save()
     await fsp.appendFile(path.join(dataDir, 'account-log.jsonl'), JSON.stringify({ at: now(), action: 'free_reset', account: id, auto: true, outcome }) + '\n', { mode: 0o600 }).catch(() => {})

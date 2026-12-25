@@ -57,9 +57,9 @@ test('1: the server is started again in between: it still knows', async (t) => {
 })
 
 test('1: left by hand: it counts as what it had used then', async (t) => {
-  const w = await play(night(t), 7)
+  const w = await play(night(t, { pace: { A: 3, B: 4, C: 4, D: 4 } }), 7)
   w.unread('A')
-  await play(w, 6)
+  await play(w, 8) // the server itself would leave it soon after
   await w.switchTo('B')
   await play(w, 40)
   assert.deepEqual(where(w).slice(0, 2), ['B', 'C'], say(w))
