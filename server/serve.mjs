@@ -720,7 +720,7 @@ export function createServer({ dataDir = defaultDataDir(), termIdleMs, termEndWa
   // Sub-agents the API terminated: once requests work again, tell each parent (once) to resume them (sub-limit.mjs).
   const subLimit = createSubLimitNudger({ dataDir, selfId: selfId(),
     agents: async ({ fresh } = {}) => { if (fresh) cached = null; return (await snapshot()).agents.filter((a) => !handoffs?.inFlight(a.id)).map(withPrivate) },
-    changedAt: () => account.lastChangeAt(),
+    changedAt: () => account.lastChangeAt(), switching: () => account.isBusy(),
     loginFrom: async () => { const login = await sampler.login(); return (parent) => onLoginFrom(parent, login) },
     restarts: async () => {
       const done = loadActedStops({ dataDir, agents: lastAgents }).entries.filter((e) => e.action === 'respawn')

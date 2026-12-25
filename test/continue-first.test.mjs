@@ -23,10 +23,10 @@ const iso = (at) => new Date(at).toISOString()
 /**
  * `n` main agents whose limit stopped them ten minutes ago with one helper each, and `busy`, which works while its helper was cut off. The limit was reset a minute ago.
  * `deliver(w)`: what each "continue" of limit-resume waits for. `changedAt`: when the account last changed. `enabled`: limit-resume is on. `restarts`: Agentville is started
- * again before each tick. `w.room`: requests work. `w.changed`: when the account last changed.
+ * again before each tick. `w.room`: requests work. `w.changed`: when the account last changed. `w.switching`: a switch runs.
  */
 async function crew(t, { n, deliver = () => {}, changedAt = 0, enabled = true, restarts = false }) {
-  const dir = shortTmp('cf-'), w = { t: T0, sent: [], room: true, changed: changedAt }, sleepers = []
+  const dir = shortTmp('cf-'), w = { t: T0, sent: [], room: true, changed: changedAt, switching: false }, sleepers = []
   t.after(() => { w.over = true; for (const s of sleepers.splice(0)) s.wake(); fs.rmSync(dir, { recursive: true, force: true }) })
   /** Takes `ms` on the fake clock. */
   w.sleep = (ms) => new Promise((wake) => sleepers.push({ at: w.t + ms, wake }))
@@ -41,11 +41,11 @@ async function crew(t, { n, deliver = () => {}, changedAt = 0, enabled = true, r
     return true
   }
   const go = got('continue')
-  const resume = createLimitResume({ dataDir: dir, agents, canRequest: () => w.room, readingAt: () => w.t, changedAt: () => w.changed, now: () => w.t, sleep: w.sleep,
+  const resume = createLimitResume({ dataDir: dir, agents, canRequest: () => w.room, readingAt: () => w.t, changedAt: () => w.changed, holding: () => w.switching, now: () => w.t, sleep: w.sleep,
     deliverTo: async (id, text) => { await deliver(w); return own(id).limitStopAt > 0 && go(id, text) } }) // serve.mjs asks again whether it is still stopped
   await resume.setEnabled(enabled)
   w.resume = resume
-  const start = () => createSubLimitNudger({ dataDir: dir, agents, changedAt: () => w.changed, canRequest: async () => w.room, now: () => w.t, log: () => {}, deliverTo: async (id, text) => got('helpers')(id, text) })
+  const start = () => createSubLimitNudger({ dataDir: dir, agents, changedAt: () => w.changed, switching: () => w.switching, canRequest: async () => w.room, now: () => w.t, log: () => {}, deliverTo: async (id, text) => got('helpers')(id, text) })
   let subs = start()
   let open = 0
   const track = (p) => { open++; p.finally(() => { open-- }) }
@@ -60,6 +60,7 @@ async function crew(t, { n, deliver = () => {}, changedAt = 0, enabled = true, r
     }
   }
   w.main = own
+  w.helper = (id) => helpers.find((h) => h.parentId === id)
   w.of = (id) => w.sent.filter((m) => m.id === id)
   w.mains = mains.filter((m) => m.id !== 'busy').map((m) => m.id)
   return w
@@ -159,6 +160,41 @@ test('the account changes every three minutes: the message waits a quarter of an
   assert.deepEqual(w.of('m1').map((m) => [m.by, m.min]), [['helpers', CONTINUE_FIRST_MAX_MS / MIN]], show(w))
 })
 
+test('while a switch runs nobody hears of helpers; after it the "continue" comes first', async (t) => {
+  const w = await crew(t, { n: 2 })
+  w.switching = true
+  w.changed = T0 - 10_000
+  await w.play(12)
+  assert.deepEqual(w.sent, [], show(w))
+  w.switching = false
+  await w.play(5)
+  continueFirst(w)
+  assert.deepEqual(w.of('busy').map((m) => [m.by, m.min]), [['helpers', 12]])
+})
+
+test('a switch that never ends holds the messages back for a quarter of an hour, and they come once', async (t) => {
+  const w = await crew(t, { n: 1 })
+  w.switching = true
+  await w.play(60)
+  const limit = CONTINUE_FIRST_MAX_MS / MIN
+  assert.deepEqual(w.sent.map((m) => [m.id, m.by, m.min]), [['busy', 'helpers', limit], ['m1', 'helpers', limit + CONTINUE_FIRST_MS / MIN]], show(w))
+})
+
+test('the next switch has a quarter of an hour of its own', async (t) => {
+  const w = await crew(t, { n: 0 })
+  w.switching = true
+  await w.play(3)
+  w.switching = false
+  await w.play(20)
+  assert.deepEqual(w.of('busy').map((m) => m.min), [3], show(w))
+  Object.assign(w.helper('busy').limitStop, { at: w.t - 5000, resetsAt: w.t - 1000 })
+  w.switching = true
+  await w.play(3)
+  w.switching = false
+  await w.play(20)
+  assert.deepEqual(w.of('busy').map((m) => m.min), [3, 26], show(w))
+})
+
 test('a main agent that ends, is stopped or is put away while the message waits is not woken', async (t) => {
   const w = await crew(t, { n: 3, enabled: false })
   await w.play(2)
@@ -176,22 +212,31 @@ test('every way a main agent can be stopped counts, and none that is over', () =
 const sid = (short) => `${short}-0000-4000-8000-000000000000`, JOBS = ['bbbb0001', 'bbbb0002', 'bbbb0003']
 /**
  * The real server, which ticks by itself, and three main agents that were stopped half an hour ago with a helper each. The account changed at `now` - `changedAgo`.
- * `files(now)`: name -> what is in the data folder. `got`: what arrived in each inbox.
+ * `files(now)`: name -> what is in the data folder. `got`: what arrived in each inbox. `onPool`: they are on the pool, whose limit ends in three hours, and `Date` is fake:
+ * it moves with `pass(ms)`. `hold(short)`: the restart of that job hangs, until `hold('')`.
  */
-async function realServer(t, { changedAgo = 400 * MIN, files = () => ({}) } = {}) {
+async function realServer(t, { changedAgo = 400 * MIN, files = () => ({}), onPool = false } = {}) {
   const root = shortTmp('cfs-'), before = { ...process.env }, fake = makeAccountHome(root), api = await fakeAnthropic({ A: { email: 'a@example.com', five: 5, week: 5 } })
   const sockRoot = path.join(root, 's'), dataDir = path.join(root, 'data'), now = Date.now(), got = Object.fromEntries(JOBS.map((j) => [j, []]))
   const project = path.join(fake.home, 'projects', '-w'), line = (r) => JSON.stringify(r) + '\n'
-  const LIMIT = "You've hit your 5-hour limit", refused = { isApiErrorMessage: true, error: 'rate_limit', timestamp: iso(now - 30 * MIN), quotaLimits: { status: 'rejected', rateLimitType: 'five_hour', resetsAt: Math.round((now - MIN) / 1000) }, message: { role: 'assistant', model: '<synthetic>', stop_reason: 'stop_sequence', content: [{ type: 'text', text: LIMIT }] } }
+  const LIMIT = "You've hit your 5-hour limit", refused = { isApiErrorMessage: true, error: 'rate_limit', timestamp: iso(now - 30 * MIN), quotaLimits: { status: 'rejected', rateLimitType: 'five_hour', resetsAt: Math.round((now + (onPool ? 180 * MIN : -MIN)) / 1000) }, message: { role: 'assistant', model: '<synthetic>', stop_reason: 'stop_sequence', content: [{ type: 'text', text: LIMIT }] } }
   for (const f of ['sessions', 'jobs', 'projects']) fs.rmSync(path.join(fake.home, f), { recursive: true }) // its own agents
   for (const d of [sockRoot, dataDir, path.join(fake.home, 'sessions'), project]) fs.mkdirSync(d, { recursive: true })
-  for (const k of ['FAKE_AUTH', 'FAKE_REPLY', 'AGENTVILLE_FLEET_DRY_RUN']) delete process.env[k]
-  Object.assign(process.env, fake.env, api.env, { AGENTVILLE_FLEET_SOCKET_ROOT: sockRoot, AGENTVILLE_SAMPLE_MS: '150' })
+  for (const k of ['FAKE_AUTH', 'FAKE_REPLY', 'FAKE_RESPAWN_FAIL', 'FAKE_RESPAWN_MS', 'FAKE_CLOBBER', 'FAKE_NO_LIVE', 'FAKE_RESPAWN_TERMINAL', 'AGENTVILLE_FLEET_DRY_RUN']) delete process.env[k]
+  Object.assign(process.env, fake.env, api.env, { AGENTVILLE_FLEET_SOCKET_ROOT: sockRoot, AGENTVILLE_SAMPLE_MS: '150', AGENTVILLE_ACCOUNT_POLL_MS: '30', FAKE_RESPAWN_HOLD: path.join(root, 'hold') })
+  const hold = (short) => fs.writeFileSync(process.env.FAKE_RESPAWN_HOLD, short)
+  let clock = now
+  const pass = (ms) => { clock += ms; t.mock.timers.setTime(clock); process.env.FAKE_RESPAWN_AT = String(clock + 1000) } // a job's process starts a second after it is asked for: one from the moment of the change counts as from before it
+  if (onPool) {
+    process.env.AGENTVILLE_BOOT_TIME = String(now - 30 * 24 * 60 * MIN) // else it moves with the fake clock
+    t.mock.timers.enable({ apis: ['Date'], now }) // before createServer: its modules keep the Date.now they find
+    pass(0)
+  }
   // Signed in to an account with room, as its window has just been reset; auto-switch is off. On the pool all three refusals would mean that it is out, and nobody would say "continue".
   fs.writeFileSync(path.join(dataDir, 'autoswitch.json'), JSON.stringify({ enabled: false }))
-  fs.writeFileSync(fake.files.settings, JSON.stringify({ ...SETTINGS, env: { KEEP_ME: 'yes', ...PERSONAL_ROUTING_ENV } }))
+  fs.writeFileSync(fake.files.settings, JSON.stringify(onPool ? SETTINGS : { ...SETTINGS, env: { KEEP_ME: 'yes', ...PERSONAL_ROUTING_ENV } }))
   fs.writeFileSync(path.join(fake.home, '.credentials.json'), api.cred('A'))
-  fs.writeFileSync(path.join(dataDir, 'account-log.jsonl'), line({ at: now - changedAgo, action: 'switch', from: 'pool', to: 'personal', account: UUID.A, verified: true, restored: false, restart: { jobs: [], profile: true } }))
+  fs.writeFileSync(path.join(dataDir, 'account-log.jsonl'), line({ at: now - changedAgo, action: 'switch', ...(onPool ? { from: 'personal', to: 'pool', account: null } : { from: 'pool', to: 'personal', account: UUID.A }), verified: true, restored: false, restart: { jobs: [], profile: true } }))
   for (const [name, x] of Object.entries(files(now))) fs.writeFileSync(path.join(dataDir, name), JSON.stringify(x))
   const peers = []
   for (const short of JOBS) {
@@ -229,11 +274,15 @@ async function realServer(t, { changedAgo = 400 * MIN, files = () => ({}) } = {}
     fs.rmSync(root, { recursive: true, force: true })
   })
   const base = `http://127.0.0.1:${server.address().port}`
-  assert.equal((await fetch(`${base}/api/accounts/capture`, { method: 'POST', headers: { origin: base, 'content-type': 'application/json' }, body: '{}' })).status, 200)
+  const post = async (p, body) => { const r = await fetch(`${base}${p}`, { method: 'POST', headers: { origin: base, 'content-type': 'application/json' }, body: JSON.stringify(body) }), text = await r.text(); assert.equal(r.status, 200, `${p}: ${text}`); return JSON.parse(text) }
+  await post('/api/accounts/capture', {})
+  /** The user switches to their own account. -> once the switch is over. `restarted()`: the jobs whose restart has begun. */
+  const switchByHand = async () => post('/api/account/switch', { to: 'personal', confirm: (await (await fetch(`${base}/api/account`)).json()).confirm })
+  const restarted = () => { try { return fs.readFileSync(fake.log, 'utf8').trim().split('\n').map((l) => JSON.parse(l)).filter((a) => a[0] === 'respawn').map((a) => a[1]) } catch { return [] } }
   /** Each agent's messages by their kind, as text. */
   const kinds = () => JSON.stringify(JOBS.map((j) => got[j].map((m) => (m === RESUME_TEXT ? 'continue' : /^One of your sub-agents was stopped by the usage limit/.test(m) ? 'helpers' : m))))
   const sees = () => `what the server sees: ${JSON.stringify({ reading: server.sampler.reading(), pause: server.usagePause.info().state, told: server.limitResume.info().told })}`
-  return { server, got, dataDir, now, kinds, sees }
+  return { server, got, dataDir, now, kinds, sees, pass, hold, switchByHand, restarted }
 }
 
 const posix = posixTest(test, 'unix-domain-socket inboxes have no Windows equivalent here')
@@ -258,3 +307,22 @@ for (const [what, changedAgo] of [['has not changed since', 400 * MIN], ['change
     else assert.deepEqual([kinds(), anew()], ['[[],[],[]]', true], `${JSON.stringify(saved())} ${sees()}`)
   })
 }
+
+posix('through the real server: a switch by hand takes ten minutes, as the last restart hangs. Those restarted before still get their "continue" first', { timeout: 90_000 }, async (t) => {
+  const { got, kinds, sees, pass, hold, switchByHand, restarted } = await realServer(t, { onPool: true }), moment = (ms) => new Promise((r) => setTimeout(r, ms))
+  hold(JOBS[2])
+  let over = false
+  const run = switchByHand().finally(() => { over = true })
+  run.catch(() => {}) // it is awaited below
+  for (let i = 0; i < 300 && !over && restarted().length < 3; i++) await moment(50)
+  assert.deepEqual([restarted(), over], [JOBS, false], 'the scene: the third restart hangs')
+  for (let i = 0; i < 40; i++) { pass(15_000); await moment(150) }
+  assert.equal(over, false, 'the scene: the switch still runs')
+  const meanwhile = kinds()
+  hold('')
+  const r = await run
+  assert.deepEqual(r.results.map((x) => [x.id, x.status]), JOBS.map((j) => [j, 'respawned']), 'the scene: the switch ended well')
+  for (let i = 0; i < 200 && JOBS.some((j) => got[j].length < 2); i++) { pass(5000); await moment(100) }
+  await moment(1000) // several more ticks
+  assert.deepEqual([meanwhile, kinds()], ['[[],[],[]]', JSON.stringify(JOBS.map(() => ['continue', 'helpers']))], `during the switch, and after it. ${sees()}`)
+})

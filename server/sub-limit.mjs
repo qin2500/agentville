@@ -14,7 +14,8 @@
  * A main agent that was stopped itself hears of them only once it goes on: the message starts a turn, after which the agent no longer counts as stopped, and nobody would
  * say "continue" to it any more (limit-resume.mjs, autoswitch.mjs). One that works, or waits for something else, hears of them right away. Maybe nobody says "continue"
  * (switched off, told too often without an answer): after CONTINUE_FIRST_MS the message goes out all the same. An account change starts that time anew: it may be what
- * lets somebody say "continue", which then takes a moment. For one stop it is never more than CONTINUE_FIRST_MAX_MS.
+ * lets somebody say "continue", which then takes a moment. For one stop it is never more than CONTINUE_FIRST_MAX_MS. While an account switch runs nobody hears
+ * anything: its restarts would cut the answer short, and limit-resume doesn't say "continue" then either. A switch that hangs holds the messages back that long at most.
  *
  * Rules: one message per child and stop (`told`: only those the message named count as told); re-checked at delivery (the children are
  * still dead, the active account has room); never a hidden parent, a sub-agent, Agentville's own session, Codex, or a parent that isn't
@@ -32,7 +33,7 @@ export const RESTART_GRACE_MS = 2 * 60e3
 export const STILL_MS = 3 * 60e3
 /** The message waits this long at most for the main agent's own "continue", counting only time in which requests work. */
 export const CONTINUE_FIRST_MS = 5 * 60e3
-/** The same for one stop over all account changes. */
+/** The same for one stop over all account changes; also how long one switch that runs holds the messages back. */
 export const CONTINUE_FIRST_MAX_MS = 15 * 60e3
 /** Between two passes at most this much counts: in a longer gap the account was out, or Agentville wasn't running. */
 const PASS_MS = 60e3
@@ -142,11 +143,11 @@ export function parentProblem(parent, selfId = null) {
 
 /**
  * `agents({ fresh })`: the snapshot's agents (fresh: a new scan); `changedAt()`: when Claude's account
- * last changed (ms); `loginFrom()`: resolves the function above (it says then from when requests work); `canRequest()`: true when the active account has room and messages may be sent; `deliverTo(parentId, text)`:
+ * last changed (ms); `loginFrom()`: resolves the function above (it says then from when requests work); `switching()`: an account switch runs, with its restarts; `canRequest()`: true when the active account has room and messages may be sent; `deliverTo(parentId, text)`:
  * resolves true when delivered; `restarts()`: resolves a function (agent) => when Agentville restarted it (ms), asked only when something broke
  * off in mid-work; `selfId`: Agentville's own agent id (never messaged).
  */
-export function createSubLimitNudger({ dataDir, agents, changedAt = () => 0, loginFrom = null, restarts = async () => () => [], canRequest, deliverTo, selfId = null, log = (l) => console.log(l), now = Date.now }) {
+export function createSubLimitNudger({ dataDir, agents, changedAt = () => 0, loginFrom = null, switching = () => false, restarts = async () => () => [], canRequest, deliverTo, selfId = null, log = (l) => console.log(l), now = Date.now }) {
   const file = path.join(dataDir, 'sub-limit.json')
   let state = null
   let running = null
@@ -184,8 +185,11 @@ export function createSubLimitNudger({ dataDir, agents, changedAt = () => 0, log
     return { enabled }
   }
 
+  let switchFrom = 0 // since when a switch has been running, as far as the ticks saw
   async function tickOnce() {
     await load()
+    switchFrom = switching() ? switchFrom || now() : 0
+    if (switchFrom && now() - switchFrom < CONTINUE_FIRST_MAX_MS) return []
     if (!state.enabled) return []
     const opts = async (list) => ({ told: state.told, covered: state.covered, changedAt: Number(await changedAt()) || 0, ...(loginFrom && { loginFrom: await loginFrom() }),
       ...(list.some(brokeOff) && { restarts: await restarts() }), now: now() })
