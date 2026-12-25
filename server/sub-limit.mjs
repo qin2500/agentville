@@ -13,7 +13,8 @@
  *
  * A main agent that was stopped itself hears of them only once it goes on: the message starts a turn, after which the agent no longer counts as stopped, and nobody would
  * say "continue" to it any more (limit-resume.mjs, autoswitch.mjs). One that works, or waits for something else, hears of them right away. Maybe nobody says "continue"
- * (switched off, told too often without an answer): after CONTINUE_FIRST_MS the message goes out all the same.
+ * (switched off, told too often without an answer): after CONTINUE_FIRST_MS the message goes out all the same. An account change starts that time anew: it may be what
+ * lets somebody say "continue", which then takes a moment. For one stop it is never more than CONTINUE_FIRST_MAX_MS.
  *
  * Rules: one message per child and stop (`told`: only those the message named count as told); re-checked at delivery (the children are
  * still dead, the active account has room); never a hidden parent, a sub-agent, Agentville's own session, Codex, or a parent that isn't
@@ -31,6 +32,8 @@ export const RESTART_GRACE_MS = 2 * 60e3
 export const STILL_MS = 3 * 60e3
 /** The message waits this long at most for the main agent's own "continue", counting only time in which requests work. */
 export const CONTINUE_FIRST_MS = 5 * 60e3
+/** The same for one stop over all account changes. */
+export const CONTINUE_FIRST_MAX_MS = 15 * 60e3
 /** Between two passes at most this much counts: in a longer gap the account was out, or Agentville wasn't running. */
 const PASS_MS = 60e3
 /** A restart cuts off what was at work: an "interrupted" is written as the process ends, a long command may be silent for a while before. */
@@ -139,7 +142,7 @@ export function parentProblem(parent, selfId = null) {
 
 /**
  * `agents({ fresh })`: the snapshot's agents (fresh: a new scan); `changedAt()`: when Claude's account
- * last changed (ms), or `loginFrom()`: resolves the function above (it decides then); `canRequest()`: true when the active account has room and messages may be sent; `deliverTo(parentId, text)`:
+ * last changed (ms); `loginFrom()`: resolves the function above (it says then from when requests work); `canRequest()`: true when the active account has room and messages may be sent; `deliverTo(parentId, text)`:
  * resolves true when delivered; `restarts()`: resolves a function (agent) => when Agentville restarted it (ms), asked only when something broke
  * off in mid-work; `selfId`: Agentville's own agent id (never messaged).
  */
@@ -160,15 +163,18 @@ export function createSubLimitNudger({ dataDir, agents, changedAt = () => 0, log
     await writeAtomic(file, JSON.stringify(state) + '\n', 0o600)
   }
   /**
-   * Does the message to `parent` still wait for its own "continue"? `held`: parent -> its stop, how long it has waited for that one, and when it was last asked.
-   * Saved, so a restart doesn't start it anew.
+   * Does the message to `parent` still wait for its own "continue"? `changed`: when the account last changed. `held`: parent -> its stop, how long it has waited for
+   * that one since the last change (`waited`) and in all (`total`), the change it knows of, and when it was last asked. Saved, so a restart doesn't start it anew.
    */
-  function waits(parent) {
+  function waits(parent, changed) {
     const stop = ownStop(parent), h = state.held[parent.id]
     if (!stop) { delete state.held[parent.id]; return false }
-    const waited = h?.stop === stop ? (Number(h.waited) || 0) + Math.min(Math.max(now() - h.last, 0) || 0, PASS_MS) : 0
-    state.held[parent.id] = { stop, waited, last: now() }
-    return waited < CONTINUE_FIRST_MS
+    const same = h?.stop === stop, more = same ? Math.min(Math.max(now() - h.last, 0) || 0, PASS_MS) : 0
+    // Compared with the change it knew of, not with `last`: one may be recorded late, during a pass or with an earlier time.
+    const anew = !same || changed > (h.changed ?? h.last)
+    const waited = anew ? 0 : (Number(h.waited) || 0) + more, total = same ? (Number(h.total ?? h.waited) || 0) + more : 0
+    state.held[parent.id] = { stop, waited, total, changed: Math.max(changed, h?.changed || 0), last: now() } // 0: the log couldn't be read just now
+    return waited < CONTINUE_FIRST_MS && total < CONTINUE_FIRST_MAX_MS
   }
   async function setEnabled(enabled) {
     if (typeof enabled !== 'boolean') throw Object.assign(new Error('enabled must be true or false'), { status: 400 })
@@ -190,10 +196,10 @@ export function createSubLimitNudger({ dataDir, agents, changedAt = () => 0, log
     // Re-check at delivery against a fresh scan: still dead, parent still messageable.
     const list = await agents({ fresh: true })
     const byId = new Map(list.map((a) => [a.id, a]))
-    const ready = pending(list, await opts(list))
+    const o = await opts(list), ready = pending(list, o)
     const sent = []
     for (const p of ready) {
-      if (parentProblem(byId.get(p.parentId), selfId) || waits(byId.get(p.parentId))) continue
+      if (parentProblem(byId.get(p.parentId), selfId) || waits(byId.get(p.parentId), o.changedAt)) continue
       let ok = false
       try { ok = Boolean(await deliverTo(p.parentId, nudgeText(p.stops))) } catch { ok = false }
       if (!ok) continue // not covered: the next tick tries again

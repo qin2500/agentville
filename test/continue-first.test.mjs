@@ -11,7 +11,7 @@ import path from 'node:path'
 import { PERSONAL_ROUTING_ENV } from '../server/account.mjs'
 import { createLimitResume } from '../server/limit-resume.mjs'
 import { createServer } from '../server/serve.mjs'
-import { CONTINUE_FIRST_MS, createSubLimitNudger, ownStop } from '../server/sub-limit.mjs'
+import { CONTINUE_FIRST_MAX_MS, CONTINUE_FIRST_MS, createSubLimitNudger, ownStop } from '../server/sub-limit.mjs'
 import { RESUME_TEXT } from '../server/usage-pause.mjs'
 import { makeAccountHome, SETTINGS } from './fixtures/account-home.mjs'
 import { fakeAnthropic, UUID } from './fixtures/fake-anthropic.mjs'
@@ -23,10 +23,10 @@ const iso = (at) => new Date(at).toISOString()
 /**
  * `n` main agents whose limit stopped them ten minutes ago with one helper each, and `busy`, which works while its helper was cut off. The limit was reset a minute ago.
  * `deliver(w)`: what each "continue" of limit-resume waits for. `changedAt`: when the account last changed. `enabled`: limit-resume is on. `restarts`: Agentville is started
- * again before each tick. `w.room`: requests work.
+ * again before each tick. `w.room`: requests work. `w.changed`: when the account last changed.
  */
 async function crew(t, { n, deliver = () => {}, changedAt = 0, enabled = true, restarts = false }) {
-  const dir = shortTmp('cf-'), w = { t: T0, sent: [], room: true }, sleepers = []
+  const dir = shortTmp('cf-'), w = { t: T0, sent: [], room: true, changed: changedAt }, sleepers = []
   t.after(() => { w.over = true; for (const s of sleepers.splice(0)) s.wake(); fs.rmSync(dir, { recursive: true, force: true }) })
   /** Takes `ms` on the fake clock. */
   w.sleep = (ms) => new Promise((wake) => sleepers.push({ at: w.t + ms, wake }))
@@ -41,10 +41,11 @@ async function crew(t, { n, deliver = () => {}, changedAt = 0, enabled = true, r
     return true
   }
   const go = got('continue')
-  const resume = createLimitResume({ dataDir: dir, agents, canRequest: () => w.room, readingAt: () => w.t, changedAt: () => changedAt, now: () => w.t, sleep: w.sleep,
+  const resume = createLimitResume({ dataDir: dir, agents, canRequest: () => w.room, readingAt: () => w.t, changedAt: () => w.changed, now: () => w.t, sleep: w.sleep,
     deliverTo: async (id, text) => { await deliver(w); return own(id).limitStopAt > 0 && go(id, text) } }) // serve.mjs asks again whether it is still stopped
   await resume.setEnabled(enabled)
-  const start = () => createSubLimitNudger({ dataDir: dir, agents, canRequest: async () => w.room, now: () => w.t, log: () => {}, deliverTo: async (id, text) => got('helpers')(id, text) })
+  w.resume = resume
+  const start = () => createSubLimitNudger({ dataDir: dir, agents, changedAt: () => w.changed, canRequest: async () => w.room, now: () => w.t, log: () => {}, deliverTo: async (id, text) => got('helpers')(id, text) })
   let subs = start()
   let open = 0
   const track = (p) => { open++; p.finally(() => { open-- }) }
@@ -121,6 +122,43 @@ test('stopped again while the message waits: the five minutes are for the new st
   assert.deepEqual(w.of('m1').map((m) => m.min), [9], show(w))
 })
 
+for (const minute of [4, 5]) test(`told ten minutes ago and stopped again, and the account changes ten seconds before minute ${minute}: the "continue" on the new one still comes first`, async (t) => {
+  const w = await crew(t, { n: 1 })
+  await w.resume.noteSent(['m1'], T0 - 10 * MIN)
+  w.main('m1').limitStopAt = T0 - 2 * MIN
+  await w.play(minute)
+  assert.deepEqual(w.of('m1'), [], `the scene shows nothing: ${show(w)}`)
+  w.changed = w.t - 10_000
+  await w.play(10)
+  continueFirst(w)
+})
+
+test('an account change that is recorded late, with a time before the last pass, counts too', async (t) => {
+  const w = await crew(t, { n: 1, deliver: (w) => w.sleep(5000) })
+  await w.resume.noteSent(['m1'], T0 - 10 * MIN)
+  w.main('m1').limitStopAt = T0 - 2 * MIN
+  await w.play(5)
+  w.changed = T0 + 4 * MIN - 1000
+  await w.play(10)
+  continueFirst(w)
+})
+
+test('when the account changed can\'t be read for a moment: that is no change, and the five minutes go on', async (t) => {
+  const w = await crew(t, { n: 1, enabled: false, changedAt: T0 - 60 * MIN })
+  await w.play(2)
+  w.changed = 0
+  await w.play(1)
+  w.changed = T0 - 60 * MIN
+  await w.play(6)
+  assert.deepEqual(w.of('m1').map((m) => [m.by, m.min]), [['helpers', CONTINUE_FIRST_MS / MIN]], show(w))
+})
+
+test('the account changes every three minutes: the message waits a quarter of an hour in all, also over restarts, and comes once', async (t) => {
+  const w = await crew(t, { n: 1, enabled: false, restarts: true })
+  for (let i = 0; i < 10; i++) { await w.play(3); w.changed = w.t - 10_000 }
+  assert.deepEqual(w.of('m1').map((m) => [m.by, m.min]), [['helpers', CONTINUE_FIRST_MAX_MS / MIN]], show(w))
+})
+
 test('a main agent that ends, is stopped or is put away while the message waits is not woken', async (t) => {
   const w = await crew(t, { n: 3, enabled: false })
   await w.play(2)
@@ -135,10 +173,15 @@ test('every way a main agent can be stopped counts, and none that is over', () =
   for (const a of [undefined, {}, { limitStopAt: 0, authStopAt: 0, tempStop: null, poolDownAt: 0, netStopAt: 0 }]) assert.equal(ownStop(a), 0)
 })
 
-posixTest(test, 'unix-domain-socket inboxes have no Windows equivalent here')('through the real server: three stopped main agents each get their "continue", and then one message about their helper', { timeout: 60_000 }, async (t) => {
+const sid = (short) => `${short}-0000-4000-8000-000000000000`, JOBS = ['bbbb0001', 'bbbb0002', 'bbbb0003']
+/**
+ * The real server, which ticks by itself, and three main agents that were stopped half an hour ago with a helper each. The account changed at `now` - `changedAgo`.
+ * `files(now)`: name -> what is in the data folder. `got`: what arrived in each inbox.
+ */
+async function realServer(t, { changedAgo = 400 * MIN, files = () => ({}) } = {}) {
   const root = shortTmp('cfs-'), before = { ...process.env }, fake = makeAccountHome(root), api = await fakeAnthropic({ A: { email: 'a@example.com', five: 5, week: 5 } })
-  const sockRoot = path.join(root, 's'), dataDir = path.join(root, 'data'), now = Date.now(), JOBS = ['bbbb0001', 'bbbb0002', 'bbbb0003'], got = Object.fromEntries(JOBS.map((j) => [j, []]))
-  const sid = (short) => `${short}-0000-4000-8000-000000000000`, project = path.join(fake.home, 'projects', '-w'), line = (r) => JSON.stringify(r) + '\n'
+  const sockRoot = path.join(root, 's'), dataDir = path.join(root, 'data'), now = Date.now(), got = Object.fromEntries(JOBS.map((j) => [j, []]))
+  const project = path.join(fake.home, 'projects', '-w'), line = (r) => JSON.stringify(r) + '\n'
   const LIMIT = "You've hit your 5-hour limit", refused = { isApiErrorMessage: true, error: 'rate_limit', timestamp: iso(now - 30 * MIN), quotaLimits: { status: 'rejected', rateLimitType: 'five_hour', resetsAt: Math.round((now - MIN) / 1000) }, message: { role: 'assistant', model: '<synthetic>', stop_reason: 'stop_sequence', content: [{ type: 'text', text: LIMIT }] } }
   for (const f of ['sessions', 'jobs', 'projects']) fs.rmSync(path.join(fake.home, f), { recursive: true }) // its own agents
   for (const d of [sockRoot, dataDir, path.join(fake.home, 'sessions'), project]) fs.mkdirSync(d, { recursive: true })
@@ -148,7 +191,8 @@ posixTest(test, 'unix-domain-socket inboxes have no Windows equivalent here')('t
   fs.writeFileSync(path.join(dataDir, 'autoswitch.json'), JSON.stringify({ enabled: false }))
   fs.writeFileSync(fake.files.settings, JSON.stringify({ ...SETTINGS, env: { KEEP_ME: 'yes', ...PERSONAL_ROUTING_ENV } }))
   fs.writeFileSync(path.join(fake.home, '.credentials.json'), api.cred('A'))
-  fs.writeFileSync(path.join(dataDir, 'account-log.jsonl'), line({ at: now - 400 * MIN, action: 'switch', from: 'pool', to: 'personal', account: UUID.A, verified: true, restored: false, restart: { jobs: [], profile: true } }))
+  fs.writeFileSync(path.join(dataDir, 'account-log.jsonl'), line({ at: now - changedAgo, action: 'switch', from: 'pool', to: 'personal', account: UUID.A, verified: true, restored: false, restart: { jobs: [], profile: true } }))
+  for (const [name, x] of Object.entries(files(now))) fs.writeFileSync(path.join(dataDir, name), JSON.stringify(x))
   const peers = []
   for (const short of JOBS) {
     const state = (st) => { fs.mkdirSync(path.join(fake.home, 'jobs', short), { recursive: true }); fs.writeFileSync(path.join(fake.home, 'jobs', short, 'state.json'), JSON.stringify({ sessionId: sid(short), name: short, cwd: root, respawnFlags: [], providerEnv: {}, ...st })) }
@@ -186,10 +230,31 @@ posixTest(test, 'unix-domain-socket inboxes have no Windows equivalent here')('t
   })
   const base = `http://127.0.0.1:${server.address().port}`
   assert.equal((await fetch(`${base}/api/accounts/capture`, { method: 'POST', headers: { origin: base, 'content-type': 'application/json' }, body: '{}' })).status, 200)
+  /** Each agent's messages by their kind, as text. */
+  const kinds = () => JSON.stringify(JOBS.map((j) => got[j].map((m) => (m === RESUME_TEXT ? 'continue' : /^One of your sub-agents was stopped by the usage limit/.test(m) ? 'helpers' : m))))
+  const sees = () => `what the server sees: ${JSON.stringify({ reading: server.sampler.reading(), pause: server.usagePause.info().state, told: server.limitResume.info().told })}`
+  return { server, got, dataDir, now, kinds, sees }
+}
+
+const posix = posixTest(test, 'unix-domain-socket inboxes have no Windows equivalent here')
+posix('through the real server: three stopped main agents each get their "continue", and then one message about their helper', { timeout: 60_000 }, async (t) => {
+  const { got, kinds, sees } = await realServer(t)
   for (let i = 0; i < 200 && JOBS.some((j) => got[j].length < 2); i++) await new Promise((r) => setTimeout(r, 100))
   await new Promise((r) => setTimeout(r, 1500)) // several more ticks
-  const kind = (m) => (m === RESUME_TEXT ? 'continue' : /^One of your sub-agents was stopped by the usage limit/.test(m) ? 'helpers' : m)
-  assert.deepEqual(Object.fromEntries(JOBS.map((j) => [j, got[j].map(kind)])), Object.fromEntries(JOBS.map((j) => [j, ['continue', 'helpers']])),
-    `what the server sees: ${JSON.stringify({ got: Object.fromEntries(JOBS.map((j) => [j, got[j].map(kind)])), reading: server.sampler.reading(), pause: server.usagePause.info().state, told: server.limitResume?.info().told })}`)
+  assert.equal(kinds(), JSON.stringify(JOBS.map(() => ['continue', 'helpers'])), sees())
   for (const j of JOBS) assert.ok(got[j][1].includes(`h${j}`), got[j][1])
 })
+
+for (const [what, changedAgo] of [['has not changed since', 400 * MIN], ['changed ten seconds ago', 10_000]]) {
+  posix(`through the real server: the messages have waited five minutes and limit-resume is off; the account ${what}`, { timeout: 60_000 }, async (t) => {
+    const held = (now) => Object.fromEntries(JOBS.map((j) => [`claude-code:${sid(j)}`, { stop: now - 30 * MIN, waited: CONTINUE_FIRST_MS, total: CONTINUE_FIRST_MS, changed: now - 400 * MIN, last: now - 1000 }]))
+    const { got, dataDir, now, kinds, sees } = await realServer(t, { changedAgo, files: (now) => ({ 'limit-resume.json': { enabled: false }, 'sub-limit.json': { enabled: true, held: held(now) } }) })
+    const saved = () => { try { return Object.values(JSON.parse(fs.readFileSync(path.join(dataDir, 'sub-limit.json'), 'utf8')).held) } catch { return [] } }
+    const anew = () => { const l = saved(); return l.length === 3 && l.every((h) => h.changed === now - changedAgo && h.waited < MIN && h.total >= CONTINUE_FIRST_MS) }
+    const done = changedAgo > MIN ? () => JOBS.every((j) => got[j].length) : anew
+    for (let i = 0; i < 200 && !done(); i++) await new Promise((r) => setTimeout(r, 100))
+    await new Promise((r) => setTimeout(r, 1000)) // several more ticks
+    if (changedAgo > MIN) assert.equal(kinds(), JSON.stringify(JOBS.map(() => ['helpers'])), sees())
+    else assert.deepEqual([kinds(), anew()], ['[[],[],[]]', true], `${JSON.stringify(saved())} ${sees()}`)
+  })
+}
