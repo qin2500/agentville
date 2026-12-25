@@ -143,6 +143,7 @@ posixTest(test, 'unix-domain-socket inboxes have no Windows equivalent here')('t
   for (const d of [sockRoot, dataDir, path.join(fake.home, 'sessions'), project]) fs.mkdirSync(d, { recursive: true })
   for (const k of ['FAKE_AUTH', 'FAKE_REPLY', 'AGENTVILLE_FLEET_DRY_RUN']) delete process.env[k]
   Object.assign(process.env, fake.env, api.env, { AGENTVILLE_FLEET_SOCKET_ROOT: sockRoot, AGENTVILLE_SAMPLE_MS: '150' })
+  fs.writeFileSync(path.join(dataDir, 'autoswitch.json'), JSON.stringify({ enabled: false })) // else it asks one of them to go on first, and a usage pause may begin
   const peers = []
   for (const short of JOBS) {
     const state = (st) => { fs.mkdirSync(path.join(fake.home, 'jobs', short), { recursive: true }); fs.writeFileSync(path.join(fake.home, 'jobs', short, 'state.json'), JSON.stringify({ sessionId: sid(short), name: short, cwd: root, respawnFlags: [], providerEnv: {}, ...st })) }
@@ -158,7 +159,7 @@ posixTest(test, 'unix-domain-socket inboxes have no Windows equivalent here')('t
       c.on('data', (d) => { buf += d })
       c.on('end', () => {
         for (const { message } of buf.split('\n').filter(Boolean).map((l) => JSON.parse(l))) { // it starts a turn, and goes on
-          got[short].push(message.content)
+          got[short].push(/^<cross-session-message from-name="Agentville">\n([^]*)\n<\/cross-session-message>$/.exec(message.content)[1])
           fs.appendFileSync(file, line({ type: 'user', sessionId: sid(short), timestamp: iso(Date.now()), message }) + line({ type: 'assistant', sessionId: sid(short), timestamp: iso(Date.now()), message: { role: 'assistant', model: 'claude-opus-0-0', stop_reason: 'end_turn', content: [{ type: 'text', text: 'On it.' }] } }))
           state({ state: 'blocked', tempo: 'blocked', detail: 'Waiting', updatedAt: iso(Date.now()) })
         }
@@ -180,7 +181,7 @@ posixTest(test, 'unix-domain-socket inboxes have no Windows equivalent here')('t
   })
   for (let i = 0; i < 200 && JOBS.some((j) => got[j].length < 2); i++) await new Promise((r) => setTimeout(r, 100))
   await new Promise((r) => setTimeout(r, 1500)) // several more ticks
-  const kind = (m) => (m.includes(RESUME_TEXT) ? 'continue' : /sub-agents/.test(m) ? 'helpers' : m)
+  const kind = (m) => (m === RESUME_TEXT ? 'continue' : /^One of your sub-agents was stopped by the usage limit/.test(m) ? 'helpers' : m)
   assert.deepEqual(Object.fromEntries(JOBS.map((j) => [j, got[j].map(kind)])), Object.fromEntries(JOBS.map((j) => [j, ['continue', 'helpers']])))
   for (const j of JOBS) assert.ok(got[j][1].includes(`h${j}`), got[j][1])
 })
