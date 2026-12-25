@@ -9,7 +9,8 @@
  * fleet has to find out by an agent's reply whether the reset has come, which no guess can tell. And by itself it never says that an
  * account is out: that would pause the fleet, send it to the pool or spend a free reset. It stays just below, which is enough to move on
  * early to an account with room. A reserve the user keeps is spared on a guess too, by a move to another personal account; by one to the
- * pool only while the reading is no older than YOUNG_MS, and never by a pause.
+ * pool only while the reading is no older than YOUNG_MS (a free reset, if an account has one, is spent before that move, as before any to
+ * the pool); and never by a pause or a company seat.
  */
 import { FLAT_PER_HOUR, project } from './projection.mjs'
 
@@ -53,10 +54,10 @@ export function holdOn(good, u, now) {
 
 /**
  * The reading that is held over while the usage checks of the active account are refused, or null: `u` itself, or, when the reader has
- * forgotten it in a restart and `u` is only an error, the note `good`. Pure.
+ * forgotten it in a restart and `u` is only an error, the note `good`. Not beside a login that is dead: that is what counts then. Pure.
  */
 export function heldOver(u, good, { since, now }) {
-  if (!u?.id || !u.saved || u.orgKind !== 'personal') return null
+  if (!u?.id || !u.saved || u.orgKind !== 'personal' || u.loginExpired) return null
   if (u.stale && u.asOf) return u
   if (!u.rateLimited || good?.id !== u.id || good.since !== since || !(good.at <= now)) return null
   const { error, rateLimited, ...rest } = u

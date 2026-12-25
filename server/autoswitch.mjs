@@ -1470,6 +1470,7 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     const net = network ? (await network.status()).current : { id: null, work: false }
     // A reading older than STALE_MS (a held-over one while rate-limited) is moved on to now at the local pace. A guess, so by itself it never
     // says "out" (`ceiling`): that would pause the fleet, send it to the pool or spend a free reset. Just below that it still leaves early.
+    // Only a reserve can be reached by a guess (see `guess`): where that would go to the pool, a free reset is spent first, as ever.
     const ageMs = shown.stale && shown.asOf ? Math.max(0, at - shown.asOf) : 0
     const pace = known ? { ...known, fiveEtaMs: null } : paceOf(key, shown, at, since)
     const lift = reserveFor({ fiveHour: { used: 0 }, weekly: { used: 0 } }, u.id, lowOf(list), company, reservesOf(list))
@@ -1595,7 +1596,8 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
     // Only a guess says that the reserve kept on this account is reached: enough for another personal account, not for a company seat or a
     // pause, and for the pool only while the reading is young (held-reading.mjs).
     const guess = byGuess && !base.limitHit && !loginExpired
-    if (guess && d.action === 'switch' && d.why !== 'quarantine' && (company.has(d.to) || (d.to === 'pool' && ageMs > YOUNG_MS))) return { action: 'none', why: NO_TARGET_WHY }
+    const allowed = (x) => (guess && x.action === 'switch' && x.why !== 'quarantine' && (company.has(x.to) || (x.to === 'pool' && ageMs > YOUNG_MS)) ? { action: 'none', why: NO_TARGET_WHY } : x)
+    if (allowed(d) !== d) return allowed(d)
     const nowhere = !guess && d.why === NO_TARGET_WHY && (loginExpired || hardOut(reserveFor(eff, u.id, base.lowPriority, company, base.reserves, seat.company), base.limitHit, tuning))
     // Every account is out: spend a free reset (on this account or another) before the shared pool.
     // Not while one agent is asked whether this one works again (askOne): it most likely does.
@@ -1608,11 +1610,11 @@ export function createSampler({ dataDir, provider = 'claude', file: fileName = '
       return { ...d, blocked: { why: 'all accounts low', until: blockedUntil({ ...base, activeUsage: eff, usage }), account: u.id, accounts: saved.length } }
     }
     if (d.action !== 'switch') return d.cooling ? { ...d, why: 'cooldown' } : d
-    const again = () => decideT({ ...base, usage: targets(all.accounts), busy: account.isBusy() })
+    const again = () => allowed(decideT({ ...base, usage: targets(all.accounts), busy: account.isBusy() }))
     const r = await switchOrNext(d, again, u.id, at, info, all)
     if (r.cooling) return { ...r, why: 'cooldown' } // every target's login failed its check, but something is left here
-    // The pool couldn't be reached, or every target's login failed its check: nowhere to go, so say so (the usage pause starts).
     if (guess && !switched(r)) return { ...r, action: 'none' }
+    // The pool couldn't be reached, or every target's login failed its check: nowhere to go, so say so (the usage pause starts).
     if (((d.to === 'pool' || r.to === 'pool') && !switched(r)) || (r.action === 'none' && r.why === NO_TARGET_WHY)) return forModel || most ? halted(r) : { ...r, blocked: { why: 'all accounts low', until: blockedUntil({ ...base, activeUsage: eff, usage }), account: u.id, accounts: saved.length } }
     return r
   }

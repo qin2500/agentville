@@ -16,14 +16,14 @@ const LIMITED = 'Anthropic is rate-limiting usage checks'
 
 /**
  * The simulated fleet, with a reader that forgets in a restart as accounts.mjs's does: what it held over until then is only an error
- * afterwards. `noFive`: the accounts that have no 5-hour window (all they use counts for the week). `resets`: account -> its free resets.
+ * afterwards, and with `w.dead` one that also says that the login is dead. `noFive`: the accounts that have no 5-hour window (all they use counts for the week). `resets`: account -> its free resets.
  */
 function world(t, { noFive = [], resets = {}, ...o }) {
   const w = fleet(t, o)
   let started = -Infinity
   const wrap = () => {
     const s = w.account.accounts, { usage, activeUsage, cachedUsage, readingFor } = s
-    const see = (u) => (u?.stale && u.asOf < started ? { id: u.id, saved: u.saved, orgKind: u.orgKind, fiveHour: null, weekly: null, error: LIMITED, rateLimited: true } : noFive.includes(u?.id) && u.fiveHour ? { ...u, fiveHour: NO_LIMIT } : u)
+    const see = (u) => (u?.stale && u.asOf < started ? { id: u.id, saved: u.saved, orgKind: u.orgKind, fiveHour: null, weekly: null, error: LIMITED, rateLimited: true, ...(w.dead && { loginExpired: true }) } : noFive.includes(u?.id) && u.fiveHour ? { ...u, fiveHour: NO_LIMIT } : u)
     s.usage = async (...a) => ({ accounts: (await usage(...a)).accounts.map((u) => ({ ...see(u), ...(resets[u.id] && { resets: resets[u.id] }) })) })
     s.activeUsage = async () => see(await activeUsage())
     s.cachedUsage = () => new Map([...cachedUsage()].map(([id, u]) => [id, see({ ...u, id })]))
@@ -234,6 +234,18 @@ test('after such a reset it is still left before it is full again', async (t) =>
   assert.deepEqual([where(w), refusals(w).length - before], [['B'], 0], say(w))
 })
 
+test('nobody can say for hours whether its reset has come: it isn\'t counted as full because of that', async (t) => {
+  const w = world(t, { ...FULL, accounts: { ...FULL.accounts, B: at(100, 45, { fiveIn: 200 * MIN }) }, pace: { A: 2, B: 1.5, C: 1 } })
+  await w.go(40)
+  w.unread('A')
+  await w.go(5)
+  for (const a of w.agents) a.deaf = true // in a long step: they read their messages after it
+  await w.go(160)
+  for (const a of w.agents) { a.deaf = false; w.message(a) }
+  await w.go(95)
+  assert.deepEqual([where(w), w.pause.holding(), back(w)], [['B', 'A'], false, 8], say(w))
+})
+
 for (const restart of [false, true]) test(`the network cut off every agent, and then the usage can't be read: they go on (${restart ? 'restart' : 'no restart'})`, async (t) => {
   const w = slow(t)
   await w.go(20)
@@ -291,6 +303,29 @@ test('the move off a reserve on a guess fails: no pause comes of that either', a
   assert.deepEqual([where(w), blocked, refusals(w).length], [['B', 'A'], [], 0], say(w))
 })
 
+for (const [name, o] of [['a company seat', { K: { ...at(0, 8), orgKind: 'company' } }], ['the pool', {}]]) test(`the login of the account it would move to is dead: no move to ${name} on a guess either`, async (t) => {
+  const w = world(t, { price: 0, pool: o.K ? 'none' : 'up', accounts: { A: { ...at(20, 45), lowPriority: true }, B: at(0, 15), ...o }, pace: { A: 0.5, B: 0.01, K: 0.01 } })
+  await w.switchTo('B')
+  await w.switchTo('A')
+  const go = w.account.switchTo, tried = []
+  w.account.switchTo = async (body, ...a) => {
+    tried.push(body.to)
+    if (body.to === 'B') throw Object.assign(new Error('The login of that account was refused'), { code: 'login_expired' })
+    return go(body, ...a)
+  }
+  await refused(w, 20)
+  await w.go(120)
+  assert.deepEqual([[...new Set(tried)], where(w), w.pause.holding()], [['B'], ['B', 'A'], false], say(w))
+})
+
+test('its login is dead beside that: it is left at once, as ever', async (t) => {
+  const w = await refused(slow(t))
+  await w.restart()
+  w.dead = true
+  await w.go(3)
+  assert.deepEqual([where(w), moves(w)[0]?.why, refusals(w).length], [['B'], 'login_expired', 0], say(w))
+})
+
 test('the pool still spares a reserve while the reading is young', async (t) => {
   const w = world(t, { price: 0, pool: 'up', accounts: { A: { ...at(50, 10), lowPriority: true }, B: at(0, 100) }, pace: { A: 1.5, B: 1 } })
   await refused(w, 12)
@@ -333,7 +368,7 @@ test('heldOver: only for that stay on that account, a personal one, whose usage 
   none(unread, { ...good, id: 'B' })
   none(unread, good, { since: 6 })
   none(unread, good, { now: NOW - MIN }) // the clock was set back
-  for (const u of [{ rateLimited: false }, { orgKind: 'company' }, { orgKind: null }, { saved: false }, { id: null }]) none({ ...unread, ...u }, { ...good, id: 'id' in u ? null : 'A' })
+  for (const u of [{ rateLimited: false }, { loginExpired: true }, { orgKind: 'company' }, { orgKind: null }, { saved: false }, { id: null }]) none({ ...unread, ...u }, { ...good, id: 'id' in u ? null : 'A' })
   for (const u of [{ orgKind: 'company' }, { saved: false }]) none({ ...said, ...u })
 })
 
